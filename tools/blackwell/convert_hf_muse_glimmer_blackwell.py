@@ -78,17 +78,17 @@ PRESETS = {
         "attn": "VTQ_T3",
         "ffn": "VTQ_T3",
         "global_ffn": "VTQ_T3",
-        "head": "NVFP4",
+        "head": "VTQ_T3P5",
         "embd": "NVFP4",
-        "desc": "Windows 12GB WDDM High-Q (3.19 bpw, ~9.86 GiB VRAM, QAT NVFP4 Head + VTQ_T3 Attn/FFN + 32K KV)",
+        "desc": "Windows 12GB WDDM High-Q (3.15 bpw, ~9.72 GiB VRAM, VTQ_T3P5 Head + VTQ_T3 Attn/FFN + 32K KV, 100% Full-VRAM!)",
     },
     "win12g-dflash": {
         "attn": "VTQ_T3",
         "ffn": "VTQ_T2P5",
         "global_ffn": "VTQ_T3",
-        "head": "NVFP4",
+        "head": "VTQ_T3P5",
         "embd": "NVFP4",
-        "desc": "Windows 12GB WDDM + DFlash-2 (2.85 bpw, ~8.95 GiB VRAM, NVFP4 Head + VTQ_T3 Attn/GlobFFN + VTQ_T2P5 LocFFN)",
+        "desc": "Windows 12GB WDDM + DFlash-2 (2.80 bpw, ~8.82 GiB VRAM, VTQ_T3P5 Head + VTQ_T3 Attn/GlobFFN + VTQ_T2P5 LocFFN)",
     },
 }
 

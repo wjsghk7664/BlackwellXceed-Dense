@@ -626,7 +626,9 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
                                       std::max(1.0, hw.pcie_h2d_bw_gbs))
                                    : 0.0;
   double eff_tc_tops = std::max(40.0, hw.gddr_bw_gbs * 0.125);
-  if (hw.cc_major == 7 && hw.cc_minor == 0) {
+  if (hw.cc_major >= 12) {
+    eff_tc_tops = std::max(85.0, hw.gddr_bw_gbs * 0.22);  // Blackwell sm_120a sustained FP16->FP32 Tensor Core + unpack
+  } else if (hw.cc_major == 7 && hw.cc_minor == 0) {
     eff_tc_tops = 102.0;  // Volta GV100 (Tesla V100): 125 TFLOPS HMMA.884 FP16->FP32 peak (~102 TFLOPS sustained + strip unpack)
   } else if (hw.cc_major == 7) {
     eff_tc_tops = 52.0;   // Turing TU104 (Tesla T4): 65 TFLOPS FP16 Tensor Core peak
@@ -653,7 +655,7 @@ std::string format_split_plan(const model::DenseModelSpec& m, const SplitPlan& p
 
   std::string out;
   out += std::format("================================================================================\n");
-  out += std::format(" VoltaXceed-Dense v0.1 (`vxd`) sm_70 / sm_86 Full-VRAM & 3-Way Hybrid Plan\n");
+  out += std::format(" BlackwellXceed-Dense v0.1 (`bxd`) sm_120a Full-VRAM & 3-Way Hybrid Plan\n");
   out += std::format("================================================================================\n");
   out += std::format(" Model          : {} ({}, {}, {:.2f}B params, {} layers)\n",
                      m.name, model::family_name(m.family), model::act_name(m.act),
