@@ -13,6 +13,7 @@
 #include "kern/fitq_sp.cuh"
 #include "kern/gpu_nvfp4_sm120.cuh"
 #include "spec/adaptive_relax.h"
+#include "spec/dflash_act_state.h"
 #include "spec/json_grammar.h"
 #include "spec/prose.h"
 #include "spec/token_recycling.h"
@@ -761,12 +762,138 @@ void test_blackwell_nvfp4_mxfp_and_planner() {
       static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4),
       static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4),
       static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4));
+  AXD_EXPECT(nv32_spec.layers[0].is_sliding && nv32_spec.layers[0].sliding_window == 2048,
+             "Muse-Glimmer local SWA window is 2048");
+  AXD_EXPECT(!nv32_spec.layers[3].is_sliding && nv32_spec.layers[3].sliding_window == 0,
+             "Muse-Glimmer global attention layer has sliding_window=0");
   const auto hw_5090 = axd::plan::make_preset_card("rtx5090-32g");
   const auto sp32 = axd::plan::build_split_plan(nv32_spec, hw_5090, po);
   AXD_EXPECT(sp32.host_pinned_dma_bytes == 0 && sp32.host_avx2_ram_bytes == 0,
              "RTX 5090 32GB Pure QAT NVFP4 + DFlash-2 + 32K KV fits 100% Full-VRAM");
 
-  std::printf(" [PASS] Blackwell NVFP4/MXFP4/MXFP8 (SQNR=%.2f dB), NVFP4-SP Pack & Win16G/32G WDDM Planner\n", sqnr_db);
+  // 3) Verify exact Windows WDDM vs Linux Full-VRAM AR context limits documented in README
+  {
+    axd::plan::PlanOptions ar256;
+    ar256.max_context = 262144;
+    ar256.spec_window_m = 1;
+    ar256.drafter_vram_bytes = 0;
+    const auto sp16_ar = axd::plan::build_split_plan(win16_spec, hw_5060ti_win, ar256);
+    AXD_EXPECT(sp16_ar.host_pinned_dma_bytes == 0 && sp16_ar.host_avx2_ram_bytes == 0,
+               "Win16G Pure AR 256K INT8 KV fits 100% Full-VRAM under RTX 5060 Ti 16GB WDDM");
+
+    const auto win12_spec = axd::model::make_preset_spec(
+        "muse-glimmer-30b",
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3P5),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3));
+    const auto hw_5070_win = axd::plan::make_preset_card("rtx5070-12g-win");
+    const auto hw_5070_lin = axd::plan::make_preset_card("rtx5070-12g");
+
+    axd::plan::PlanOptions ar32;
+    ar32.max_context = 32768;
+    ar32.spec_window_m = 1;
+    ar32.drafter_vram_bytes = 0;
+    const auto sp12_win32 = axd::plan::build_split_plan(win12_spec, hw_5070_win, ar32);
+    AXD_EXPECT(sp12_win32.host_pinned_dma_bytes == 0 && sp12_win32.host_avx2_ram_bytes == 0,
+               "Win12G High-Q Pure AR 32K INT8 KV fits 100% Full-VRAM under RTX 5070 12GB WDDM");
+
+    axd::plan::PlanOptions ar128 = ar32;
+    ar128.max_context = 131072;
+    const auto sp12_lin128 = axd::plan::build_split_plan(win12_spec, hw_5070_lin, ar128);
+    AXD_EXPECT(sp12_lin128.host_pinned_dma_bytes == 0 && sp12_lin128.host_avx2_ram_bytes == 0,
+               "Win12G High-Q Pure AR 128K INT8 KV fits 100% Full-VRAM on RTX 5070 12GB Linux");
+
+    const auto win12df_spec = axd::model::make_preset_spec(
+        "muse-glimmer-30b",
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T2P5),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3P5),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3));
+    axd::plan::PlanOptions ar160 = ar32;
+    ar160.max_context = 163840;
+    const auto sp12df_win160 = axd::plan::build_split_plan(win12df_spec, hw_5070_win, ar160);
+    AXD_EXPECT(sp12df_win160.host_pinned_dma_bytes == 0 && sp12df_win160.host_avx2_ram_bytes == 0,
+               "Win12G-DFlash Pure AR 160K INT8 KV fits 100% Full-VRAM under RTX 5070 12GB WDDM");
+
+    // Verify DFlash-2 VTQ_T3 active context limits using estimate_dflash_vram_bytes() math:
+    // fixed = 1,374 MiB (weights + 32.5 MiB tap + 96 MiB scratch) + 20 MiB/1K FP16 KV (5 layers, kv_dim=1024).
+    const auto df2_t3_vram = [](int ctx) -> uint64_t {
+      const uint64_t fixed_b = 1374ull * 1024 * 1024;
+      const uint64_t kv_b = 5ull * static_cast<uint64_t>(ctx + 16 + 8) * 2ull * 1024ull * 2ull;
+      return fixed_b + kv_b;
+    };
+    axd::plan::PlanOptions df20;
+    df20.max_context = 20480;
+    df20.spec_window_m = 16;
+    df20.drafter_vram_bytes = df2_t3_vram(df20.max_context);
+    const auto sp12df_lin20 = axd::plan::build_split_plan(win12df_spec, hw_5070_lin, df20);
+    AXD_EXPECT(sp12df_lin20.host_pinned_dma_bytes == 0 && sp12df_lin20.host_avx2_ram_bytes == 0,
+               "Win12G-DFlash + DFlash-2 VTQ_T3 20K fits 100% Full-VRAM on RTX 5070 12GB Linux");
+
+    const auto sp16_win20 = axd::plan::build_split_plan(win16_spec, hw_5060ti_win, df20);
+    AXD_EXPECT(sp16_win20.host_pinned_dma_bytes == 0 && sp16_win20.host_avx2_ram_bytes == 0,
+               "Win16G + DFlash-2 VTQ_T3 20K fits 100% Full-VRAM under RTX 5060 Ti 16GB WDDM");
+  }
+
+  std::printf(" [PASS] Blackwell NVFP4/MXFP4/MXFP8 (SQNR=%.2f dB), NVFP4-SP Pack & Win12G/16G/32G WDDM Planner\n", sqnr_db);
+}
+
+void test_dflash_shared_act_state() {
+  using namespace axd::spec;
+  const uint32_t kNVFP4 = static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4);
+  const uint32_t kVTQ = static_cast<uint32_t>(vx::GgmlType::VTQ_T3);
+  const uint32_t kFITQ = static_cast<uint32_t>(vx::GgmlType::FITQ_T3P5);
+
+  // 1) Mixed Q=NVFP4 -> K=VTQ_T3 -> V=NVFP4 on Blackwell (use_wmma_fp16=true, fitq_uses_wmma=false)
+  {
+    DFlashSharedActState st{DFlashActF16Kind::RawF16, false};
+    const auto pq = plan_dflash_shared_act(kNVFP4, true, false, false, st);
+    AXD_EXPECT(!pq.run_quant_act && !pq.run_cast_raw_f16 && st.f16 == DFlashActF16Kind::RawF16,
+               "DFlash mixed QKV: Q=NVFP4 reuses fused RawF16");
+
+    const auto pk = plan_dflash_shared_act(kVTQ, true, false, false, st);
+    AXD_EXPECT(pk.run_quant_act && pk.quant_vtq_r64 && !pk.run_cast_raw_f16 && st.f16 == DFlashActF16Kind::VtqRot64,
+               "DFlash mixed QKV: K=VTQ_T3 overwrites d_x_rot_f16 with VtqRot64");
+
+    const auto pv = plan_dflash_shared_act(kNVFP4, true, false, false, st);
+    AXD_EXPECT(!pv.run_quant_act && pv.run_cast_raw_f16 && st.f16 == DFlashActF16Kind::RawF16,
+               "DFlash mixed QKV: V=NVFP4 recasts RawF16 after VTQ rotation");
+  }
+
+  // 2) Mixed per-layer ingest KV: NVFP4 -> VTQ_T3 -> NVFP4 -> FITQ_T3P5 -> NVFP4 (Blackwell with d_xq)
+  {
+    DFlashSharedActState st{DFlashActF16Kind::RawF16, false};
+    const auto l0 = plan_dflash_shared_act(kNVFP4, true, false, true, st);
+    AXD_EXPECT(!l0.run_quant_act && !l0.run_cast_raw_f16, "L0 NVFP4 reuses RawF16");
+    const auto l1 = plan_dflash_shared_act(kVTQ, true, false, true, st);
+    AXD_EXPECT(l1.run_quant_act && l1.quant_vtq_r64, "L1 VTQ rotates d_x_rot_f16");
+    const auto l2 = plan_dflash_shared_act(kNVFP4, true, false, true, st);
+    AXD_EXPECT(l2.run_cast_raw_f16 && st.f16 == DFlashActF16Kind::RawF16, "L2 NVFP4 restores RawF16");
+    const auto l3 = plan_dflash_shared_act(kFITQ, true, false, true, st);
+    AXD_EXPECT(l3.run_quant_act && !l3.quant_vtq_r64 && st.xq_fitq && st.f16 == DFlashActF16Kind::RawF16,
+               "L3 FITQ populates d_xq without clobbering RawF16 on Blackwell");
+    const auto l4 = plan_dflash_shared_act(kNVFP4, true, false, true, st);
+    AXD_EXPECT(!l4.run_quant_act && !l4.run_cast_raw_f16, "L4 NVFP4 safely reuses untouched RawF16");
+    const auto l5 = plan_dflash_shared_act(kFITQ, true, false, true, st);
+    AXD_EXPECT(!l5.run_quant_act && !l5.run_cast_raw_f16, "L5 FITQ safely reuses populated d_xq");
+  }
+
+  // 3) Volta (fitq_uses_wmma=true): NVFP4 -> FITQ -> VTQ -> NVFP4 transitions d_x_rot_f16 cleanly
+  {
+    DFlashSharedActState st{DFlashActF16Kind::RawF16, false};
+    const auto p1 = plan_dflash_shared_act(kFITQ, true, true, false, st);
+    AXD_EXPECT(p1.run_quant_act && !p1.quant_vtq_r64 && st.f16 == DFlashActF16Kind::FitqRot128,
+               "Volta FITQ writes FitqRot128");
+    const auto p2 = plan_dflash_shared_act(kVTQ, true, true, false, st);
+    AXD_EXPECT(p2.run_quant_act && p2.quant_vtq_r64 && st.f16 == DFlashActF16Kind::VtqRot64,
+               "Volta VTQ transitions FitqRot128 -> VtqRot64");
+    const auto p3 = plan_dflash_shared_act(kNVFP4, true, true, false, st);
+    AXD_EXPECT(p3.run_cast_raw_f16 && st.f16 == DFlashActF16Kind::RawF16,
+               "Volta NVFP4 restores RawF16 after VtqRot64");
+  }
+
+  std::printf(" [PASS] DFlash Mixed-Precision Shared Activation State Machine (NVFP4/VTQ/FITQ)\n");
 }
 
 }  // namespace
@@ -782,6 +909,7 @@ int main() {
     test_fitq_sp_roundtrip_and_prose_detector();
     test_vision_preprocessing_and_geometry();
     test_blackwell_nvfp4_mxfp_and_planner();
+    test_dflash_shared_act_state();
 #if defined(AXD_HAVE_CUDA)
     test_openai_server_protocol_and_chat();
     test_specinfer_multibranch_unbiasedness();

@@ -1,4 +1,5 @@
 #include "spec/dflash_drafter.h"
+#include "spec/dflash_act_state.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -82,11 +83,11 @@ struct DeviceWeight2D {
 };
 
 inline constexpr bool df_is_vtq(uint32_t t) {
-  return vx::quant::vtq::is_vtq(static_cast<int>(t));
+  return df_type_is_vtq(t);
 }
 
 inline constexpr bool df_is_trellis128(uint32_t t) {
-  return vx::quant::fitq::is_fitq(static_cast<int>(t)) || vx::quant::vtq::is_vtq(static_cast<int>(t));
+  return df_type_is_trellis128(t);
 }
 
 inline constexpr bool df_is_blackwell_fp(uint32_t t) {
@@ -94,7 +95,7 @@ inline constexpr bool df_is_blackwell_fp(uint32_t t) {
 }
 
 inline constexpr bool df_needs_f16_act(uint32_t t) {
-  return df_is_blackwell_fp(t) || (t == static_cast<uint32_t>(vx::GgmlType::F16));
+  return df_type_needs_raw_f16(t);
 }
 
 inline constexpr bool df_is_nvfp4_sp(const DeviceWeight2D& w) {
@@ -1133,6 +1134,7 @@ struct DFlashDrafter::Impl {
   int max_committed_since_reset = 0;
   float eff_embd_scale = 1.0f;
   bool use_wmma_fp16 = false;
+  bool fitq_uses_wmma = false;
 
   double total_ms = 0.0;
   double last_prop_ms = 0.0;
@@ -1233,7 +1235,8 @@ struct DFlashDrafter::Impl {
 
     AXD_DF_CK(cudaSetDevice(device));
     AXD_DF_CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-    use_wmma_fp16 = kern::gpu::device_prefers_wmma_fp16();
+    fitq_uses_wmma = kern::gpu::device_prefers_wmma_fp16();
+    use_wmma_fp16 = fitq_uses_wmma;
 
     eff_embd_scale = (spec.input_embedding_scale > 0.0f) ? spec.input_embedding_scale : 1.0f;
     if (const char* env_sc = std::getenv("AXD_DFLASH_EMBD_SCALE"); env_sc && env_sc[0] != '\0') {
@@ -1402,14 +1405,24 @@ struct DFlashDrafter::Impl {
     if (has_selector) scan_type(w_sel_hidden.type);
     for (const auto& lg : layers) {
       scan_type(lg.wq.type);
-      scan_type(lg.wkv.d_ptr ? lg.wkv.type : lg.wk.type);
+      if (lg.wkv.d_ptr) {
+        scan_type(lg.wkv.type);
+      } else {
+        scan_type(lg.wk.type);
+        scan_type(lg.wv.type);
+      }
       scan_type(lg.wo.type);
-      scan_type(lg.w_gate_up.d_ptr ? lg.w_gate_up.type : lg.ffn_gate.type);
+      if (lg.w_gate_up.d_ptr) {
+        scan_type(lg.w_gate_up.type);
+      } else {
+        scan_type(lg.ffn_gate.type);
+        scan_type(lg.ffn_up.type);
+      }
       scan_type(lg.ffn_down.type);
       if (lg.has_attn_conv) scan_type(lg.w_attn_conv_proj.type);
       if (lg.has_ffn_conv) scan_type(lg.w_ffn_conv_proj.type);
     }
-    const bool fitq_uses_wmma = kern::gpu::device_prefers_wmma_fp16();
+    fitq_uses_wmma = kern::gpu::device_prefers_wmma_fp16();
     use_wmma_fp16 = fitq_uses_wmma || any_vtq_or_bfp;
     if (any_fitq && !fitq_uses_wmma) {
       AXD_DF_CK(cudaMalloc(&d_xq, ic * max_nb128 * sizeof(kern::gpu::FitqAct128)));
@@ -1487,11 +1500,19 @@ struct DFlashDrafter::Impl {
     if (stream) (void)cudaStreamDestroy(stream);
   }
 
+  kern::gpu::FitqAct128* fitq_xq_dst(bool vtq_r64) const {
+    return (!vtq_r64 && !fitq_uses_wmma) ? d_xq : nullptr;
+  }
+
+  __half* rot_f16_dst(bool vtq_r64) const {
+    return (use_wmma_fp16 && (vtq_r64 || fitq_uses_wmma)) ? d_x_rot_f16 : nullptr;
+  }
+
   void quant_act(const float* d_in, int ncols, int M, bool vtq_r64 = false) {
     kern::gpu::launch_quantize_fitq_act(stream, d_in, ncols, M, ncols,
-                                        use_wmma_fp16 ? nullptr : d_xq,
+                                        fitq_xq_dst(vtq_r64),
                                         nullptr, nullptr,
-                                        use_wmma_fp16 ? d_x_rot_f16 : nullptr,
+                                        rot_f16_dst(vtq_r64),
                                         vtq_r64);
   }
 
@@ -1508,22 +1529,49 @@ struct DFlashDrafter::Impl {
     }
   }
 
-  void rmsnorm_and_quant(const float* d_in, const float* d_norm_w, int D, int M, float* d_out,
-                         bool need_fitq_act, bool vtq_r64 = false,
-                         bool want_f16_act = false, bool write_f32 = true) {
+  DFlashSharedActState rmsnorm_and_quant(const float* d_in, const float* d_norm_w, int D, int M, float* d_out,
+                                         bool need_fitq_act, bool vtq_r64 = false,
+                                         bool want_f16_act = false, bool write_f32 = true) {
+    DFlashSharedActState st;
     if (need_fitq_act && (D % 128 == 0)) {
+      kern::gpu::FitqAct128* xq_dst = fitq_xq_dst(vtq_r64);
+      __half* f16_dst = rot_f16_dst(vtq_r64);
       kern::gpu::launch_rmsnorm_and_fitq_act(stream, d_in, D, d_norm_w, D, M, spec.rms_eps,
                                              /*add_unit_offset=*/false, write_f32 ? d_out : nullptr, D, nullptr, 0,
-                                             use_wmma_fp16 ? nullptr : d_xq,
+                                             xq_dst,
                                              nullptr, nullptr,
-                                             use_wmma_fp16 ? d_x_rot_f16 : nullptr,
+                                             f16_dst,
                                              vtq_r64);
+      st.xq_fitq = (xq_dst != nullptr);
+      if (f16_dst != nullptr) {
+        st.f16 = vtq_r64 ? DFlashActF16Kind::VtqRot64 : DFlashActF16Kind::FitqRot128;
+      }
     } else {
+      const bool emit_f32 = write_f32 || need_fitq_act;
+      const bool emit_raw_f16 = want_f16_act && use_wmma_fp16;
       kern::gpu::k_rmsnorm_rows<<<M, 256, 0, stream>>>(
           d_in, D, d_norm_w, D, spec.rms_eps, /*add_unit_offset=*/false,
-          write_f32 ? d_out : nullptr, D, nullptr, 0,
-          (want_f16_act && use_wmma_fp16) ? d_x_rot_f16 : nullptr);
-      if (need_fitq_act) quant_act(d_out, D, M, vtq_r64);
+          emit_f32 ? d_out : nullptr, D, nullptr, 0,
+          emit_raw_f16 ? d_x_rot_f16 : nullptr);
+      if (emit_raw_f16) st.f16 = DFlashActF16Kind::RawF16;
+      if (need_fitq_act) {
+        quant_act(d_out, D, M, vtq_r64);
+        if (fitq_xq_dst(vtq_r64) != nullptr) st.xq_fitq = true;
+        if (rot_f16_dst(vtq_r64) != nullptr) {
+          st.f16 = vtq_r64 ? DFlashActF16Kind::VtqRot64 : DFlashActF16Kind::FitqRot128;
+        }
+      }
+    }
+    return st;
+  }
+
+  void prepare_shared_act(uint32_t weight_type, const float* d_in, int ncols, int M, DFlashSharedActState& st) {
+    const DFlashActPrepPlan plan =
+        plan_dflash_shared_act(weight_type, use_wmma_fp16, fitq_uses_wmma, d_xq != nullptr, st);
+    if (plan.run_quant_act) {
+      quant_act(d_in, ncols, M, plan.quant_vtq_r64);
+    } else if (plan.run_cast_raw_f16) {
+      kern::nvfp4_gpu::launch_cast_f32_to_f16_rows(stream, d_in, ncols, M, ncols, d_x_rot_f16);
     }
   }
 
@@ -1559,6 +1607,19 @@ struct DFlashDrafter::Impl {
                                              /*accumulate=*/false, /*exact_fp32=*/false, /*allow_tc=*/true,
                                              use_wmma_fp16 ? d_x_rot_f16 : nullptr, /*force_wmma_fp16=*/false,
                                              d_w_unpack_scratch, unpack_scratch_bytes, w.fitq_sp);
+  }
+
+  void linear_shared(const DeviceWeight2D& w, const float* d_in, int M, float* d_out, DFlashSharedActState& st) {
+    prepare_shared_act(w.type, d_in, w.ncols, M, st);
+    linear_prequant(w, d_in, M, d_out, /*pre_cast_f16=*/true);
+  }
+
+  void linear_shared_2seg(const DeviceWeight2D& w, const float* d_in, int M,
+                          float* d_out0, int rows0,
+                          float* d_out1, int rows1,
+                          DFlashSharedActState& st) {
+    prepare_shared_act(w.type, d_in, w.ncols, M, st);
+    linear_prequant_2seg(w, d_in, M, d_out0, rows0, d_out1, rows1, /*pre_cast_f16=*/true);
   }
 
   void linear_proj(const DeviceWeight2D& w, const float* d_in, int M, float* d_out,
@@ -1603,8 +1664,9 @@ struct DFlashDrafter::Impl {
     const uint32_t kv_t = layers[0].wkv.d_ptr ? layers[0].wkv.type : layers[0].wk.type;
     const bool kv_is_tr = df_is_trellis128(kv_t);
     const bool kv_is_f16 = df_needs_f16_act(kv_t) && use_wmma_fp16;
-    rmsnorm_and_quant(d_fc_out, d_hidden_norm, spec.n_embd, chunk, d_ctx_feat, kv_is_tr, df_is_vtq(kv_t),
-                      /*want_f16_act=*/kv_is_f16, /*write_f32=*/true);
+    DFlashSharedActState kv_st = rmsnorm_and_quant(d_fc_out, d_hidden_norm, spec.n_embd, chunk, d_ctx_feat,
+                                                   kv_is_tr, df_is_vtq(kv_t),
+                                                   /*want_f16_act=*/kv_is_f16, /*write_f32=*/true);
 
     const int kv_items = chunk * spec.n_head_kv;
     const int kv_grid = std::min(1024, (kv_items + 7) / 8);
@@ -1615,11 +1677,10 @@ struct DFlashDrafter::Impl {
         vx::fail("DFlashDrafter: context overflow at pos {} (cap={})", start_pos + chunk, lg.kv_cap_tokens);
       }
       if (lg.wkv.d_ptr != nullptr) {
-        linear_prequant_2seg(lg.wkv, d_ctx_feat, chunk, d_k_raw, spec.kv_dim(), d_v_raw, spec.kv_dim(),
-                             /*pre_cast_f16=*/kv_is_f16 && df_needs_f16_act(lg.wkv.type));
+        linear_shared_2seg(lg.wkv, d_ctx_feat, chunk, d_k_raw, spec.kv_dim(), d_v_raw, spec.kv_dim(), kv_st);
       } else {
-        linear_prequant(lg.wk, d_ctx_feat, chunk, d_k_raw, /*pre_cast_f16=*/kv_is_f16 && df_needs_f16_act(lg.wk.type));
-        linear_prequant(lg.wv, d_ctx_feat, chunk, d_v_raw, /*pre_cast_f16=*/kv_is_f16 && df_needs_f16_act(lg.wv.type));
+        linear_shared(lg.wk, d_ctx_feat, chunk, d_k_raw, kv_st);
+        linear_shared(lg.wv, d_ctx_feat, chunk, d_v_raw, kv_st);
       }
 
       const int ring_or_cap = lg.is_sliding ? lg.swa_ring_cap : lg.kv_cap_tokens;
@@ -1797,19 +1858,19 @@ void DFlashDrafter::propose_block(int32_t root_token,
       const bool q_is_tr = df_is_trellis128(lg.wq.type);
       const bool q_is_vtq = df_is_vtq(lg.wq.type);
       const bool q_is_f16 = df_needs_f16_act(lg.wq.type) && impl_->use_wmma_fp16;
-      const uint32_t kv_t = lg.wkv.d_ptr ? lg.wkv.type : lg.wk.type;
-      const bool kv_is_f16 = df_needs_f16_act(kv_t) && impl_->use_wmma_fp16;
       const bool qkv_skip_f32 = df_is_nvfp4_sp(lg.wq) &&
                                 (lg.wkv.d_ptr ? df_is_nvfp4_sp(lg.wkv) : (df_is_nvfp4_sp(lg.wk) && df_is_nvfp4_sp(lg.wv))) &&
                                 impl_->use_wmma_fp16;
+      DFlashSharedActState attn_st;
       if (lg.has_attn_conv) {
         const bool cproj_tr = df_is_trellis128(lg.w_attn_conv_proj.type);
         const bool cproj_vtq = df_is_vtq(lg.w_attn_conv_proj.type);
         const bool cproj_f16 = df_needs_f16_act(lg.w_attn_conv_proj.type) && impl_->use_wmma_fp16;
         impl_->df_pt0();
-        impl_->rmsnorm_and_quant(impl_->d_x, lg.d_attn_norm, s.n_embd, q_len, impl_->d_x_norm,
-                                 cproj_tr, cproj_vtq, /*want_f16_act=*/cproj_f16, /*write_f32=*/true);
-        impl_->linear_prequant(lg.w_attn_conv_proj, impl_->d_x_norm, q_len, impl_->d_conv_dyn, /*pre_cast_f16=*/cproj_f16);
+        DFlashSharedActState cproj_st = impl_->rmsnorm_and_quant(
+            impl_->d_x, lg.d_attn_norm, s.n_embd, q_len, impl_->d_x_norm,
+            cproj_tr, cproj_vtq, /*want_f16_act=*/cproj_f16, /*write_f32=*/true);
+        impl_->linear_shared(lg.w_attn_conv_proj, impl_->d_x_norm, q_len, impl_->d_conv_dyn, cproj_st);
         impl_->df_pt1(3);  // Conv_Proj
         impl_->df_pt0();
         k_grouped_dynamic_causal_conv<<<conv_blocks, 256, 0, impl_->stream>>>(
@@ -1818,23 +1879,22 @@ void DFlashDrafter::propose_block(int32_t root_token,
             qkv_skip_f32 ? nullptr : impl_->d_conv_tmp,
             q_is_f16 ? impl_->d_x_rot_f16 : nullptr);
         d_attn_in = impl_->d_conv_tmp;
-        if (q_is_tr) impl_->quant_act(d_attn_in, s.n_embd, q_len, q_is_vtq);
+        if (q_is_f16) attn_st.f16 = DFlashActF16Kind::RawF16;
         impl_->df_pt1(4);  // Conv_Op
       } else {
         impl_->df_pt0();
-        impl_->rmsnorm_and_quant(impl_->d_x, lg.d_attn_norm, s.n_embd, q_len, impl_->d_x_norm,
-                                 q_is_tr, q_is_vtq, /*want_f16_act=*/q_is_f16, /*write_f32=*/!qkv_skip_f32);
+        attn_st = impl_->rmsnorm_and_quant(impl_->d_x, lg.d_attn_norm, s.n_embd, q_len, impl_->d_x_norm,
+                                           q_is_tr, q_is_vtq, /*want_f16_act=*/q_is_f16, /*write_f32=*/!qkv_skip_f32);
         impl_->df_pt1(4);
       }
 
       impl_->df_pt0();
-      impl_->linear_prequant(lg.wq, d_attn_in, q_len, impl_->d_q, /*pre_cast_f16=*/q_is_f16);
+      impl_->linear_shared(lg.wq, d_attn_in, q_len, impl_->d_q, attn_st);
       if (lg.wkv.d_ptr != nullptr) {
-        impl_->linear_prequant_2seg(lg.wkv, d_attn_in, q_len, impl_->d_k_raw, s.kv_dim(), impl_->d_v_raw, s.kv_dim(),
-                                    /*pre_cast_f16=*/q_is_f16 && kv_is_f16);
+        impl_->linear_shared_2seg(lg.wkv, d_attn_in, q_len, impl_->d_k_raw, s.kv_dim(), impl_->d_v_raw, s.kv_dim(), attn_st);
       } else {
-        impl_->linear_prequant(lg.wk, d_attn_in, q_len, impl_->d_k_raw, /*pre_cast_f16=*/q_is_f16 && kv_is_f16);
-        impl_->linear_prequant(lg.wv, d_attn_in, q_len, impl_->d_v_raw, /*pre_cast_f16=*/q_is_f16 && kv_is_f16);
+        impl_->linear_shared(lg.wk, d_attn_in, q_len, impl_->d_k_raw, attn_st);
+        impl_->linear_shared(lg.wv, d_attn_in, q_len, impl_->d_v_raw, attn_st);
       }
       impl_->df_pt1(5);  // QKV_Lin
 
@@ -1905,14 +1965,16 @@ void DFlashDrafter::propose_block(int32_t root_token,
       const bool gu_skip_f32 = (lg.w_gate_up.d_ptr ? df_is_nvfp4_sp(lg.w_gate_up)
                                                    : (df_is_nvfp4_sp(lg.ffn_gate) && df_is_nvfp4_sp(lg.ffn_up))) &&
                                impl_->use_wmma_fp16;
+      DFlashSharedActState ffn_st;
       if (lg.has_ffn_conv) {
         const bool fproj_tr = df_is_trellis128(lg.w_ffn_conv_proj.type);
         const bool fproj_vtq = df_is_vtq(lg.w_ffn_conv_proj.type);
         const bool fproj_f16 = df_needs_f16_act(lg.w_ffn_conv_proj.type) && impl_->use_wmma_fp16;
         impl_->df_pt0();
-        impl_->rmsnorm_and_quant(impl_->d_x, lg.d_ffn_norm, s.n_embd, q_len, impl_->d_x_norm,
-                                 fproj_tr, fproj_vtq, /*want_f16_act=*/fproj_f16, /*write_f32=*/true);
-        impl_->linear_prequant(lg.w_ffn_conv_proj, impl_->d_x_norm, q_len, impl_->d_conv_dyn, /*pre_cast_f16=*/fproj_f16);
+        DFlashSharedActState fproj_st = impl_->rmsnorm_and_quant(
+            impl_->d_x, lg.d_ffn_norm, s.n_embd, q_len, impl_->d_x_norm,
+            fproj_tr, fproj_vtq, /*want_f16_act=*/fproj_f16, /*write_f32=*/true);
+        impl_->linear_shared(lg.w_ffn_conv_proj, impl_->d_x_norm, q_len, impl_->d_conv_dyn, fproj_st);
         impl_->df_pt1(3);  // Conv_Proj
         impl_->df_pt0();
         k_grouped_dynamic_causal_conv<<<conv_blocks, 256, 0, impl_->stream>>>(
@@ -1921,22 +1983,21 @@ void DFlashDrafter::propose_block(int32_t root_token,
             gu_skip_f32 ? nullptr : impl_->d_conv_tmp,
             gu_is_f16 ? impl_->d_x_rot_f16 : nullptr);
         d_ffn_in = impl_->d_conv_tmp;
-        if (gu_is_tr) impl_->quant_act(d_ffn_in, s.n_embd, q_len, gu_is_vtq);
+        if (gu_is_f16) ffn_st.f16 = DFlashActF16Kind::RawF16;
         impl_->df_pt1(4);  // Conv_Op
       } else {
         impl_->df_pt0();
-        impl_->rmsnorm_and_quant(impl_->d_x, lg.d_ffn_norm, s.n_embd, q_len, impl_->d_x_norm,
-                                 gu_is_tr, gu_is_vtq, /*want_f16_act=*/gu_is_f16, /*write_f32=*/!gu_skip_f32);
+        ffn_st = impl_->rmsnorm_and_quant(impl_->d_x, lg.d_ffn_norm, s.n_embd, q_len, impl_->d_x_norm,
+                                          gu_is_tr, gu_is_vtq, /*want_f16_act=*/gu_is_f16, /*write_f32=*/!gu_skip_f32);
         impl_->df_pt1(4);
       }
 
       impl_->df_pt0();
       if (lg.w_gate_up.d_ptr != nullptr) {
-        impl_->linear_prequant_2seg(lg.w_gate_up, d_ffn_in, q_len, impl_->d_gate_buf, s.n_ff, impl_->d_up_buf, s.n_ff,
-                                    /*pre_cast_f16=*/gu_is_f16);
+        impl_->linear_shared_2seg(lg.w_gate_up, d_ffn_in, q_len, impl_->d_gate_buf, s.n_ff, impl_->d_up_buf, s.n_ff, ffn_st);
       } else {
-        impl_->linear_prequant(lg.ffn_gate, d_ffn_in, q_len, impl_->d_gate_buf, /*pre_cast_f16=*/gu_is_f16);
-        impl_->linear_prequant(lg.ffn_up, d_ffn_in, q_len, impl_->d_up_buf, /*pre_cast_f16=*/gu_is_f16);
+        impl_->linear_shared(lg.ffn_gate, d_ffn_in, q_len, impl_->d_gate_buf, ffn_st);
+        impl_->linear_shared(lg.ffn_up, d_ffn_in, q_len, impl_->d_up_buf, ffn_st);
       }
       impl_->df_pt1(8);  // FFN_GateUp
 
@@ -1949,9 +2010,9 @@ void DFlashDrafter::propose_block(int32_t root_token,
         kern::gpu::launch_glu_and_fitq_act(impl_->stream, impl_->d_gate_buf, impl_->d_up_buf,
                                            q_len, s.n_ff, /*is_geglu=*/false,
                                            /*d_h_opt=*/nullptr,
-                                           impl_->use_wmma_fp16 ? nullptr : impl_->d_xq,
+                                           impl_->fitq_xq_dst(down_is_vtq),
                                            nullptr, nullptr,
-                                           impl_->use_wmma_fp16 ? impl_->d_x_rot_f16 : nullptr,
+                                           impl_->rot_f16_dst(down_is_vtq),
                                            down_is_vtq);
         impl_->linear_prequant(lg.ffn_down, impl_->d_gate_buf, q_len, impl_->d_proj_tmp);
       } else {
@@ -1988,13 +2049,12 @@ void DFlashDrafter::propose_block(int32_t root_token,
     const bool sel_vtq = impl_->has_selector && df_is_vtq(impl_->w_sel_hidden.type);
     const bool sel_f16 = impl_->has_selector && df_needs_f16_act(impl_->w_sel_hidden.type) && impl_->use_wmma_fp16;
     const bool norm_fused_f16 = (!head_tr && !sel_tr) && (head_f16 || sel_f16);
-    impl_->rmsnorm_and_quant(impl_->d_x + s.n_embd, impl_->d_output_norm, s.n_embd, n_draft,
-                             impl_->d_x_norm, head_tr || sel_tr, head_tr ? head_vtq : sel_vtq,
-                             /*want_f16_act=*/norm_fused_f16, /*write_f32=*/true);
+    DFlashSharedActState out_st = impl_->rmsnorm_and_quant(
+        impl_->d_x + s.n_embd, impl_->d_output_norm, s.n_embd, n_draft,
+        impl_->d_x_norm, head_tr || sel_tr, head_tr ? head_vtq : sel_vtq,
+        /*want_f16_act=*/norm_fused_f16, /*write_f32=*/true);
 
-    if (head_f16 && !norm_fused_f16) {
-      kern::nvfp4_gpu::launch_cast_f32_to_f16_rows(impl_->stream, impl_->d_x_norm, s.n_embd, n_draft, s.n_embd, impl_->d_x_rot_f16);
-    }
+    impl_->prepare_shared_act(head.type, impl_->d_x_norm, s.n_embd, n_draft, out_st);
     kern::gpu::launch_dense_linear_cuda(impl_->stream, head.type, head.d_weight, head.row_bytes,
                                         head.n_vocab, s.n_embd, impl_->d_x_norm, s.n_embd,
                                         impl_->d_xq,
@@ -2008,14 +2068,7 @@ void DFlashDrafter::propose_block(int32_t root_token,
 
     if (impl_->has_selector) {
       impl_->df_pt0();
-      if (sel_tr && (!head_tr || head_vtq == sel_vtq) && !head_f16) {
-        impl_->linear_prequant(impl_->w_sel_hidden, impl_->d_x_norm, n_draft, impl_->d_sel_hidden);
-      } else {
-        // Reuse unrotated `d_x_rot_f16` when `head` ALSO used unrotated FP16; otherwise cast cleanly from `d_x_norm`!
-        const bool sel_reuse_f16 = sel_f16 && (norm_fused_f16 || head_f16);
-        impl_->linear_proj(impl_->w_sel_hidden, impl_->d_x_norm, n_draft, impl_->d_sel_hidden,
-                           /*pre_cast_f16=*/sel_reuse_f16);
-      }
+      impl_->linear_shared(impl_->w_sel_hidden, impl_->d_x_norm, n_draft, impl_->d_sel_hidden, out_st);
       impl_->df_pt1(11);  // SelHidden
 
       impl_->df_pt0();
