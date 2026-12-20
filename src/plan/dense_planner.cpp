@@ -248,7 +248,7 @@ HardwareEnvelope make_preset_card(std::string_view slug) {
     e.cc_minor = 0;
     e.is_wddm = true;
     e.vram_total_bytes = 16ull * 1024 * 1024 * 1024;
-    e.vram_free_bytes = 14800ull * 1024 * 1024;
+    e.vram_free_bytes = 15200ull * 1024 * 1024;
     e.gddr_bw_gbs = 410.0;
     e.pcie_h2d_bw_gbs = 24.0;
     e.cpu_avx2_bw_gbs = 60.0;
@@ -270,7 +270,7 @@ HardwareEnvelope make_preset_card(std::string_view slug) {
     e.cc_minor = 0;
     e.is_wddm = true;
     e.vram_total_bytes = 12ull * 1024 * 1024 * 1024;
-    e.vram_free_bytes = 10900ull * 1024 * 1024;
+    e.vram_free_bytes = 11350ull * 1024 * 1024;
     e.gddr_bw_gbs = 620.0;
     e.pcie_h2d_bw_gbs = 48.0;
     e.cpu_avx2_bw_gbs = 60.0;
