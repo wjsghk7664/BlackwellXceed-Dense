@@ -11,13 +11,12 @@ Consumer Windows WDDM VRAM-Tiered Presets (embed_tokens kept in Host RAM -> 0.00
        * 52L Attn (q/k/v/gate/o) + lm_head + embed_tokens: 100% bit-exact Meta QAT NVFP4 (zero re-quant loss!)
        * 52L FFN (gate/up/down): native sm_120a `VTQ_T3P5` (~18.93 dB SQNR)
        * Total with DFlash-2 NVFP4 (1.42G) + 32K INT8 KV + WS = ~13.6 GiB <= 14.0 GiB Windows WDDM (0% paging!)
-  3. `--preset win12g` (3.19 bpw, 9.86 GiB VRAM — RTX 5070 12GB Windows WDDM, Pure AR / Suffix, Highest Quality!):
-       * lm_head + embed_tokens: 100% bit-exact Meta QAT NVFP4
-       * 52L Attn + 52L FFN: native `VTQ_T3` (zero T2P5 degradation!)
-       * Total with 32K INT8 KV + WS = ~10.34 GiB <= 10.4 GiB Windows 12GB WDDM!
-  4. `--preset win12g-dflash` (2.85 bpw, 8.95 GiB VRAM — RTX 5070 12GB Windows WDDM WITH DFlash-2!):
-       * lm_head + embed_tokens: QAT NVFP4 | 52L Attn + 13L Global FFN: `VTQ_T3` | 39L Local FFN: `VTQ_T2P5`
-       * Total with DFlash-2 VTQ_T3 (~1.05G) + 16K INT8 KV + WS = ~10.38 GiB <= 10.4 GiB Windows 12GB WDDM!
+  3. `--preset win12g` (3.15 bpw preset / ~3.22 bpw GGUF, ~10.06 GiB @4K — RTX 5070 12GB Windows WDDM, Pure AR, High Quality!):
+       * embed_tokens: Meta QAT NVFP4 (Host RAM) | lm_head: `VTQ_T3P5` | 52L Attn + 52L FFN: `VTQ_T3`
+       * Full-VRAM AR: 32K Win WDDM (10.24 / 10.27 GiB strict guard) / 128K Linux (10.87 / 11.08 GiB)
+  4. `--preset win12g-dflash` (2.85 bpw preset / ~2.94 bpw GGUF, ~9.15 GiB AR / ~10.57 GiB +DF2-T3 @4K — RTX 5070 12GB!):
+       * embed_tokens: Meta QAT NVFP4 (Host RAM) | lm_head: `VTQ_T3P5` | 52L Attn + 13L Global FFN: `VTQ_T3` | 39L Local FFN: `VTQ_T2P5`
+       * Full-VRAM: 160K Win / 256K Linux (Pure AR), or 24K Linux Full-VRAM (+DFlash-2 VTQ_T3)
 
 Copyright 2026 BlackwellXceed-Dense Contributors
 SPDX-License-Identifier: Apache-2.0

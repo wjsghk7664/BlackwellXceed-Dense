@@ -62,6 +62,7 @@ static __global__ void __launch_bounds__(256) k_rmsnorm_rows(
     float* __restrict__ y_mapped = nullptr, int ldm = 0,
     __half* __restrict__ y_f16 = nullptr) {
   __shared__ float warp_sums[8];
+  __shared__ float s_bcast;
   const int m = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
@@ -94,11 +95,11 @@ static __global__ void __launch_bounds__(256) k_rmsnorm_rows(
   if (warp == 0) {
     float tot = (lane < 8) ? warp_sums[lane] : 0.0f;
     tot = warp_reduce_sum(tot);
-    if (lane == 0) warp_sums[0] = rsqrtf(tot / static_cast<float>(D) + eps);
+    if (lane == 0) s_bcast = rsqrtf(tot / static_cast<float>(D) + eps);
   }
   __syncthreads();
 
-  const float inv_rms = warp_sums[0];
+  const float inv_rms = s_bcast;
   if (vec4 && (!ym || ((ldy & 3) == 0)) && (!mm || ((ldm & 3) == 0))) {
     const int D4 = D >> 2;
     const float4* x4 = reinterpret_cast<const float4*>(xm);
@@ -2093,6 +2094,7 @@ static __global__ void __launch_bounds__(256) k_sublayer_postnorm_residual(
     const float* __restrict__ block_exit_scalar_ptr,  // [1] device pointer at FFN block exit, or nullptr
     int D, float eps, bool norm_add_unit) {
   __shared__ float warp_sums[8];
+  __shared__ float s_bcast;
   const int m = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
@@ -2145,11 +2147,11 @@ static __global__ void __launch_bounds__(256) k_sublayer_postnorm_residual(
   if (warp == 0) {
     float tot = (lane < 8) ? warp_sums[lane] : 0.0f;
     tot = warp_reduce_sum(tot);
-    if (lane == 0) warp_sums[0] = rsqrtf(tot / static_cast<float>(D) + eps);
+    if (lane == 0) s_bcast = rsqrtf(tot / static_cast<float>(D) + eps);
   }
   __syncthreads();
 
-  const float inv_rms = warp_sums[0];
+  const float inv_rms = s_bcast;
   if (vec4) {
     const int D4 = D >> 2;
     float4* r4 = reinterpret_cast<float4*>(res_m);

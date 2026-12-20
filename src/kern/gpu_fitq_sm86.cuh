@@ -243,6 +243,7 @@ static __global__ void __launch_bounds__(256) k_rmsnorm_and_rot128(
     __half* __restrict__ x_rot_f16,
     bool vtq_r64 = false) {
   __shared__ float warp_sums[8];
+  __shared__ float s_bcast;
   const int m = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
@@ -275,11 +276,11 @@ static __global__ void __launch_bounds__(256) k_rmsnorm_and_rot128(
     float tot = (lane < 8) ? warp_sums[lane] : 0.0f;
 #pragma unroll
     for (int mask = 16; mask > 0; mask >>= 1) tot += __shfl_xor_sync(0xFFFFFFFFu, tot, mask);
-    if (lane == 0) warp_sums[0] = rsqrtf(tot / static_cast<float>(D) + eps);
+    if (lane == 0) s_bcast = rsqrtf(tot / static_cast<float>(D) + eps);
   }
   __syncthreads();
 
-  const float inv_rms = warp_sums[0];
+  const float inv_rms = s_bcast;
   const int nb = D >> 7;
   const bool vec4 = ((ldx & 3) == 0);
   for (int b = warp; b < nb; b += 8) {
@@ -335,6 +336,7 @@ static __global__ void __launch_bounds__(256) k_postnorm_res_and_rmsnorm_rot128(
     __half* __restrict__ x_rot_f16,
     bool vtq_r64 = false) {
   __shared__ float warp_sums[8];
+  __shared__ float s_bcast;
   const int m = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
@@ -362,10 +364,10 @@ static __global__ void __launch_bounds__(256) k_postnorm_res_and_rmsnorm_rot128(
       float tot = (lane < 8) ? warp_sums[lane] : 0.0f;
 #pragma unroll
       for (int mask = 16; mask > 0; mask >>= 1) tot += __shfl_xor_sync(0xFFFFFFFFu, tot, mask);
-      if (lane == 0) warp_sums[0] = rsqrtf(tot / static_cast<float>(D) + post_eps);
+      if (lane == 0) s_bcast = rsqrtf(tot / static_cast<float>(D) + post_eps);
     }
     __syncthreads();
-    inv_post = warp_sums[0];
+    inv_post = s_bcast;
   }
 
   // Pass 2: Update `res_m` in-place AND simultaneously accumulate `sq_next` for the next sublayer's RMSNorm!
@@ -409,12 +411,12 @@ static __global__ void __launch_bounds__(256) k_postnorm_res_and_rmsnorm_rot128(
     float tot = (lane < 8) ? warp_sums[lane] : 0.0f;
 #pragma unroll
     for (int mask = 16; mask > 0; mask >>= 1) tot += __shfl_xor_sync(0xFFFFFFFFu, tot, mask);
-    if (lane == 0) warp_sums[0] = rsqrtf(tot / static_cast<float>(D) + next_eps);
+    if (lane == 0) s_bcast = rsqrtf(tot / static_cast<float>(D) + next_eps);
   }
   __syncthreads();
 
   // Pass 3: `res_m` is L1-hot in this exact CTA -> apply `next_w` + FWHT-128/2x64 directly into `x_rot_f16`!
-  const float inv_next = warp_sums[0];
+  const float inv_next = s_bcast;
   const int nb = D >> 7;
   for (int b = warp; b < nb; b += 8) {
     const int base = b * 128 + lane * 4;
@@ -2207,6 +2209,10 @@ inline bool device_prefers_wmma_fp16() {
   return current_device_cc_major() == 7;  // Volta sm_70 (Tesla V100) & Turing sm_75 (Tesla T4)
 }
 
+inline bool device_supports_sm120a_fp4(cudaStream_t stream = nullptr) {
+  return (current_device_cc_major() >= 12) && vx::gpu::compiled_binary_has_sm120a_fp4(stream);
+}
+
 inline void launch_quantize_fitq_act(cudaStream_t stream, const float* d_x, int ldx, int M, int K,
                                      FitqAct128* d_xq,
                                      float* d_x_rot = nullptr,
@@ -2828,7 +2834,7 @@ template <int VTYPE>
 inline void prefetch_vtq_strip0_sm70_typed(cudaStream_t stream, const uint8_t* d_w, int N_total, int K,
                                            int max_strip_rows, void* d_scratch, size_t scratch_bytes, bool is_qp) {
   if (!d_w || !d_scratch || N_total <= 0 || K <= 0) return;
-  if (current_device_cc_major() >= 12 && bxd_mxfp8_vtq_prefill() && (K & 127) == 0) return;
+  if (device_supports_sm120a_fp4(stream) && bxd_mxfp8_vtq_prefill() && (K & 127) == 0) return;
   cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
   if (cudaStreamIsCapturing(stream, &cap_st) != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) return;
   VoltaPrefillOverlapPool* ov = get_volta_prefill_overlap();
@@ -3028,7 +3034,7 @@ inline void dispatch_vtq_linear_typed(cudaStream_t stream, const uint8_t* d_w, i
     const int cc_maj = current_device_cc_major();
     if ((force_wmma_fp16 || cc_maj >= 7) && d_x_rot_qp_f16 != nullptr) {
       if (M >= 32 && d_w_unpack_scratch != nullptr) {
-        if (cc_maj >= 12 && bxd_mxfp8_vtq_prefill() && (K & 127) == 0) {
+        if (device_supports_sm120a_fp4(stream) && bxd_mxfp8_vtq_prefill() && (K & 127) == 0) {
           if (mxfp8_gpu::launch_vtq_mxfp8_prefill_sm120<VTYPE, OutSeg4>(
                   stream, d_w, N, K, d_x_rot_qp_f16, M, out_segs, accumulate,
                   d_w_unpack_scratch, unpack_scratch_bytes, is_qp)) {
@@ -3062,7 +3068,7 @@ inline void dispatch_vtq_linear_typed(cudaStream_t stream, const uint8_t* d_w, i
 inline void prefetch_nvfp4_strip0_cuda(cudaStream_t stream, const uint8_t* d_w, int N_total, int K,
                                        int max_strip_rows, void* d_scratch, size_t scratch_bytes, bool is_sp) {
   if (!d_w || !d_scratch || N_total <= 0 || K <= 0 || (K & 63) != 0) return;
-  if (current_device_cc_major() >= 12 && bxd_w4a4_mode() != 0 && is_sp && (K & 127) == 0 && (N_total & 7) == 0) return;
+  if (device_supports_sm120a_fp4(stream) && bxd_w4a4_mode() != 0 && is_sp && (K & 127) == 0 && (N_total & 7) == 0) return;
   cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
   if (cudaStreamIsCapturing(stream, &cap_st) != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) return;
   VoltaPrefillOverlapPool* ov = get_volta_prefill_overlap();
@@ -3203,7 +3209,7 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
   }
   const int cc_maj = current_device_cc_major();
   const int w4a4_mode = bxd_w4a4_mode();
-  if (cc_maj >= 12 && w4a4_mode != 0 && is_sp && M >= 32 && (K & 127) == 0 && (N & 7) == 0 &&
+  if (device_supports_sm120a_fp4(stream) && w4a4_mode != 0 && is_sp && M >= 32 && (K & 127) == 0 && (N & 7) == 0 &&
       d_w_unpack_scratch != nullptr) {
     const bool two_term = (w4a4_mode == 3) || (w4a4_mode == 1 && prefer_two_term);
     if (nvfp4_w4a4::launch_nvfp4_w4a4_gemm_sm120(
@@ -3344,7 +3350,7 @@ inline void dispatch_mxfp_linear_sm120(cudaStream_t stream, uint32_t type, const
   if (N <= 0 || M <= 0) return;
   const bool is_fp8 = (type == static_cast<uint32_t>(vx::GgmlType::MXFP8));
   if (is_fp8 && !exact_fp32 && allow_tc && M >= 32 && (K & 127) == 0 &&
-      current_device_cc_major() >= 12 && bxd_mxfp8_native_gemm() &&
+      device_supports_sm120a_fp4(stream) && bxd_mxfp8_native_gemm() &&
       d_w_unpack_scratch != nullptr &&
       ((reinterpret_cast<uintptr_t>(d_w) & 3u) == 0u) && ((rb & 3u) == 0u)) {
     if (mxfp8_gpu::launch_native_mxfp8_gemm_sm120(

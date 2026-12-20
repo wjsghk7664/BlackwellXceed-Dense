@@ -1059,7 +1059,7 @@ struct HybridDenseEngine::Impl {
             }
           }
           const bool pure_nvfp4_w4a4 = (!any_fitq_weights) && (!any_vtq_layer) &&
-                                       (kern::gpu::current_device_cc_major() >= 12) &&
+                                       kern::gpu::device_supports_sm120a_fp4(compute_stream) &&
                                        (kern::gpu::bxd_w4a4_mode() != 0);
           const size_t full_b = static_cast<size_t>(max_n_ff) * spec.n_embd * sizeof(__half);
           const size_t w4a4_need = kern::nvfp4_w4a4::required_act_scratch_bytes(max_batch, max_k_dim, true);
@@ -1269,8 +1269,9 @@ struct HybridDenseEngine::Impl {
 
   void quant_fitq_act(const float* d_in, int ld, int M, int K, bool force_need_xq = false, bool vtq_r64 = false) {
     const bool f16_rot = need_wmma_f16_rot(M);
+    const bool fitq_uses_wmma = cfg.force_wmma_fp16 || kern::gpu::device_prefers_wmma_fp16();
     const bool skip_i8_act = (!force_need_xq && skip_int8_xq_for_sp()) ||
-                             (!vtq_r64 && f16_rot && (M >= 64) && ((spec.n_embd & 15) == 0) &&
+                             (!vtq_r64 && fitq_uses_wmma && f16_rot && (M >= 64) && ((spec.n_embd & 15) == 0) &&
                               ((max_q_dim & 15) == 0) && ((max_kv_dim & 15) == 0) &&
                               ((max_n_ff & 15) == 0) && ((spec.n_vocab & 15) == 0));
     kern::gpu::launch_quantize_fitq_act(compute_stream, d_in, ld, M, K,
@@ -1302,7 +1303,7 @@ struct HybridDenseEngine::Impl {
     if (!vx::quant::nvfp4::is_nvfp4(static_cast<int>(type))) return false;
     if (M < 32 || (K & 127) != 0 || (N & 7) != 0) return false;
     if (d_w_full_f16 == nullptr || w_full_f16_bytes == 0) return false;
-    if (kern::gpu::current_device_cc_major() < 12) return false;
+    if (!kern::gpu::device_supports_sm120a_fp4(compute_stream)) return false;
     const int mode = kern::gpu::bxd_w4a4_mode();
     if (mode == 0) return false;
     two_term_out = (mode == 3) || (mode == 1 && !in_ffn_phase);

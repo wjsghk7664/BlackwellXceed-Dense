@@ -761,12 +761,62 @@ void test_blackwell_nvfp4_mxfp_and_planner() {
       static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4),
       static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4),
       static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4));
+  AXD_EXPECT(nv32_spec.layers[0].is_sliding && nv32_spec.layers[0].sliding_window == 2048,
+             "Muse-Glimmer local SWA window is 2048");
+  AXD_EXPECT(!nv32_spec.layers[3].is_sliding && nv32_spec.layers[3].sliding_window == 0,
+             "Muse-Glimmer global attention layer has sliding_window=0");
   const auto hw_5090 = axd::plan::make_preset_card("rtx5090-32g");
   const auto sp32 = axd::plan::build_split_plan(nv32_spec, hw_5090, po);
   AXD_EXPECT(sp32.host_pinned_dma_bytes == 0 && sp32.host_avx2_ram_bytes == 0,
              "RTX 5090 32GB Pure QAT NVFP4 + DFlash-2 + 32K KV fits 100% Full-VRAM");
 
-  std::printf(" [PASS] Blackwell NVFP4/MXFP4/MXFP8 (SQNR=%.2f dB), NVFP4-SP Pack & Win16G/32G WDDM Planner\n", sqnr_db);
+  // 3) Verify exact Windows WDDM vs Linux Full-VRAM AR context limits documented in README
+  {
+    axd::plan::PlanOptions ar256;
+    ar256.max_context = 262144;
+    ar256.spec_window_m = 1;
+    ar256.drafter_vram_bytes = 0;
+    const auto sp16_ar = axd::plan::build_split_plan(win16_spec, hw_5060ti_win, ar256);
+    AXD_EXPECT(sp16_ar.host_pinned_dma_bytes == 0 && sp16_ar.host_avx2_ram_bytes == 0,
+               "Win16G Pure AR 256K INT8 KV fits 100% Full-VRAM under RTX 5060 Ti 16GB WDDM");
+
+    const auto win12_spec = axd::model::make_preset_spec(
+        "muse-glimmer-30b",
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3P5),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3));
+    const auto hw_5070_win = axd::plan::make_preset_card("rtx5070-12g-win");
+    const auto hw_5070_lin = axd::plan::make_preset_card("rtx5070-12g");
+
+    axd::plan::PlanOptions ar32;
+    ar32.max_context = 32768;
+    ar32.spec_window_m = 1;
+    ar32.drafter_vram_bytes = 0;
+    const auto sp12_win32 = axd::plan::build_split_plan(win12_spec, hw_5070_win, ar32);
+    AXD_EXPECT(sp12_win32.host_pinned_dma_bytes == 0 && sp12_win32.host_avx2_ram_bytes == 0,
+               "Win12G High-Q Pure AR 32K INT8 KV fits 100% Full-VRAM under RTX 5070 12GB WDDM");
+
+    axd::plan::PlanOptions ar128 = ar32;
+    ar128.max_context = 131072;
+    const auto sp12_lin128 = axd::plan::build_split_plan(win12_spec, hw_5070_lin, ar128);
+    AXD_EXPECT(sp12_lin128.host_pinned_dma_bytes == 0 && sp12_lin128.host_avx2_ram_bytes == 0,
+               "Win12G High-Q Pure AR 128K INT8 KV fits 100% Full-VRAM on RTX 5070 12GB Linux");
+
+    const auto win12df_spec = axd::model::make_preset_spec(
+        "muse-glimmer-30b",
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T2P5),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3P5),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3));
+    axd::plan::PlanOptions ar160 = ar32;
+    ar160.max_context = 163840;
+    const auto sp12df_win160 = axd::plan::build_split_plan(win12df_spec, hw_5070_win, ar160);
+    AXD_EXPECT(sp12df_win160.host_pinned_dma_bytes == 0 && sp12df_win160.host_avx2_ram_bytes == 0,
+               "Win12G-DFlash Pure AR 160K INT8 KV fits 100% Full-VRAM under RTX 5070 12GB WDDM");
+  }
+
+  std::printf(" [PASS] Blackwell NVFP4/MXFP4/MXFP8 (SQNR=%.2f dB), NVFP4-SP Pack & Win12G/16G/32G WDDM Planner\n", sqnr_db);
 }
 
 }  // namespace

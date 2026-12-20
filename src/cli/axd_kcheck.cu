@@ -975,7 +975,7 @@ int run_gpu_kcheck(int device) {
       float embd_diff = 0.0f;
       for (int i = 0; i < 8 * K; ++i) embd_diff = std::max(embd_diff, std::fabs(h_embd[i] - w_deq[i]));
 
-      const bool w4a4_active = (kern::gpu::current_device_cc_major() >= 12) && (kern::gpu::bxd_w4a4_mode() != 0);
+      const bool w4a4_active = kern::gpu::device_supports_sm120a_fp4() && (kern::gpu::bxd_w4a4_mode() != 0);
       const double pf_min_cos = w4a4_active ? 0.975 : 0.99995;
       const bool ok_nv = (cos1 > 0.99995) && (cos16 > 0.99995) && (cospf > pf_min_cos) &&
                          (m6_m16_diff < 1e-5f) && (embd_diff < 1e-5f);
@@ -1045,7 +1045,7 @@ int run_gpu_kcheck(int device) {
       const double c1 = cosine_similarity(ref1, h_y1);
       const double c32 = cosine_similarity(y_ref, h_y32);
       const bool native_mx8 = (mxt == static_cast<uint32_t>(vx::GgmlType::MXFP8)) &&
-                              (kern::gpu::current_device_cc_major() >= 12) && kern::gpu::bxd_mxfp8_native_gemm();
+                              kern::gpu::device_supports_sm120a_fp4() && kern::gpu::bxd_mxfp8_native_gemm();
       const double c32_min = native_mx8 ? 0.9980 : 0.99995;
       const bool ok_mx = (c1 > 0.99995) && (c32 > c32_min);
       if (!ok_mx) ++failures;
@@ -1167,7 +1167,7 @@ int run_gpu_kcheck(int device) {
     //     - VTQ_T3P5 -> MXFP8 185-TFLOPS Strip GEMM (2-segment OutSeg4)
     //     - Native 33B GGML_MXFP8 185-TFLOPS GEMM (both 64x64 and 128x128 tiles!)
     //     - FlashAttention-2 m16n8k16 d128 sm_80+ (FP16 & INT8 KV, Global + SWA + Softcap!)
-    if (kern::gpu::current_device_cc_major() >= 12) {
+    if (kern::gpu::device_supports_sm120a_fp4()) {
       std::printf("\n[Suite 5d] Blackwell sm_120a Sprint B Native W4A4 / MXFP8 / FlashPrefill Kernels\n");
       const int M_b = 160;
       const int N_b = 256;
@@ -1417,11 +1417,11 @@ int run_gpu_kcheck(int device) {
                     ok_vm ? "PASS" : "FAIL", M_b, N_b, K_b, c0, c1);
       }
 
-      // 5d.3) Native 33B GGML_MXFP8 GEMM (tests BOTH 64x64 small tile AND 128x128 large tile!)
+      // 5d.3) Native 33B GGML_MXFP8 GEMM (tests BOTH 64x64 small tile AND 128x64 large tile: N>1536, M>=128!)
       for (int m_case : {64, 160}) {
         const uint32_t mxt = static_cast<uint32_t>(vx::GgmlType::MXFP8);
-        const int n_case = (m_case == 64) ? 128 : 256;
-        const int k_case = (m_case == 64) ? 256 : 512;
+        const int n_case = (m_case == 64) ? 128 : 1600;
+        const int k_case = 256;
         const size_t rb = vx::quant::row_bytes(mxt, k_case);
         std::vector<uint8_t> w_raw(static_cast<size_t>(n_case) * rb);
         for (int r = 0; r < n_case; ++r) {

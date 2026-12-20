@@ -63,6 +63,14 @@ if(BXD_CUDA)
       set(BXD_CUDA_ARCH "86-real")
     endif()
   endif()
+  foreach(_bxd_arch IN LISTS BXD_CUDA_ARCH)
+    if(_bxd_arch MATCHES "^12[01](-real|-virtual)?$")
+      message(FATAL_ERROR
+        "BlackwellXceed-Dense: BXD_CUDA_ARCH='${_bxd_arch}' builds generic sm_120/sm_121 without architecture-accelerated "
+        "Blackwell block-scaled MMA instructions (m16n8k64.kind::mxf4nvf4 / m16n8k32.kind::f8f6f4). "
+        "Use -DBXD_CUDA_ARCH=120a-real (or 121a-real) instead.")
+    endif()
+  endforeach()
   set(CMAKE_CUDA_ARCHITECTURES "${BXD_CUDA_ARCH}")
   set(CMAKE_CUDA_RUNTIME_LIBRARY Static)
   if(MSVC)

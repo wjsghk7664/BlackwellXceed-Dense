@@ -20,7 +20,7 @@
 - **하드웨어 가변형 Blackwell W4A4 프리필**: 실행 시 GPU의 **SM 수 · L2 캐시 크기 · 최대 SMEM**을 자동 감지하고, 첫 프리필의 Layer 0에서 약 3ms 실기 마이크로 오토튜닝을 수행해 **Compact 2-CTA/SM (`128×128` 1-Term / `64×128` 2-Term)**과 **Large 1-CTA/SM 3-스테이지 1-배리어 링(`128×256` 1-Term / `128×128` 2-Term, 512t)** 중 해당 GPU·레이어 형상에 실제 더 빠른 타일을 자동 고정합니다. 여기에 **L1 B-캐시 (`cp.async.ca`) + L1 우회 A (`cp.async.cg`)**, 전치 16B 병합 `a_scales`, FP16 `GateUp` 출력 + 1패스 `48 KiB` SMEM `SwiGLU+Quant`, 풀레이트 `f16_f16` FlashPrefill을 결합했습니다.
   - **`BXD_W4A4_MODE=1` (기본 Zero-KLD)**: 어텐션 2-Term Residual NVFP4 (`cos=0.999963`) + MLP 1-Term NVFP4.
   - **`BXD_W4A4_MODE=2` (All 1-Term)**: 프리필 최대 처리량 모드(RTX 5090 기준 2K **`16,610 tok/s`**, 4K **`15,843 tok/s`**, 64K **`10,142 tok/s`**).
-- **소비자 12 GB / 16 GB `NVFP4+VTQ` 하이브리드 (Windows WDDM 안전)**: 순수 `4.50 bpw` NVFP4 (`14.6 GiB` + `1.87 GiB` DFlash-2)가 12 GB / 16 GB 데스크톱 VRAM을 초과하는 문제를 해결하기 위해, 어텐션·`lm_head`는 비트 무손실 `NVFP4`를 유지하고 FFN에 가변 bpw **`VTQ 1.0`** (`2.625~5.125 bpw`) 네이티브 `sm_120a` 텐서 코어 커널(`185T` MXFP8 스트립 프리필 + 무손실 FP16 누적 `m16n8k16` 디코드)을 결합해 **WDDM 페이징 `0%`** · 최대 **`295.3 tok/s`** 무손실을 달성합니다.
+- **소비자 16 GB & 12 GB 티어 (`Win16G` `NVFP4+VTQ` / `Win12G` `VTQ`, Windows WDDM 안전)**: 순수 `4.50 bpw` NVFP4 (`14.6 GiB` + `1.87 GiB` DFlash-2)가 16 GB / 12 GB 데스크톱 VRAM을 초과하는 문제를 해결하기 위해, **`Win16G`**는 어텐션·`lm_head`에 비트 무손실 `NVFP4`를 유지하고 FFN을 `VTQ_T3P5` (`3.85 bpw`, `12.48 GiB`)로 구성하며, **`Win12G` / `Win12G-DFlash`**는 어텐션·FFN을 `VTQ_T3`/`VTQ_T2P5`, `lm_head`를 `VTQ_T3P5`(`embed_tokens`는 Host RAM `NVFP4`)로 구성해 네이티브 `sm_120a` 텐서 코어 커널(`185T` MXFP8 스트립 프리필 + 무손실 FP16 누적 `m16n8k16` 디코드)로 최대 **`295.3 tok/s`** 무손실을 달성합니다.
 - **`DFlash-2` 무손실 투기 디코딩 & Byte-Trie JSON 스키마**: 전체 CUDA Graph 캡처, `B=16` 배치 불변 SpecTree 검증(`spec_mm=0/16`), 무장벽 파이프라인 `k_flash_tree_attention_d128`, 자동 도메인 라우터(`--reasoning-effort auto`), 선택적 가변 완화 수락(`--relax 0.30 --relax-prose 0.10`)을 지원합니다.
 - **50레이어 QAT `MXFP8` + `NVFP4` 비전 인코더 (`1.61 GiB`)**: 오버플로우 안전 FP32 누적 `d=96` 양방향 FlashAttention을 탑재한 제로 의존성 C++/CUDA 비전 파이프라인(`512×512` 기준 RTX 5090 **`28.34 ms`**, RTX 5060 Ti **`203.36 ms`**)과 자동 `FULL-VRAM` / `HYBRID` / `RAM-STREAM` 배치를 지원합니다.
 
@@ -34,23 +34,25 @@
 |---|---|---|---:|---|
 | **RTX 5090 32GB** *(24GB+ / Linux 16GB AR)* | **순수 `NVFP4`** (`4.50 bpw`) | [`meta-models/Muse-Glimmer-1.5-30B-NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) CPU 28초 무손실 변환 | **`14.61 GiB`** | Meta QAT NVFP4 100% 비트 일치 · 무손실 **`1,034.5 tok/s`** |
 | **RTX 5060 Ti / 5080 16GB** *(Win WDDM)* ⭐ | **`Win16G` (`NVFP4+VTQ`, `3.85 bpw`)** | [`karwin7664/BX-Muse-Glimmer-1.5-30B-Win16G-NVFP4-VTQ`](https://huggingface.co/karwin7664/BX-Muse-Glimmer-1.5-30B-Win16G-NVFP4-VTQ) | **`12.48 GiB`** | QAT NVFP4 Attn/Head + `VTQ_T3P5` FFN (`18.93 dB`) · DFlash-2 포함 **`13.94 GiB`** Full-VRAM |
-| **RTX 5070 12GB** *(Win WDDM)* | **`Win12G` & `Win12G-DFlash` (`NVFP4+VTQ`)** | [`karwin7664/BX-Muse-Glimmer-1.5-30B-Win12G-NVFP4-VTQ`](https://huggingface.co/karwin7664/BX-Muse-Glimmer-1.5-30B-Win12G-NVFP4-VTQ) | **`10.43` / `9.53 GiB`** | `Win12G` (`3.22 bpw` AR `33.8 tok/s`) · `Win12G-DFlash` (`2.94 bpw`, DFlash-2 `VTQ_T3` 포함 **`10.57 GiB`**) |
+| **RTX 5070 12GB** *(Win WDDM / Linux)* | **`Win12G` & `Win12G-DFlash`** (`VTQ_T3`/`T2P5` + `VTQ_T3P5` Head) | [`karwin7664/BX-Muse-Glimmer-1.5-30B-Win12G-NVFP4-VTQ`](https://huggingface.co/karwin7664/BX-Muse-Glimmer-1.5-30B-Win12G-NVFP4-VTQ) | **`10.43` / `9.53 GiB`** | `Win12G` (`3.22 bpw` AR `33.8 tok/s`) · `Win12G-DFlash` (`2.94 bpw`, AR `9.15 GiB` / +DF2 `VTQ_T3` `10.57 GiB`) |
 
 ---
 
 ## VRAM 배치 및 최대 INT8 KV 캐시 컨텍스트 용량 (`0%` 오프로딩 기준)
 
-`bxd`는 `embed_tokens` (`0.70 GiB`)를 Host RAM에 배치(`O(1)` 조회, VRAM `0.00 GiB`)하고 타깃 30B의 KV 캐시(`39`개 SWA `win=1024` + `13`개 Global 레이어)를 대칭 **`INT8`**로 압축합니다.
-- **타깃 30B INT8 KV 캐시**: 고정 SWA `50.8 MiB` + **`1K 토큰당 6.70 MiB`** (`4K = 78 MiB`, `32K = 266 MiB`, `64K = 480 MiB`, `128K = 0.89 GiB`, `256K = 1.75 GiB`).
+`bxd`는 `embed_tokens` (`0.70 GiB`)를 Host RAM에 배치(`O(1)` 조회, VRAM `0.00 GiB`)하고 타깃 30B의 KV 캐시(`39`개 SWA `win=2048` + `13`개 Global 레이어)를 대칭 **`INT8`**로 압축합니다.
+- **타깃 30B INT8 KV 캐시**: 고정 SWA `50.8 MiB` (`2048` + 프리필/투기 링) + **`1K 토큰당 6.70 MiB`** (`4K = 78 MiB`, `32K = 266 MiB`, `64K = 480 MiB`, `128K = 0.89 GiB`, `256K = 1.75 GiB`).
 - **타깃 30B (INT8 KV) + `DFlash-2` 5L (FP16 KV)**: 고정 `50.8 MiB` + **`1K 토큰당 26.70 MiB`** (`4K = 158 MiB`, `16K = 478 MiB`, `32K = 0.88 GiB`, `64K = 1.72 GiB`, `256K = 6.72 GiB`).
+
+*아래 Full-VRAM (`0%` 오프로딩) 최대 컨텍스트는 `bxd plan` 프리셋 가용 예산 기준입니다(`rtx5090-32g`: `30.67 GiB`, `rtx5060ti-16g-win`: `14.03 GiB` WDDM / Linux `15.03 GiB`, `rtx5070-12g-win`: `10.27 GiB` WDDM / `rtx5070-12g` Linux `11.08 GiB`).*
 
 | GPU / 프리셋 | 기본 VRAM (`ctx=4K`) | 최대 Full-VRAM 컨텍스트 (`+ DFlash-2`) | 최대 Full-VRAM 컨텍스트 (`Pure AR`, 드래프터 미사용) |
 |---|---:|---:|---:|
 | **RTX 5090 32GB** — 순수 `NVFP4` (`4.50 bpw`) | **`16.05 GiB`** *(+DF2)* / `14.23 GiB` *(AR)* | **`256K`** *(원본 최대 컨텍스트 + 50L 비전 `1.61 GiB` 동시 상주!)* | **`256K`** *(15.90 / 30.67 GiB)* |
-| **16 GB GPU** — `Win16G` (`NVFP4+VTQ`, `3.85 bpw`) | **`13.94 GiB`** *(+DF2)* / `12.11 GiB` *(AR)* | **`24K`** *(Win WDDM)* / **`44K`** *(Linux 15.0 GiB)* (DF2 `VTQ_T3` 조합 시 Win **`32K`**) | **`256K`** *(13.78 GiB — Win 16GB WDDM에서도 256K 가능!)* |
+| **16 GB GPU** — `Win16G` (`NVFP4+VTQ`, `3.85 bpw`) | **`13.94 GiB`** *(+DF2 NVFP4)* / `12.11 GiB` *(AR)* | **`4K~6K`** Win (`14.03G` 가드) / **`44K`** Linux (`15.03G`) · DF2 `VTQ_T3` 시 Win **`24K`** | **`256K`** *(13.76 / 14.03 GiB — Win 16GB WDDM에서도 256K 가능!)* |
 | **16 GB GPU (Linux)** — 순수 `NVFP4` (`4.50 bpw`) | `14.23 GiB` *(AR)* | *(Full-VRAM DFlash-2는 `Win16G` 권장)* | **`120K`** *(14.99 / 15.03 GiB)* |
-| **12 GB GPU** — `Win12G-DFlash` (`2.94 bpw`) | **`10.57 GiB`** *(+DF2 `VTQ_T3`)* | **`16K`** *(Win WDDM)* / **`32K`** *(Linux 11.3 GiB)* | **`256K`** *(10.89 GiB)* |
-| **12 GB GPU** — `Win12G` 고품질 (`3.22 bpw`) | **`10.06 GiB`** *(AR)* | *(DFlash-2 사용 시 `Win12G-DFlash` 권장)* | **`128K`** *(Win WDDM)* / **`192K`** *(Linux)* |
+| **12 GB GPU** — `Win12G` 고품질 (`3.22 bpw`, `VTQ_T3`+`T3P5`) | **`10.06 GiB`** *(AR)* | *(DFlash-2 사용 시 `Win12G-DFlash` 권장)* | **`32K`** *(Win WDDM `10.24 / 10.27G`)* / **`128K`** *(Linux `10.87 / 11.08G`)* |
+| **12 GB GPU** — `Win12G-DFlash` (`2.94 bpw`, `VTQ_T3`/`T2P5`+`T3P5`) | `9.15 GiB` *(AR)* / **`10.57 GiB`** *(+DF2 `VTQ_T3`)* | **`24K`** *(Linux `11.08G` Full-VRAM)* · *(Win 12GB WDDM: 자동 3-Way 하이브리드 ~3~5% 스트리밍)* | **`160K`** *(Win WDDM `10.17 / 10.27G`)* / **`256K`** *(Linux `10.80 / 11.08G`)* |
 
 ---
 
@@ -132,13 +134,14 @@
 Meta 공식 QAT `MXFP8` + `NVFP4` 체크포인트를 비트 무손실 리패킹한 50레이어 비전 인코더(`1.61 GiB`)를 내장하고 있습니다. CLI `--image` 옵션 및 OpenAI 호환 `/v1/chat/completions`의 `image_url` (`data:image/...;base64,...`)을 지원하며, 잔여 VRAM에 따라 `FULL-VRAM` / `HYBRID` / `RAM-STREAM`을 자동 선택합니다(`--vision-mode auto|vram|hybrid|stream`).
 
 ```bash
+# 방법 A 사전 빌드 시 BXD=./bxd, 방법 B 리눅스 소스 빌드 시 BXD=./build-cuda/bxd 설정
 # 50레이어 비전 인코더 벤치마크 (Warm Best-of-3)
-./bxd vision-check --mmproj muse_glimmer_1_5_vision_qat_mxfp8_nvfp4.gguf --image sample.png --reps 3
+"$BXD" vision-check --mmproj ./out/muse_glimmer_1_5_vision_qat_mxfp8_nvfp4.gguf --image sample.png --reps 3
 
 # 비전 + 텍스트 + DFlash-2 동시 추론
-./bxd run --model muse_glimmer_1_5_30b_blackwell_nvfp4.gguf \
-  --drafter muse_glimmer_1_5_30b_dflash2_nvfp4.gguf \
-  --mmproj muse_glimmer_1_5_vision_qat_mxfp8_nvfp4.gguf \
+"$BXD" run --model ./out/muse_glimmer_1_5_30b_blackwell_nvfp4.gguf \
+  --drafter ./out/muse_glimmer_1_5_30b_dflash2_nvfp4.gguf \
+  --mmproj ./out/muse_glimmer_1_5_vision_qat_mxfp8_nvfp4.gguf \
   --image sample.png --prompt "이 이미지를 자세히 설명해 주세요."
 ```
 
@@ -150,16 +153,26 @@ Meta 공식 QAT `MXFP8` + `NVFP4` 체크포인트를 비트 무손실 리패킹�
 
 ```bash
 # 방법 A: Linux x86_64 Blackwell sm_120a 사전 빌드 바이너리 (CUDA 12.8+)
-curl -LO https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.1.0/bxd-linux-x86_64-sm120a
-chmod +x bxd-linux-x86_64-sm120a
+curl -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.1.0/bxd-linux-x86_64-sm120a -o bxd
+chmod +x bxd
+export BXD=./bxd
 
-# 방법 B: 소스 빌드 (CUDA 12.8+, Linux GCC 13 또는 Windows MSVC)
+# 방법 B (Linux): 소스 빌드 (CUDA 12.8+, GCC 13)
 cmake -S . -B build-cuda -DCMAKE_BUILD_TYPE=Release -DBXD_CUDA=ON -DBXD_CUDA_ARCH=120a-real -DBXD_WERROR=ON
 cmake --build build-cuda -j
+export BXD=./build-cuda/bxd
 
 # 호스트 테스트 및 Blackwell sm_120a 커널 정합성 검증
 ./build-cuda/bxd-host-tests
-./build-cuda/bxd kcheck --device 0
+"$BXD" kcheck --device 0
+```
+
+```powershell
+# 방법 B (Windows MSVC + CUDA 12.8+, PowerShell):
+cmake -S . -B build-cuda -DBXD_CUDA=ON -DBXD_CUDA_ARCH=120a-real -DBXD_WERROR=ON
+cmake --build build-cuda --config Release -j
+.\build-cuda\Release\bxd-host-tests.exe
+.\build-cuda\Release\bxd.exe kcheck --device 0
 ```
 
 ### 2. 모델 준비 (HuggingFace 사전 변환 모델 또는 28초 순수 `NVFP4` CPU 변환)
@@ -188,24 +201,25 @@ python3 tools/blackwell/convert_hf_mmproj_blackwell.py \
 ### 3. 추론 · 벤치마크 · OpenAI 호환 서버 실행
 
 ```bash
+# 위에서 지정한 BXD=./bxd 또는 BXD=./build-cuda/bxd 사용 (Windows는 .\build-cuda\Release\bxd.exe)
 # 무손실 DFlash-2 생성 (T=0.0)
-./bxd run --model ./out/muse_glimmer_1_5_30b_blackwell_nvfp4.gguf \
+"$BXD" run --model ./out/muse_glimmer_1_5_30b_blackwell_nvfp4.gguf \
   --drafter ./out/muse_glimmer_1_5_30b_dflash2_nvfp4.gguf \
   --ctx 32768 --max-tokens 512 --temp 0.0 --no-relax \
   --prompt "파이썬으로 이진 탐색을 구현해 주세요."
 
 # 가변 완화 수락 (산문 및 자유 JSON 가속)
-./bxd run --model ./out/muse_glimmer_1_5_30b_blackwell_nvfp4.gguf \
+"$BXD" run --model ./out/muse_glimmer_1_5_30b_blackwell_nvfp4.gguf \
   --drafter ./out/muse_glimmer_1_5_30b_dflash2_nvfp4.gguf \
   --ctx 32768 --max-tokens 512 --temp 0.0 --relax 0.30 --relax-prose 0.10 \
   --prompt "해시 맵의 충돌 해결 방식을 설명해 주세요."
 
 # 순수 프리필 벤치마크 (BXD_W4A4_MODE=1 기본 Zero-KLD | MODE=2 All 1-Term)
-BXD_W4A4_MODE=2 ./bxd run --model ./out/muse_glimmer_1_5_30b_blackwell_nvfp4.gguf \
+BXD_W4A4_MODE=2 "$BXD" run --model ./out/muse_glimmer_1_5_30b_blackwell_nvfp4.gguf \
   --drafter none --prefill-only 4096 --prefill-only 16384 --prefill-only 65536 --reps 3
 
 # OpenAI 호환 HTTP/SSE 서버 + 내장 웹 UI (텍스트 + 비전)
-./bxd serve --model ./out/muse_glimmer_1_5_30b_blackwell_nvfp4.gguf \
+"$BXD" serve --model ./out/muse_glimmer_1_5_30b_blackwell_nvfp4.gguf \
   --drafter ./out/muse_glimmer_1_5_30b_dflash2_nvfp4.gguf \
   --mmproj ./out/muse_glimmer_1_5_vision_qat_mxfp8_nvfp4.gguf \
   --ctx 32768 --host 0.0.0.0 --port 8080

@@ -20,7 +20,7 @@
 - **Hardware-Adaptive Blackwell W4A4 Prefill**: Queries runtime `(SM count, L2 cache size, max SMEM)` and runs a one-time ~3 ms live per-SKU micro-autotuner on Layer 0 comparing **Compact 2-CTA/SM (`128×128` 1-Term / `64×128` 2-Term)** vs **Large 1-CTA/SM 3-Stage 1-Barrier Ring (`128×256` 1-Term / `128×128` 2-Term, 512t)** with **L1 B-Cache (`cp.async.ca`) + L1-Bypass A (`cp.async.cg`)**, transposed 16B-coalesced `a_scales`, FP16 `GateUp` output + 1-pass `48 KiB` SMEM `SwiGLU+Quant`, and full-rate `f16_f16` FlashPrefill.
   - **`BXD_W4A4_MODE=1` (Default Zero-KLD)**: 2-Term Residual NVFP4 for Attention (`cos=0.999963`) + 1-Term NVFP4 for MLP.
   - **`BXD_W4A4_MODE=2` (All 1-Term)**: Maximum prefill throughput (**`16,610 tok/s`** at 2K, **`15,843 tok/s`** at 4K, **`10,142 tok/s`** at 64K on RTX 5090).
-- **Consumer 12 GB / 16 GB `NVFP4+VTQ` Hybrid Tiers (Windows WDDM Safe)**: Where pure `4.50 bpw` NVFP4 (`14.6 GiB` + `1.87 GiB` DFlash-2) overflows 12 GB / 16 GB desktop GPUs, `bxd` pairs bit-exact `NVFP4` Attention & `lm_head` with variable-bpw **`VTQ 1.0`** (`2.625–5.125 bpw`) FFN running on native `sm_120a` Tensor Cores (`185T` MXFP8 strip prefill + zero-loss FP16-accum `m16n8k16` decode) — achieving **`0%` WDDM paging** and up to **`295.3 tok/s`** lossless.
+- **Consumer 16 GB & 12 GB Tiers (`Win16G` `NVFP4+VTQ` / `Win12G` `VTQ`, Windows WDDM Safe)**: Where pure `4.50 bpw` NVFP4 (`14.6 GiB` + `1.87 GiB` DFlash-2) exceeds 16 GB / 12 GB desktop VRAM, **`Win16G`** pairs bit-exact `NVFP4` Attention & `lm_head` with `VTQ_T3P5` FFN (`3.85 bpw`, `12.48 GiB`), while **`Win12G` / `Win12G-DFlash`** pack Attention/FFN in `VTQ_T3`/`VTQ_T2P5` and `lm_head` in `VTQ_T3P5` (keeping `NVFP4` `embed_tokens` in Host RAM) on native `sm_120a` Tensor Cores (`185T` MXFP8 strip prefill + zero-loss FP16-accum `m16n8k16` decode) — up to **`295.3 tok/s`** lossless.
 - **`DFlash-2` Lossless Speculative Decoding & Byte-Trie JSON Grammar**: Full CUDA Graph capture, `B=16` batch-invariant SpecTree verification (`spec_mm=0/16`), zero-barrier pipelined `k_flash_tree_attention_d128`, automatic domain router (`--reasoning-effort auto`), and optional Adaptive Relax (`--relax 0.30 --relax-prose 0.10`).
 - **50-Layer QAT `MXFP8` + `NVFP4` Vision Tower (`1.61 GiB`)**: Native C++/CUDA encoder with overflow-proof FP32-accum `d=96` Bidirectional FlashAttention (**`28.34 ms`** on RTX 5090, **`203.36 ms`** on RTX 5060 Ti at `512×512`) and automatic `FULL-VRAM` / `HYBRID` / `RAM-STREAM` placement.
 
@@ -34,23 +34,25 @@ Consumer 12 GB / 16 GB **`NVFP4+VTQ`** bundles are pre-converted on HuggingFace 
 |---|---|---|---:|---|
 | **RTX 5090 32GB** *(24GB+ / Linux 16GB AR)* | **Pure `NVFP4`** (`4.50 bpw`) | CPU repack from [`meta-models/Muse-Glimmer-1.5-30B-NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) (~28s) | **`14.61 GiB`** | 100% bit-exact Meta QAT NVFP4; **`1,034.5 tok/s`** lossless |
 | **RTX 5060 Ti / 5080 16GB** *(Win WDDM)* ⭐ | **`Win16G` (`NVFP4+VTQ`, `3.85 bpw`)** | [`karwin7664/BX-Muse-Glimmer-1.5-30B-Win16G-NVFP4-VTQ`](https://huggingface.co/karwin7664/BX-Muse-Glimmer-1.5-30B-Win16G-NVFP4-VTQ) | **`12.48 GiB`** | QAT NVFP4 Attn/Head + `VTQ_T3P5` FFN (`18.93 dB`); **`13.94 GiB`** Full-VRAM w/ DFlash-2 |
-| **RTX 5070 12GB** *(Win WDDM)* | **`Win12G` & `Win12G-DFlash` (`NVFP4+VTQ`)** | [`karwin7664/BX-Muse-Glimmer-1.5-30B-Win12G-NVFP4-VTQ`](https://huggingface.co/karwin7664/BX-Muse-Glimmer-1.5-30B-Win12G-NVFP4-VTQ) | **`10.43` / `9.53 GiB`** | `Win12G` (`3.22 bpw` AR `33.8 tok/s`) & `Win12G-DFlash` (`2.94 bpw`, **`10.57 GiB`** w/ DFlash-2 `VTQ_T3`) |
+| **RTX 5070 12GB** *(Win WDDM / Linux)* | **`Win12G` & `Win12G-DFlash`** (`VTQ_T3`/`T2P5` + `VTQ_T3P5` Head) | [`karwin7664/BX-Muse-Glimmer-1.5-30B-Win12G-NVFP4-VTQ`](https://huggingface.co/karwin7664/BX-Muse-Glimmer-1.5-30B-Win12G-NVFP4-VTQ) | **`10.43` / `9.53 GiB`** | `Win12G` (`3.22 bpw` AR `33.8 tok/s`) & `Win12G-DFlash` (`2.94 bpw`, `9.15 GiB` AR / `10.57 GiB` +DF2 `VTQ_T3`) |
 
 ---
 
 ## VRAM Ledger & Maximum INT8 KV Cache Capacity (`0%` Offload)
 
-`bxd` keeps `embed_tokens` (`0.70 GiB`) in Host RAM (`O(1)` lookup, `0.00 GiB` VRAM) and quantizes the target 30B KV cache (`39` SWA `win=1024` + `13` Global layers) to symmetric **`INT8`**:
-- **Target 30B INT8 KV Cache**: `50.8 MiB` fixed SWA + **`6.70 MiB / 1K tokens`** (`4K = 78 MiB`, `32K = 266 MiB`, `64K = 480 MiB`, `128K = 0.89 GiB`, `256K = 1.75 GiB`).
+`bxd` keeps `embed_tokens` (`0.70 GiB`) in Host RAM (`O(1)` lookup, `0.00 GiB` VRAM) and quantizes the target 30B KV cache (`39` SWA `win=2048` + `13` Global layers) to symmetric **`INT8`**:
+- **Target 30B INT8 KV Cache**: `50.8 MiB` fixed SWA (`2048` + prefill/spec ring) + **`6.70 MiB / 1K tokens`** (`4K = 78 MiB`, `32K = 266 MiB`, `64K = 480 MiB`, `128K = 0.89 GiB`, `256K = 1.75 GiB`).
 - **Target 30B (INT8 KV) + `DFlash-2` 5L (FP16 KV)**: `50.8 MiB` fixed + **`26.70 MiB / 1K tokens`** (`4K = 158 MiB`, `16K = 478 MiB`, `32K = 0.88 GiB`, `64K = 1.72 GiB`, `256K = 6.72 GiB`).
+
+*All Full-VRAM (`0%` offload) context limits below are verified against `bxd plan` preset budgets (`rtx5090-32g`: `30.67 GiB`; `rtx5060ti-16g-win`: `14.03 GiB` WDDM / Linux `15.03 GiB`; `rtx5070-12g-win`: `10.27 GiB` WDDM / `rtx5070-12g` Linux `11.08 GiB`).*
 
 | GPU / Preset | Base VRAM (`ctx=4K`) | Max Full-VRAM Context (`+ DFlash-2`) | Max Full-VRAM Context (`Pure AR`, no DFlash-2) |
 |---|---:|---:|---:|
 | **RTX 5090 32GB** — Pure `NVFP4` (`4.50 bpw`) | **`16.05 GiB`** *(+DF2)* / `14.23 GiB` *(AR)* | **`256K`** *(Full Native + 50L Vision `1.61 GiB` co-resident!)* | **`256K`** *(15.90 / 30.67 GiB)* |
-| **16 GB GPU** — `Win16G` (`NVFP4+VTQ`, `3.85 bpw`) | **`13.94 GiB`** *(+DF2)* / `12.11 GiB` *(AR)* | **`24K`** *(Win WDDM)* / **`44K`** *(Linux 15.0 GiB)* (`32K` Win w/ DF2 `VTQ_T3`) | **`256K`** *(13.78 GiB — fits Win 16GB WDDM!)* |
+| **16 GB GPU** — `Win16G` (`NVFP4+VTQ`, `3.85 bpw`) | **`13.94 GiB`** *(+DF2 NVFP4)* / `12.11 GiB` *(AR)* | **`4K–6K`** Win (`14.03G` guard) / **`44K`** Linux (`15.03G`) · **`24K`** Win w/ DF2 `VTQ_T3` | **`256K`** *(13.76 / 14.03 GiB — fits Win 16GB WDDM!)* |
 | **16 GB GPU (Linux)** — Pure `NVFP4` (`4.50 bpw`) | `14.23 GiB` *(AR)* | *(Use `Win16G` for Full-VRAM DFlash-2)* | **`120K`** *(14.99 / 15.03 GiB)* |
-| **12 GB GPU** — `Win12G-DFlash` (`2.94 bpw`) | **`10.57 GiB`** *(+DF2 `VTQ_T3`)* | **`16K`** *(Win WDDM)* / **`32K`** *(Linux 11.3 GiB)* | **`256K`** *(10.89 GiB)* |
-| **12 GB GPU** — `Win12G` High-Q (`3.22 bpw`) | **`10.06 GiB`** *(AR)* | *(Use `Win12G-DFlash` for DFlash-2)* | **`128K`** *(Win WDDM)* / **`192K`** *(Linux)* |
+| **12 GB GPU** — `Win12G` High-Q (`3.22 bpw`, `VTQ_T3`+`T3P5`) | **`10.06 GiB`** *(AR)* | *(Use `Win12G-DFlash` for DFlash-2)* | **`32K`** *(Win WDDM `10.24 / 10.27G`)* / **`128K`** *(Linux `10.87 / 11.08G`)* |
+| **12 GB GPU** — `Win12G-DFlash` (`2.94 bpw`, `VTQ_T3`/`T2P5`+`T3P5`) | `9.15 GiB` *(AR)* / **`10.57 GiB`** *(+DF2 `VTQ_T3`)* | **`24K`** *(Linux `11.08G` Full-VRAM)* · *(Win 12GB WDDM: auto 3-Way Hybrid ~3–5% stream)* | **`160K`** *(Win WDDM `10.17 / 10.27G`)* / **`256K`** *(Linux `10.80 / 11.08G`)* |
 
 ---
 
@@ -132,13 +134,14 @@ Measured on **`1× NVIDIA GeForce RTX 5060 Ti 16GB`** (`36 SMs`, `180 W`, `448 G
 `bxd` bundles a zero-dependency C++/CUDA 50-layer Vision Tower (`1.61 GiB`) repacked bit-exact from Meta's QAT `MXFP8` + `NVFP4` checkpoint, supporting `--image` in CLI and OpenAI `/v1/chat/completions` `image_url` (`data:image/...;base64,...`) with automatic `FULL-VRAM` / `HYBRID` / `RAM-STREAM` tiering (`--vision-mode auto|vram|hybrid|stream`).
 
 ```bash
+# Set BXD=./bxd (Option A prebuilt) or BXD=./build-cuda/bxd (Option B Linux build)
 # Benchmark 50-layer Vision encoder (Warm Best-of-3)
-./bxd vision-check --mmproj muse_glimmer_1_5_vision_qat_mxfp8_nvfp4.gguf --image sample.png --reps 3
+"$BXD" vision-check --mmproj ./out/muse_glimmer_1_5_vision_qat_mxfp8_nvfp4.gguf --image sample.png --reps 3
 
 # Run Vision + Text with DFlash-2
-./bxd run --model muse_glimmer_1_5_30b_blackwell_nvfp4.gguf \
-  --drafter muse_glimmer_1_5_30b_dflash2_nvfp4.gguf \
-  --mmproj muse_glimmer_1_5_vision_qat_mxfp8_nvfp4.gguf \
+"$BXD" run --model ./out/muse_glimmer_1_5_30b_blackwell_nvfp4.gguf \
+  --drafter ./out/muse_glimmer_1_5_30b_dflash2_nvfp4.gguf \
+  --mmproj ./out/muse_glimmer_1_5_vision_qat_mxfp8_nvfp4.gguf \
   --image sample.png --prompt "Describe this image in detail."
 ```
 
@@ -150,16 +153,26 @@ Measured on **`1× NVIDIA GeForce RTX 5060 Ti 16GB`** (`36 SMs`, `180 W`, `448 G
 
 ```bash
 # Option A: Prebuilt Linux x86_64 Blackwell sm_120a binary (CUDA 12.8+)
-curl -LO https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.1.0/bxd-linux-x86_64-sm120a
-chmod +x bxd-linux-x86_64-sm120a
+curl -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.1.0/bxd-linux-x86_64-sm120a -o bxd
+chmod +x bxd
+export BXD=./bxd
 
-# Option B: Build from source (CUDA 12.8+, Linux GCC 13 or Windows MSVC)
+# Option B (Linux): Build from source (CUDA 12.8+, GCC 13)
 cmake -S . -B build-cuda -DCMAKE_BUILD_TYPE=Release -DBXD_CUDA=ON -DBXD_CUDA_ARCH=120a-real -DBXD_WERROR=ON
 cmake --build build-cuda -j
+export BXD=./build-cuda/bxd
 
 # Verify host tests & Blackwell sm_120a kernel checks
 ./build-cuda/bxd-host-tests
-./build-cuda/bxd kcheck --device 0
+"$BXD" kcheck --device 0
+```
+
+```powershell
+# Option B (Windows MSVC + CUDA 12.8+, PowerShell):
+cmake -S . -B build-cuda -DBXD_CUDA=ON -DBXD_CUDA_ARCH=120a-real -DBXD_WERROR=ON
+cmake --build build-cuda --config Release -j
+.\build-cuda\Release\bxd-host-tests.exe
+.\build-cuda\Release\bxd.exe kcheck --device 0
 ```
 
 ### 2. Get Weights (Pre-Quantized HF Bundles or 28-Second Pure `NVFP4` CPU Repack)
@@ -188,24 +201,25 @@ python3 tools/blackwell/convert_hf_mmproj_blackwell.py \
 ### 3. Run Inference, Benchmarks & OpenAI Server
 
 ```bash
+# Uses BXD=./bxd (Option A) or BXD=./build-cuda/bxd (Option B); on Windows use .\build-cuda\Release\bxd.exe
 # Lossless DFlash-2 generation (T=0.0)
-./bxd run --model ./out/muse_glimmer_1_5_30b_blackwell_nvfp4.gguf \
+"$BXD" run --model ./out/muse_glimmer_1_5_30b_blackwell_nvfp4.gguf \
   --drafter ./out/muse_glimmer_1_5_30b_dflash2_nvfp4.gguf \
   --ctx 32768 --max-tokens 512 --temp 0.0 --no-relax \
   --prompt "Implement binary search in Python."
 
 # Adaptive Relax (faster prose & JSON)
-./bxd run --model ./out/muse_glimmer_1_5_30b_blackwell_nvfp4.gguf \
+"$BXD" run --model ./out/muse_glimmer_1_5_30b_blackwell_nvfp4.gguf \
   --drafter ./out/muse_glimmer_1_5_30b_dflash2_nvfp4.gguf \
   --ctx 32768 --max-tokens 512 --temp 0.0 --relax 0.30 --relax-prose 0.10 \
   --prompt "Explain how a hash map resolves collisions."
 
 # Pure Prefill benchmark (BXD_W4A4_MODE=1 default Zero-KLD | MODE=2 All 1-Term)
-BXD_W4A4_MODE=2 ./bxd run --model ./out/muse_glimmer_1_5_30b_blackwell_nvfp4.gguf \
+BXD_W4A4_MODE=2 "$BXD" run --model ./out/muse_glimmer_1_5_30b_blackwell_nvfp4.gguf \
   --drafter none --prefill-only 4096 --prefill-only 16384 --prefill-only 65536 --reps 3
 
 # OpenAI-compatible HTTP/SSE server + built-in Web UI (Text + Vision)
-./bxd serve --model ./out/muse_glimmer_1_5_30b_blackwell_nvfp4.gguf \
+"$BXD" serve --model ./out/muse_glimmer_1_5_30b_blackwell_nvfp4.gguf \
   --drafter ./out/muse_glimmer_1_5_30b_dflash2_nvfp4.gguf \
   --mmproj ./out/muse_glimmer_1_5_vision_qat_mxfp8_nvfp4.gguf \
   --ctx 32768 --host 0.0.0.0 --port 8080

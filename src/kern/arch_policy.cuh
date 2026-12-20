@@ -723,6 +723,52 @@ __device__ __forceinline__ void prefetch_global_l2(const void* p) {
 #endif
 }
 
+// Runtime verification that the actually compiled cubin/PTX for the active GPU includes
+// Blackwell architecture-accelerated block-scaled MMA (`VX_ARCH_HAS_MMA_SM120_FP4 == 1`, i.e. sm_120a/sm_121a).
+// Prevents silently launching no-op W4A4/MXFP8 kernels if a binary was compiled for generic sm_120 or an older arch.
+static __global__ void k_probe_compiled_sm120a_fp4(int* out) {
+#if VX_ARCH_HAS_MMA_SM120_FP4
+  *out = 1;
+#else
+  *out = 0;
+#endif
+}
+
+static inline bool compiled_binary_has_sm120a_fp4(cudaStream_t stream = nullptr) {
+  static int8_t cached[16] = {};  // 0=unprobed, 1=supported, -1=unsupported
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return false;
+  if (dev < 16 && cached[dev] != 0) return cached[dev] > 0;
+  int maj = 0;
+  if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || maj < 12) {
+    if (dev < 16) cached[dev] = -1;
+    return false;
+  }
+  cudaStreamCaptureStatus cap_s = cudaStreamCaptureStatusNone;
+  cudaStreamCaptureStatus cap_0 = cudaStreamCaptureStatusNone;
+  if ((stream != nullptr && cudaStreamIsCapturing(stream, &cap_s) == cudaSuccess && cap_s != cudaStreamCaptureStatusNone) ||
+      (cudaStreamIsCapturing(nullptr, &cap_0) == cudaSuccess && cap_0 != cudaStreamCaptureStatusNone)) {
+    return false;
+  }
+  int* d_flag = nullptr;
+  int h_flag = 0;
+  if (cudaMalloc(&d_flag, sizeof(int)) == cudaSuccess) {
+    k_probe_compiled_sm120a_fp4<<<1, 1>>>(d_flag);
+    if (cudaGetLastError() == cudaSuccess &&
+        cudaMemcpy(&h_flag, d_flag, sizeof(int), cudaMemcpyDeviceToHost) == cudaSuccess) {
+      if (dev < 16) cached[dev] = h_flag ? 1 : -1;
+    } else {
+      (void)cudaGetLastError();
+      if (dev < 16) cached[dev] = -1;
+    }
+    (void)cudaFree(d_flag);
+  } else {
+    (void)cudaGetLastError();
+    return false;
+  }
+  return h_flag != 0;
+}
+
 #endif  // defined(__CUDACC__)
 
 }  // namespace vx::gpu

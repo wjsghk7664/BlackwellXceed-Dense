@@ -1133,6 +1133,7 @@ struct DFlashDrafter::Impl {
   int max_committed_since_reset = 0;
   float eff_embd_scale = 1.0f;
   bool use_wmma_fp16 = false;
+  bool fitq_uses_wmma = false;
 
   double total_ms = 0.0;
   double last_prop_ms = 0.0;
@@ -1233,7 +1234,8 @@ struct DFlashDrafter::Impl {
 
     AXD_DF_CK(cudaSetDevice(device));
     AXD_DF_CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-    use_wmma_fp16 = kern::gpu::device_prefers_wmma_fp16();
+    fitq_uses_wmma = kern::gpu::device_prefers_wmma_fp16();
+    use_wmma_fp16 = fitq_uses_wmma;
 
     eff_embd_scale = (spec.input_embedding_scale > 0.0f) ? spec.input_embedding_scale : 1.0f;
     if (const char* env_sc = std::getenv("AXD_DFLASH_EMBD_SCALE"); env_sc && env_sc[0] != '\0') {
@@ -1402,14 +1404,24 @@ struct DFlashDrafter::Impl {
     if (has_selector) scan_type(w_sel_hidden.type);
     for (const auto& lg : layers) {
       scan_type(lg.wq.type);
-      scan_type(lg.wkv.d_ptr ? lg.wkv.type : lg.wk.type);
+      if (lg.wkv.d_ptr) {
+        scan_type(lg.wkv.type);
+      } else {
+        scan_type(lg.wk.type);
+        scan_type(lg.wv.type);
+      }
       scan_type(lg.wo.type);
-      scan_type(lg.w_gate_up.d_ptr ? lg.w_gate_up.type : lg.ffn_gate.type);
+      if (lg.w_gate_up.d_ptr) {
+        scan_type(lg.w_gate_up.type);
+      } else {
+        scan_type(lg.ffn_gate.type);
+        scan_type(lg.ffn_up.type);
+      }
       scan_type(lg.ffn_down.type);
       if (lg.has_attn_conv) scan_type(lg.w_attn_conv_proj.type);
       if (lg.has_ffn_conv) scan_type(lg.w_ffn_conv_proj.type);
     }
-    const bool fitq_uses_wmma = kern::gpu::device_prefers_wmma_fp16();
+    fitq_uses_wmma = kern::gpu::device_prefers_wmma_fp16();
     use_wmma_fp16 = fitq_uses_wmma || any_vtq_or_bfp;
     if (any_fitq && !fitq_uses_wmma) {
       AXD_DF_CK(cudaMalloc(&d_xq, ic * max_nb128 * sizeof(kern::gpu::FitqAct128)));
@@ -1487,11 +1499,19 @@ struct DFlashDrafter::Impl {
     if (stream) (void)cudaStreamDestroy(stream);
   }
 
+  kern::gpu::FitqAct128* fitq_xq_dst(bool vtq_r64) const {
+    return (!vtq_r64 && !fitq_uses_wmma) ? d_xq : nullptr;
+  }
+
+  __half* rot_f16_dst(bool vtq_r64) const {
+    return (use_wmma_fp16 && (vtq_r64 || fitq_uses_wmma)) ? d_x_rot_f16 : nullptr;
+  }
+
   void quant_act(const float* d_in, int ncols, int M, bool vtq_r64 = false) {
     kern::gpu::launch_quantize_fitq_act(stream, d_in, ncols, M, ncols,
-                                        use_wmma_fp16 ? nullptr : d_xq,
+                                        fitq_xq_dst(vtq_r64),
                                         nullptr, nullptr,
-                                        use_wmma_fp16 ? d_x_rot_f16 : nullptr,
+                                        rot_f16_dst(vtq_r64),
                                         vtq_r64);
   }
 
@@ -1514,14 +1534,15 @@ struct DFlashDrafter::Impl {
     if (need_fitq_act && (D % 128 == 0)) {
       kern::gpu::launch_rmsnorm_and_fitq_act(stream, d_in, D, d_norm_w, D, M, spec.rms_eps,
                                              /*add_unit_offset=*/false, write_f32 ? d_out : nullptr, D, nullptr, 0,
-                                             use_wmma_fp16 ? nullptr : d_xq,
+                                             fitq_xq_dst(vtq_r64),
                                              nullptr, nullptr,
-                                             use_wmma_fp16 ? d_x_rot_f16 : nullptr,
+                                             rot_f16_dst(vtq_r64),
                                              vtq_r64);
     } else {
+      const bool emit_f32 = write_f32 || need_fitq_act;
       kern::gpu::k_rmsnorm_rows<<<M, 256, 0, stream>>>(
           d_in, D, d_norm_w, D, spec.rms_eps, /*add_unit_offset=*/false,
-          write_f32 ? d_out : nullptr, D, nullptr, 0,
+          emit_f32 ? d_out : nullptr, D, nullptr, 0,
           (want_f16_act && use_wmma_fp16) ? d_x_rot_f16 : nullptr);
       if (need_fitq_act) quant_act(d_out, D, M, vtq_r64);
     }
@@ -1615,10 +1636,19 @@ struct DFlashDrafter::Impl {
         vx::fail("DFlashDrafter: context overflow at pos {} (cap={})", start_pos + chunk, lg.kv_cap_tokens);
       }
       if (lg.wkv.d_ptr != nullptr) {
+        if (df_is_trellis128(lg.wkv.type) && (!kv_is_tr || df_is_vtq(lg.wkv.type) != df_is_vtq(kv_t))) {
+          quant_act(d_ctx_feat, spec.n_embd, chunk, df_is_vtq(lg.wkv.type));
+        }
         linear_prequant_2seg(lg.wkv, d_ctx_feat, chunk, d_k_raw, spec.kv_dim(), d_v_raw, spec.kv_dim(),
                              /*pre_cast_f16=*/kv_is_f16 && df_needs_f16_act(lg.wkv.type));
       } else {
+        if (df_is_trellis128(lg.wk.type) && (!kv_is_tr || df_is_vtq(lg.wk.type) != df_is_vtq(kv_t))) {
+          quant_act(d_ctx_feat, spec.n_embd, chunk, df_is_vtq(lg.wk.type));
+        }
         linear_prequant(lg.wk, d_ctx_feat, chunk, d_k_raw, /*pre_cast_f16=*/kv_is_f16 && df_needs_f16_act(lg.wk.type));
+        if (df_is_trellis128(lg.wv.type) && (!df_is_trellis128(lg.wk.type) || df_is_vtq(lg.wv.type) != df_is_vtq(lg.wk.type))) {
+          quant_act(d_ctx_feat, spec.n_embd, chunk, df_is_vtq(lg.wv.type));
+        }
         linear_prequant(lg.wv, d_ctx_feat, chunk, d_v_raw, /*pre_cast_f16=*/kv_is_f16 && df_needs_f16_act(lg.wv.type));
       }
 
@@ -1830,11 +1860,20 @@ void DFlashDrafter::propose_block(int32_t root_token,
       impl_->df_pt0();
       impl_->linear_prequant(lg.wq, d_attn_in, q_len, impl_->d_q, /*pre_cast_f16=*/q_is_f16);
       if (lg.wkv.d_ptr != nullptr) {
+        if (df_is_trellis128(lg.wkv.type) && (!q_is_tr || df_is_vtq(lg.wkv.type) != q_is_vtq)) {
+          impl_->quant_act(d_attn_in, s.n_embd, q_len, df_is_vtq(lg.wkv.type));
+        }
         impl_->linear_prequant_2seg(lg.wkv, d_attn_in, q_len, impl_->d_k_raw, s.kv_dim(), impl_->d_v_raw, s.kv_dim(),
                                     /*pre_cast_f16=*/q_is_f16 && kv_is_f16);
       } else {
+        if (df_is_trellis128(lg.wk.type) && (!q_is_tr || df_is_vtq(lg.wk.type) != q_is_vtq)) {
+          impl_->quant_act(d_attn_in, s.n_embd, q_len, df_is_vtq(lg.wk.type));
+        }
         impl_->linear_prequant(lg.wk, d_attn_in, q_len, impl_->d_k_raw, /*pre_cast_f16=*/q_is_f16 && kv_is_f16);
-        impl_->linear_prequant(lg.wv, d_attn_in, q_len, impl_->d_v_raw, /*pre_cast_f16=*/q_is_f16 && kv_is_f16);
+        if (df_is_trellis128(lg.wv.type) && (!df_is_trellis128(lg.wk.type) || df_is_vtq(lg.wv.type) != df_is_vtq(lg.wk.type))) {
+          impl_->quant_act(d_attn_in, s.n_embd, q_len, df_is_vtq(lg.wv.type));
+        }
+        impl_->linear_prequant(lg.wv, d_attn_in, q_len, impl_->d_v_raw, /*pre_cast_f16=*/q_is_f16 && df_needs_f16_act(lg.wv.type));
       }
       impl_->df_pt1(5);  // QKV_Lin
 
@@ -1936,7 +1975,11 @@ void DFlashDrafter::propose_block(int32_t root_token,
                                     /*pre_cast_f16=*/gu_is_f16);
       } else {
         impl_->linear_prequant(lg.ffn_gate, d_ffn_in, q_len, impl_->d_gate_buf, /*pre_cast_f16=*/gu_is_f16);
-        impl_->linear_prequant(lg.ffn_up, d_ffn_in, q_len, impl_->d_up_buf, /*pre_cast_f16=*/gu_is_f16);
+        if (df_is_trellis128(lg.ffn_up.type) && (!gu_is_tr || df_is_vtq(lg.ffn_up.type) != gu_is_vtq)) {
+          impl_->quant_act(d_ffn_in, s.n_embd, q_len, df_is_vtq(lg.ffn_up.type));
+        }
+        impl_->linear_prequant(lg.ffn_up, d_ffn_in, q_len, impl_->d_up_buf,
+                               /*pre_cast_f16=*/gu_is_f16 && df_needs_f16_act(lg.ffn_up.type));
       }
       impl_->df_pt1(8);  // FFN_GateUp
 
@@ -1949,9 +1992,9 @@ void DFlashDrafter::propose_block(int32_t root_token,
         kern::gpu::launch_glu_and_fitq_act(impl_->stream, impl_->d_gate_buf, impl_->d_up_buf,
                                            q_len, s.n_ff, /*is_geglu=*/false,
                                            /*d_h_opt=*/nullptr,
-                                           impl_->use_wmma_fp16 ? nullptr : impl_->d_xq,
+                                           impl_->fitq_xq_dst(down_is_vtq),
                                            nullptr, nullptr,
-                                           impl_->use_wmma_fp16 ? impl_->d_x_rot_f16 : nullptr,
+                                           impl_->rot_f16_dst(down_is_vtq),
                                            down_is_vtq);
         impl_->linear_prequant(lg.ffn_down, impl_->d_gate_buf, q_len, impl_->d_proj_tmp);
       } else {

@@ -168,6 +168,7 @@ __global__ void __launch_bounds__(256, 4) k_quantize_act_nvfp4_sm120(
     uint8_t* __restrict__ a1_codes, uint32_t* __restrict__ a1_scales,
     uint8_t* __restrict__ a2_codes, uint32_t* __restrict__ a2_scales) {
   __shared__ float s_warp_max[8];
+  __shared__ float s_bcast;
   const int m = static_cast<int>(blockIdx.x);
   if (m >= M) return;
   const int tid = static_cast<int>(threadIdx.x);
@@ -207,13 +208,13 @@ __global__ void __launch_bounds__(256, 4) k_quantize_act_nvfp4_sm120(
     for (int mask = 4; mask > 0; mask >>= 1) gm = fmaxf(gm, __shfl_xor_sync(0xFFFFFFFFu, gm, mask));
     if (lane == 0) {
       const float gs = (gm > 1e-30f && isfinite(gm)) ? (gm * (1.0f / (6.0f * 256.0f))) : 0.0f;
-      s_warp_max[0] = gs;
+      s_bcast = gs;
       a_scale2[m] = gs;
     }
   }
   __syncthreads();
 
-  const float gs = s_warp_max[0];
+  const float gs = s_bcast;
   const float inv_6_gs = (gs > 0.0f) ? (1.0f / (6.0f * gs)) : 0.0f;
   const int nb128 = K >> 7;
   const int half_k = K >> 1;
@@ -249,6 +250,7 @@ __global__ void __launch_bounds__(256, 4) k_glu_quant_nvfp4_sm120(
     uint8_t* __restrict__ a1_codes, uint32_t* __restrict__ a1_scales,
     uint8_t* __restrict__ a2_codes, uint32_t* __restrict__ a2_scales) {
   __shared__ float s_warp_max[8];
+  __shared__ float s_bcast;
   const int m = static_cast<int>(blockIdx.x);
   if (m >= M) return;
   const int tid = static_cast<int>(threadIdx.x);
@@ -278,13 +280,13 @@ __global__ void __launch_bounds__(256, 4) k_glu_quant_nvfp4_sm120(
     for (int mask = 4; mask > 0; mask >>= 1) gm = fmaxf(gm, __shfl_xor_sync(0xFFFFFFFFu, gm, mask));
     if (lane == 0) {
       const float gs = (gm > 1e-30f && isfinite(gm)) ? (gm * (1.0f / (6.0f * 256.0f))) : 0.0f;
-      s_warp_max[0] = gs;
+      s_bcast = gs;
       a_scale2[m] = gs;
     }
   }
   __syncthreads();
 
-  const float gs = s_warp_max[0];
+  const float gs = s_bcast;
   const float inv_6_gs = (gs > 0.0f) ? (1.0f / (6.0f * gs)) : 0.0f;
   const int nb128 = K >> 7;
   const int half_k = K >> 1;
@@ -317,6 +319,7 @@ __global__ void __launch_bounds__(256, 2) k_glu_quant_nvfp4_f16_sm120(
     uint8_t* __restrict__ a2_codes, uint32_t* __restrict__ a2_scales) {
   extern __shared__ __align__(16) __half s_v[];
   __shared__ float s_warp_max[8];
+  __shared__ float s_bcast;
   const int m = static_cast<int>(blockIdx.x);
   if (m >= M) return;
   const int tid = static_cast<int>(threadIdx.x);
@@ -372,13 +375,13 @@ __global__ void __launch_bounds__(256, 2) k_glu_quant_nvfp4_f16_sm120(
     for (int mask = 4; mask > 0; mask >>= 1) gm = fmaxf(gm, __shfl_xor_sync(0xFFFFFFFFu, gm, mask));
     if (lane == 0) {
       const float gs = (gm > 1e-30f && isfinite(gm)) ? (gm * (1.0f / (6.0f * 256.0f))) : 0.0f;
-      s_warp_max[0] = gs;
+      s_bcast = gs;
       a_scale2[m] = gs;
     }
   }
   __syncthreads();
 
-  const float gs = s_warp_max[0];
+  const float gs = s_bcast;
   const float inv_6_gs = (gs > 0.0f) ? (1.0f / (6.0f * gs)) : 0.0f;
   const int nb128 = K >> 7;
   const int half_k = K >> 1;
@@ -445,6 +448,7 @@ __global__ void __launch_bounds__(256, 4) k_sigmoid_gate_quant_nvfp4_sm120(
     uint8_t* __restrict__ a2_codes, uint32_t* __restrict__ a2_scales) {
   extern __shared__ __align__(16) float s_buf[];
   __shared__ float s_warp[8];
+  __shared__ float s_bcast;
   const int m = static_cast<int>(blockIdx.x);
   if (m >= M) return;
   const int tid = static_cast<int>(threadIdx.x);
@@ -477,13 +481,13 @@ __global__ void __launch_bounds__(256, 4) k_sigmoid_gate_quant_nvfp4_sm120(
     for (int mask = 4; mask > 0; mask >>= 1) gm = fmaxf(gm, __shfl_xor_sync(0xFFFFFFFFu, gm, mask));
     if (lane == 0) {
       const float gs = (gm > 1e-30f && isfinite(gm)) ? (gm * (1.0f / (6.0f * 256.0f))) : 0.0f;
-      s_warp[0] = gs;
+      s_bcast = gs;
       a_scale2[m] = gs;
     }
   }
   __syncthreads();
 
-  const float gs = s_warp[0];
+  const float gs = s_bcast;
   const float inv_6_gs = (gs > 0.0f) ? (1.0f / (6.0f * gs)) : 0.0f;
   const int nb128 = K >> 7;
   const int half_k = K >> 1;
@@ -511,6 +515,7 @@ __global__ void __launch_bounds__(256, 3) k_rmsnorm_quant_nvfp4_sm120(
     uint8_t* __restrict__ a2_codes, uint32_t* __restrict__ a2_scales) {
   extern __shared__ __align__(16) float s_buf[];
   __shared__ float s_warp[8];
+  __shared__ float s_bcast;
   const int m = static_cast<int>(blockIdx.x);
   if (m >= M) return;
   const int tid = static_cast<int>(threadIdx.x);
@@ -535,11 +540,11 @@ __global__ void __launch_bounds__(256, 3) k_rmsnorm_quant_nvfp4_sm120(
     float tot = (lane < 8) ? s_warp[lane] : 0.0f;
 #pragma unroll
     for (int mask = 4; mask > 0; mask >>= 1) tot += __shfl_xor_sync(0xFFFFFFFFu, tot, mask);
-    if (lane == 0) s_warp[0] = rsqrtf(tot / static_cast<float>(K) + eps);
+    if (lane == 0) s_bcast = rsqrtf(tot / static_cast<float>(K) + eps);
   }
   __syncthreads();
 
-  const float inv_rms = s_warp[0];
+  const float inv_rms = s_bcast;
   float rmax = 0.0f;
   for (int i = tid; i < k4; i += 256) {
     const float4 xv = s4[i];
@@ -567,13 +572,13 @@ __global__ void __launch_bounds__(256, 3) k_rmsnorm_quant_nvfp4_sm120(
     for (int mask = 4; mask > 0; mask >>= 1) gm = fmaxf(gm, __shfl_xor_sync(0xFFFFFFFFu, gm, mask));
     if (lane == 0) {
       const float gs = (gm > 1e-30f && isfinite(gm)) ? (gm * (1.0f / (6.0f * 256.0f))) : 0.0f;
-      s_warp[0] = gs;
+      s_bcast = gs;
       a_scale2[m] = gs;
     }
   }
   __syncthreads();
 
-  const float gs = s_warp[0];
+  const float gs = s_bcast;
   const float inv_6_gs = (gs > 0.0f) ? (1.0f / (6.0f * gs)) : 0.0f;
   const int nb128 = K >> 7;
   const int half_k = K >> 1;
@@ -604,6 +609,7 @@ __global__ void __launch_bounds__(256, 3) k_postnorm_res_rmsnorm_quant_nvfp4_sm1
     uint8_t* __restrict__ a2_codes, uint32_t* __restrict__ a2_scales) {
   extern __shared__ __align__(16) float s_buf[];
   __shared__ float s_warp[8];
+  __shared__ float s_bcast;
   const int m = static_cast<int>(blockIdx.x);
   if (m >= M) return;
   const int tid = static_cast<int>(threadIdx.x);
@@ -634,10 +640,10 @@ __global__ void __launch_bounds__(256, 3) k_postnorm_res_rmsnorm_quant_nvfp4_sm1
       float tot = (lane < 8) ? s_warp[lane] : 0.0f;
 #pragma unroll
       for (int mask = 4; mask > 0; mask >>= 1) tot += __shfl_xor_sync(0xFFFFFFFFu, tot, mask);
-      if (lane == 0) s_warp[0] = rsqrtf(tot / static_cast<float>(K) + post_eps);
+      if (lane == 0) s_bcast = rsqrtf(tot / static_cast<float>(K) + post_eps);
     }
     __syncthreads();
-    inv_rms_post = s_warp[0];
+    inv_rms_post = s_bcast;
   }
 
   // Step 2: Residual join `r_new = (res + post_norm(sub)) * l_scale` -> write `residual` & `s4` + sum `sq_next`.
@@ -673,12 +679,12 @@ __global__ void __launch_bounds__(256, 3) k_postnorm_res_rmsnorm_quant_nvfp4_sm1
     float tot = (lane < 8) ? s_warp[lane] : 0.0f;
 #pragma unroll
     for (int mask = 4; mask > 0; mask >>= 1) tot += __shfl_xor_sync(0xFFFFFFFFu, tot, mask);
-    if (lane == 0) s_warp[0] = rsqrtf(tot / static_cast<float>(K) + next_eps);
+    if (lane == 0) s_bcast = rsqrtf(tot / static_cast<float>(K) + next_eps);
   }
   __syncthreads();
 
   // Step 3: Apply `next_norm_w` in SMEM + track `rmax`.
-  const float inv_rms_next = s_warp[0];
+  const float inv_rms_next = s_bcast;
   float rmax = 0.0f;
   for (int i = tid; i < k4; i += 256) {
     const float4 rn = s4[i];
@@ -707,14 +713,14 @@ __global__ void __launch_bounds__(256, 3) k_postnorm_res_rmsnorm_quant_nvfp4_sm1
     for (int mask = 4; mask > 0; mask >>= 1) gm = fmaxf(gm, __shfl_xor_sync(0xFFFFFFFFu, gm, mask));
     if (lane == 0) {
       const float gs = (gm > 1e-30f && isfinite(gm)) ? (gm * (1.0f / (6.0f * 256.0f))) : 0.0f;
-      s_warp[0] = gs;
+      s_bcast = gs;
       a_scale2[m] = gs;
     }
   }
   __syncthreads();
 
   // Step 4: Quantize directly from SMEM -> NVFP4 (ZERO HBM activation reads!).
-  const float gs = s_warp[0];
+  const float gs = s_bcast;
   const float inv_6_gs = (gs > 0.0f) ? (1.0f / (6.0f * gs)) : 0.0f;
   const int nb128 = K >> 7;
   const int half_k = K >> 1;
@@ -742,6 +748,7 @@ static __global__ void __launch_bounds__(256, 3) k_postnorm_res_rmsnorm_f16_sm12
     __half* __restrict__ out_f16) {
   extern __shared__ __align__(16) float s_buf[];
   __shared__ float s_warp[8];
+  __shared__ float s_bcast;
   const int m = static_cast<int>(blockIdx.x);
   if (m >= M) return;
   const int tid = static_cast<int>(threadIdx.x);
@@ -771,10 +778,10 @@ static __global__ void __launch_bounds__(256, 3) k_postnorm_res_rmsnorm_f16_sm12
       float tot = (lane < 8) ? s_warp[lane] : 0.0f;
 #pragma unroll
       for (int mask = 4; mask > 0; mask >>= 1) tot += __shfl_xor_sync(0xFFFFFFFFu, tot, mask);
-      if (lane == 0) s_warp[0] = rsqrtf(tot / static_cast<float>(K) + post_eps);
+      if (lane == 0) s_bcast = rsqrtf(tot / static_cast<float>(K) + post_eps);
     }
     __syncthreads();
-    inv_rms_post = s_warp[0];
+    inv_rms_post = s_bcast;
   }
 
   float sq_next = 0.0f;
@@ -809,11 +816,11 @@ static __global__ void __launch_bounds__(256, 3) k_postnorm_res_rmsnorm_f16_sm12
     float tot = (lane < 8) ? s_warp[lane] : 0.0f;
 #pragma unroll
     for (int mask = 4; mask > 0; mask >>= 1) tot += __shfl_xor_sync(0xFFFFFFFFu, tot, mask);
-    if (lane == 0) s_warp[0] = rsqrtf(tot / static_cast<float>(K) + next_eps);
+    if (lane == 0) s_bcast = rsqrtf(tot / static_cast<float>(K) + next_eps);
   }
   __syncthreads();
 
-  const float inv_rms_next = s_warp[0];
+  const float inv_rms_next = s_bcast;
   uint2* dst4 = reinterpret_cast<uint2*>(out_f16 + static_cast<size_t>(m) * K);
   for (int i = tid; i < k4; i += 256) {
     const float4 xv = s4[i];
@@ -1798,6 +1805,7 @@ inline bool launch_nvfp4_w4a4_gemm_sm120(
     const OutSegT& out_segs, bool accumulate,
     void* d_scratch, size_t scratch_bytes,
     bool two_term, bool pre_quantized = false) {
+  if (!vx::gpu::compiled_binary_has_sm120a_fp4(stream)) return false;
   if (!d_weight_sp || !d_scratch || N <= 0 || K <= 0 || M <= 0) return false;
   if ((K & 127) != 0 || (N & 7) != 0) return false;
   if (!pre_quantized && !d_x_f16 && !d_x_f32) return false;

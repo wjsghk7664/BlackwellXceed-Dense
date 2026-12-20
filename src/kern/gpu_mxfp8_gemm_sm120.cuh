@@ -518,6 +518,7 @@ inline bool launch_native_mxfp8_gemm_sm120(
     const __half* d_x_f16, const float* d_x_f32, int ldx_f32, int M,
     const OutSegT& out_segs, bool accumulate,
     void* d_scratch, size_t scratch_bytes) {
+  if (!vx::gpu::compiled_binary_has_sm120a_fp4(stream)) return false;
   if (!d_w_raw || !d_scratch || N <= 0 || K <= 0 || M <= 0 || (K & 127) != 0) return false;
   if (!d_x_f16 && !d_x_f32) return false;
   auto al256 = [](size_t n) { return (n + 255ull) & ~size_t(255ull); };
@@ -551,6 +552,7 @@ inline bool launch_vtq_mxfp8_prefill_sm120(
     const __half* d_x_rot_qp_f16, int M,
     const OutSegT& out_segs, bool accumulate,
     void* d_scratch, size_t scratch_bytes, bool is_qp) {
+  if (!vx::gpu::compiled_binary_has_sm120a_fp4(stream)) return false;
   if (!d_w || !d_x_rot_qp_f16 || !d_scratch || N_total <= 0 || K <= 0 || M <= 0 || (K & 127) != 0) return false;
   auto al256 = [](size_t n) { return (n + 255ull) & ~size_t(255ull); };
   const size_t ac_b = al256(static_cast<size_t>(M) * static_cast<size_t>(K));
