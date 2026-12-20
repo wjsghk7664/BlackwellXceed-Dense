@@ -1254,7 +1254,7 @@ inline VoltaSplitKScratch get_volta_splitk_scratch() {
     const bool high_sm_vram = (sms >= 100) && (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) &&
                               (total_b >= (22ull << 30)) && (free_b >= (512ull << 20));
     sc.max_splits = high_sm_vram ? 16 : 8;
-    sc.max_rows = high_sm_vram ? 40960 : 16384;
+    sc.max_rows = high_sm_vram ? 52480 : 16384;
     const int max_tiles = (sc.max_rows + 31) / 32;
     const size_t ws_b = static_cast<size_t>(sc.max_splits) *
                         VoltaSplitKScratch::kMaxToks *
@@ -3228,11 +3228,15 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
     int S = 1;
     float* d_ws = nullptr;
     unsigned int* d_cnt = nullptr;
-    const int target_ctas_tc = (cc_maj >= 8) ? ((K >= 16384) ? (8 * sms) : (6 * sms)) : (2 * sms);
+    const int target_ctas_tc = (cc_maj >= 8)
+                                   ? ((sms >= 100) ? ((K >= 16384) ? (5 * sms) : (4 * sms))
+                                                   : ((K >= 16384) ? (8 * sms) : (6 * sms)))
+                                   : (2 * sms);
+    const int max_s_tc = (sms >= 100) ? 8 : 16;
     if (nb_split >= 2 && n_tiles_64 < target_ctas_tc) {
       const auto sc = get_volta_splitk_scratch();
       if (sc.d_ws && sc.d_cnt && N <= sc.max_rows) {
-        S = std::min({sc.max_splits, nb_split,
+        S = std::min({sc.max_splits, max_s_tc, nb_split,
                       std::max(1, (target_ctas_tc + n_tiles_64 / 2) / std::max(1, n_tiles_64))});
         d_ws = sc.d_ws;
         d_cnt = sc.d_cnt;
@@ -3247,13 +3251,16 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
         if (sub_segs.y[sg]) sub_segs.y[sg] += static_cast<size_t>(m0) * sub_segs.ldy[sg];
       }
       if (mn == 1) {
-        int S1 = S;
-        if (nb_split >= 2 && n_tiles_32 < 4 * sms) {
+        int S1 = 1;
+        const int target_ctas_m1 = (sms >= 100)
+                                       ? ((K >= 16384) ? (4 * sms) : (3 * sms))
+                                       : ((K >= 16384) ? (6 * sms) : (4 * sms));
+        const int max_s_m1 = (sms >= 100) ? 6 : 8;
+        if (nb_split >= 2 && n_tiles_32 < target_ctas_m1) {
           const auto sc = get_volta_splitk_scratch();
           if (sc.d_ws && sc.d_cnt && N <= sc.max_rows) {
-            const int target_ctas = (K >= 16384) ? (6 * sms) : (4 * sms);
-            S1 = std::min({sc.max_splits, nb_split,
-                           std::max(S1, (target_ctas + n_tiles_32 / 2) / std::max(1, n_tiles_32))});
+            S1 = std::min({sc.max_splits, max_s_m1, nb_split,
+                           std::max(1, (target_ctas_m1 + n_tiles_32 / 2) / std::max(1, n_tiles_32))});
             d_ws = sc.d_ws;
             d_cnt = sc.d_cnt;
           }

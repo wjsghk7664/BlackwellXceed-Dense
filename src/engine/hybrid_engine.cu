@@ -1602,7 +1602,9 @@ struct HybridDenseEngine::Impl {
       double step_xw_ms = 0.0;
       bool next_attn_pre_rotated = false;
       bool next_attn_pre_nvfp4 = false;
+      bool next_attn_pre_cast_f16 = false;
       bool final_pre_rotated = false;
+      bool final_pre_cast_f16 = false;
 
       for (int l = 0; l < spec.n_layer; ++l) {
         const auto& ls = spec.layers[l];
@@ -1630,7 +1632,7 @@ struct HybridDenseEngine::Impl {
         const bool attn_f16_cast = vx::quant::nvfp4::is_nvfp4(static_cast<int>(rt.attn_type)) && rt.qkvg_is_sp &&
                                    need_wmma_f16_rot(M) && !cfg.exact_fp32_fitq && cfg.allow_imma && ((spec.n_embd & 63) == 0);
         bool qkv_pre_nvfp4 = next_attn_pre_nvfp4;
-        if (!next_attn_pre_rotated && !next_attn_pre_nvfp4) {
+        if (!next_attn_pre_rotated && !next_attn_pre_nvfp4 && !next_attn_pre_cast_f16) {
           pt0();
           bool qkv_two_term = false;
           if (attn_fq && (spec.n_embd % 128 == 0)) {
@@ -1660,9 +1662,10 @@ struct HybridDenseEngine::Impl {
           }
           pt1(1);  // AttnNorm+Rot
         }
-        const bool qkv_pre_cast = (!next_attn_pre_rotated) && (!qkv_pre_nvfp4) && attn_f16_cast;
+        const bool qkv_pre_cast = next_attn_pre_cast_f16 || ((!next_attn_pre_rotated) && (!qkv_pre_nvfp4) && attn_f16_cast);
         next_attn_pre_rotated = false;
         next_attn_pre_nvfp4 = false;
+        next_attn_pre_cast_f16 = false;
 
         pt0();
         if (packed_qkvg) {
@@ -1867,6 +1870,17 @@ struct HybridDenseEngine::Impl {
             ffn_pre_cast_f16 = ffn_f16_cast;
           }
           pt1(9);  // Fused PostAttnNorm+Res+FFNNorm+QuantNVFP4
+        } else if (!fuse_wo_res && (!ffn_fq) && (!run_cpu_avx2) && (!has_extra_ffn_slices) &&
+                   ffn_f16_cast && (d_x_rot_f16 != nullptr) && (spec.n_embd * sizeof(float) <= 49152ull)) {
+          pt0();
+          if (kern::nvfp4_w4a4::launch_postnorm_res_rmsnorm_f16_sm120(
+                  compute_stream, d_x, spec.n_embd, d_proj_tmp, spec.n_embd,
+                  rt.d_post_attn_norm, post_eps, /*d_layer_scalar=*/nullptr,
+                  rt.d_ffn_norm, spec.rms_eps, M, spec.n_embd, spec.norm_add_unit_offset,
+                  d_x_rot_f16)) {
+            ffn_pre_cast_f16 = true;
+          }
+          pt1(9);  // Fused PostAttnNorm+Res+FFNNorm+F16
         } else {
           if (!fuse_wo_res) {
             pt0();
@@ -2098,6 +2112,16 @@ struct HybridDenseEngine::Impl {
           const bool can_fuse_final =
               (!run_cpu_avx2) && (l + 1 == spec.n_layer) && (!skip_lm_head) && (!last_token_logits_only) &&
               is_trellis128_type(head_type) && (spec.n_embd % 128 == 0);
+          const bool can_fuse_next_attn_f16 =
+              (!run_cpu_avx2) && (l + 1 < spec.n_layer) &&
+              vx::quant::nvfp4::is_nvfp4(static_cast<int>(layers[l + 1].attn_type)) && layers[l + 1].qkvg_is_sp &&
+              need_wmma_f16_rot(M) && !cfg.exact_fp32_fitq && cfg.allow_imma && ((spec.n_embd & 63) == 0) &&
+              (d_x_rot_f16 != nullptr);
+          const bool can_fuse_final_f16 =
+              (!run_cpu_avx2) && (l + 1 == spec.n_layer) && (!skip_lm_head) && (!last_token_logits_only) &&
+              vx::quant::nvfp4::is_nvfp4(static_cast<int>(head_type)) && head_is_sp &&
+              need_wmma_f16_rot(M) && !cfg.exact_fp32_fitq && cfg.allow_imma && ((spec.n_embd & 63) == 0) &&
+              (d_x_rot_f16 != nullptr);
           if (can_fuse_next_attn) {
             pt0();
             const bool need_xq = !skip_int8_xq_for_sp();
@@ -2143,6 +2167,26 @@ struct HybridDenseEngine::Impl {
                 is_vtq_type(head_type));
             final_pre_rotated = true;
             pt1(8);  // Fused PostFFNNorm+Res+FinalNorm+Rot
+          } else if (can_fuse_next_attn_f16 && (spec.n_embd * sizeof(float) <= 49152ull)) {
+            pt0();
+            if (kern::nvfp4_w4a4::launch_postnorm_res_rmsnorm_f16_sm120(
+                    compute_stream, d_x, spec.n_embd, d_ffn_accum, spec.n_embd,
+                    ls.has_post_ffn_norm ? rt.d_post_ffn_norm : nullptr, post_eps, rt.d_layer_scalar,
+                    layers[l + 1].d_attn_norm, spec.rms_eps, M, spec.n_embd, spec.norm_add_unit_offset,
+                    d_x_rot_f16)) {
+              next_attn_pre_cast_f16 = true;
+            }
+            pt1(1);  // Fused PostFFNNorm+Res+NextAttnNorm+F16
+          } else if (can_fuse_final_f16 && (spec.n_embd * sizeof(float) <= 49152ull)) {
+            pt0();
+            if (kern::nvfp4_w4a4::launch_postnorm_res_rmsnorm_f16_sm120(
+                    compute_stream, d_x, spec.n_embd, d_ffn_accum, spec.n_embd,
+                    ls.has_post_ffn_norm ? rt.d_post_ffn_norm : nullptr, post_eps, rt.d_layer_scalar,
+                    d_output_norm, spec.rms_eps, M, spec.n_embd, spec.norm_add_unit_offset,
+                    d_x_rot_f16)) {
+              final_pre_cast_f16 = true;
+            }
+            pt1(8);  // Fused PostFFNNorm+Res+FinalNorm+F16
           } else {
             pt0();
             kern::gpu::k_sublayer_postnorm_residual<<<M, 256, 0, compute_stream>>>(
@@ -2176,7 +2220,7 @@ struct HybridDenseEngine::Impl {
         const bool head_vtq = is_vtq_type(head_type);
         const bool head_f16_cast = vx::quant::nvfp4::is_nvfp4(static_cast<int>(head_type)) && head_is_sp &&
                                    need_wmma_f16_rot(logit_rows) && !cfg.exact_fp32_fitq && cfg.allow_imma && ((spec.n_embd & 63) == 0);
-        if (!final_pre_rotated) {
+        if (!final_pre_rotated && !final_pre_cast_f16) {
           if (head_fq && (spec.n_embd % 128 == 0)) {
             const bool need_xq = !skip_int8_xq_for_sp();
             kern::gpu::launch_rmsnorm_and_fitq_act(
@@ -2198,7 +2242,7 @@ struct HybridDenseEngine::Impl {
         }
         linear_gpu(head_type, d_output_head, head_rb, spec.n_vocab, spec.n_embd,
                    d_x_norm, spec.n_embd, logit_rows, d_logits, spec.n_vocab, false, false, head_is_sp, head_scale2,
-                   (!final_pre_rotated) && head_f16_cast);
+                   final_pre_cast_f16 || ((!final_pre_rotated) && head_f16_cast));
         pt1(13);  // FinalNorm+LMHead_Lin
         pt0();
         if (want_top20) {

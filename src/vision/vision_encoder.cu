@@ -941,7 +941,7 @@ struct VisionEncoder::Impl {
 
     // Dynamic per-image activation + cuBLAS workspace safety reserve (~192 MiB typical, scales down if ultra-tight)
     const size_t max_k_chunk = static_cast<size_t>(std::max({spec.n_ff, spec.out_hidden_size, spec.text_hidden_size}));
-    chunk_cap = (free_now > (320ull * 1024 * 1024)) ? 1024 : 512;
+    chunk_cap = (free_now > (768ull * 1024 * 1024)) ? 2048 : ((free_now > (320ull * 1024 * 1024)) ? 1024 : 512);
     const size_t chunk_scratch_b =
         static_cast<size_t>(chunk_cap) * max_k_chunk * sizeof(__half) +
         static_cast<size_t>(chunk_cap) * max_k_chunk * sizeof(float);

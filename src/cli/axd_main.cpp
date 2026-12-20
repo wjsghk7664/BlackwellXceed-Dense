@@ -846,6 +846,7 @@ int cmd_vision_check(int argc, char** argv) {
   std::string image_path;
   std::string dump_path;
   int device = 0;
+  int reps = 1;
   axd::vision::VisionOffloadMode vmode = axd::vision::VisionOffloadMode::Auto;
   int explicit_vram_layers = -1;
 
@@ -859,6 +860,7 @@ int cmd_vision_check(int argc, char** argv) {
     else if (a == "--image") image_path = std::string(next());
     else if (a == "--dump-f32") dump_path = std::string(next());
     else if (a == "--device") device = std::stoi(std::string(next()));
+    else if (a == "--reps") reps = std::max(1, std::stoi(std::string(next())));
     else if (a == "--vision-mode") vmode = axd::vision::parse_vision_offload_mode(next());
     else if (a == "--vision-vram-layers") explicit_vram_layers = std::stoi(std::string(next()));
     else vx::fail("vxd vision-check: unknown argument '{}'", a);
@@ -878,7 +880,18 @@ int cmd_vision_check(int argc, char** argv) {
               std::chrono::duration<double>(tl1 - tl0).count());
 
   const auto rgb = axd::vision::load_image_from_source(image_path);
-  const auto res = venc.encode_rgb(rgb);
+  if (reps > 1) {
+    (void)venc.encode_rgb(rgb);  // 1 warmup pass (excludes cold cuBLAS/context init)
+  }
+  axd::vision::VisionEncodeResult res;
+  double best_enc_ms = 1e30;
+  for (int r = 0; r < reps; ++r) {
+    auto cur = venc.encode_rgb(rgb);
+    if (cur.encode_ms < best_enc_ms) {
+      best_enc_ms = cur.encode_ms;
+      res = std::move(cur);
+    }
+  }
   double sum = 0.0, sq = 0.0;
   float mn = 1e30f, mx = -1e30f;
   for (float v : res.embeds_f32) {
