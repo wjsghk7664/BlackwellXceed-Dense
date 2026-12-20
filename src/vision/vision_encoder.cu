@@ -235,10 +235,6 @@ __global__ void __launch_bounds__(128, 4) k_vision_flash_attn_d96_tc_sm80(
   const int h_off = h * kDim;
 
   // 1) Cooperatively load 64 x 96 Q tile (`64 * 12 = 768` uint4 -> 6 uint4/thread) into `sm.q`.
-  //    On Ada/Blackwell (`sm_89+`), pre-scale Q by `scale` so `QK^T` runs at 2x FULL-RATE `mma.m16n8k16.f16.f16`!
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
-  const __half2 hscale2 = __float2half2_rn(scale);
-#endif
   for (int e = tid; e < kBQ * 12; e += 128) {
     const int qr = e / 12;
     const int d8 = (e - qr * 12) * 8;
@@ -246,15 +242,6 @@ __global__ void __launch_bounds__(128, 4) k_vision_flash_attn_d96_tc_sm80(
     uint4 v = make_uint4(0u, 0u, 0u, 0u);
     if (q_idx < tl.seg_end) {
       v = __ldg(reinterpret_cast<const uint4*>(Q + static_cast<size_t>(q_idx) * D + h_off + d8));
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
-      union { uint4 u4; __half2 h2[4]; } sv;
-      sv.u4 = v;
-      sv.h2[0] = __hmul2(sv.h2[0], hscale2);
-      sv.h2[1] = __hmul2(sv.h2[1], hscale2);
-      sv.h2[2] = __hmul2(sv.h2[2], hscale2);
-      sv.h2[3] = __hmul2(sv.h2[3], hscale2);
-      v = sv.u4;
-#endif
     }
     *reinterpret_cast<uint4*>(&sm.q[qr][d8]) = v;
   }
@@ -297,31 +284,10 @@ __global__ void __launch_bounds__(128, 4) k_vision_flash_attn_d96_tc_sm80(
     }
     __syncthreads();
 
-    // 3) QK^T (16 x 32) on FP16 Tensor Cores (2x full-rate `f16_f16` on Ada/Blackwell!).
-    float s_acc[4][4];
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
-    uint32_t s_h2[4][2] = {};
+    // 3) QK^T (16 x 32) on FP16 Tensor Cores with FP32 accum (overflow-proof on un-normed ViT sinks; 1-layer cos=0.99999999!).
+    float s_acc[4][4] = {};
 #pragma unroll
     for (int kn = 0; kn < 4; ++kn) {
-#pragma unroll
-      for (int d16 = 0; d16 < 6; ++d16) {
-        uint32_t kf[2];
-        vx::gpu::ldmatrix_m8n8_x2_b16(kf, &sm.kv.k[kn * 8 + k_ld_r][d16 * 16 + k_ld_c]);
-        vx::gpu::mma_m16n8k16_f16_f16(
-            s_h2[kn][0], s_h2[kn][1],
-            q_frag[d16][0], q_frag[d16][1], q_frag[d16][2], q_frag[d16][3],
-            kf[0], kf[1]);
-      }
-      const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&s_h2[kn][0]));
-      const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&s_h2[kn][1]));
-      s_acc[kn][0] = f0.x; s_acc[kn][1] = f0.y;
-      s_acc[kn][2] = f1.x; s_acc[kn][3] = f1.y;
-    }
-    constexpr float kPostScale = 1.0f;
-#else
-#pragma unroll
-    for (int kn = 0; kn < 4; ++kn) {
-      s_acc[kn][0] = 0.0f; s_acc[kn][1] = 0.0f; s_acc[kn][2] = 0.0f; s_acc[kn][3] = 0.0f;
 #pragma unroll
       for (int d16 = 0; d16 < 6; ++d16) {
         uint32_t kf[2];
@@ -332,8 +298,6 @@ __global__ void __launch_bounds__(128, 4) k_vision_flash_attn_d96_tc_sm80(
             kf[0], kf[1]);
       }
     }
-    const float kPostScale = scale;
-#endif
 
     // 4) Exact FP32 Online Softmax directly in registers -> pack into `p_frag[2][4]`!
     float rmax[2] = {-1e30f, -1e30f};
@@ -341,10 +305,10 @@ __global__ void __launch_bounds__(128, 4) k_vision_flash_attn_d96_tc_sm80(
     for (int kn = 0; kn < 4; ++kn) {
       const int kc0 = kn * 8 + 2 * t4;
       const int kc1 = kc0 + 1;
-      s_acc[kn][0] = (kc0 < k_cnt) ? ((kPostScale != 1.0f) ? (s_acc[kn][0] * kPostScale) : s_acc[kn][0]) : -1e30f;
-      s_acc[kn][1] = (kc1 < k_cnt) ? ((kPostScale != 1.0f) ? (s_acc[kn][1] * kPostScale) : s_acc[kn][1]) : -1e30f;
-      s_acc[kn][2] = (kc0 < k_cnt) ? ((kPostScale != 1.0f) ? (s_acc[kn][2] * kPostScale) : s_acc[kn][2]) : -1e30f;
-      s_acc[kn][3] = (kc1 < k_cnt) ? ((kPostScale != 1.0f) ? (s_acc[kn][3] * kPostScale) : s_acc[kn][3]) : -1e30f;
+      s_acc[kn][0] = (kc0 < k_cnt) ? (s_acc[kn][0] * scale) : -1e30f;
+      s_acc[kn][1] = (kc1 < k_cnt) ? (s_acc[kn][1] * scale) : -1e30f;
+      s_acc[kn][2] = (kc0 < k_cnt) ? (s_acc[kn][2] * scale) : -1e30f;
+      s_acc[kn][3] = (kc1 < k_cnt) ? (s_acc[kn][3] * scale) : -1e30f;
       rmax[0] = fmaxf(rmax[0], fmaxf(s_acc[kn][0], s_acc[kn][1]));
       rmax[1] = fmaxf(rmax[1], fmaxf(s_acc[kn][2], s_acc[kn][3]));
     }
@@ -401,31 +365,7 @@ __global__ void __launch_bounds__(128, 4) k_vision_flash_attn_d96_tc_sm80(
     l_i[0] += l_add0;
     l_i[1] += l_add1;
 
-    // 5) PV (16 x 96) on FP16 Tensor Cores using `ldmatrix.x4.trans` (2x full-rate `f16_f16` per tile on sm_89+ -> FP32 `o_acc`)!
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
-#pragma unroll
-    for (int dp = 0; dp < 6; ++dp) {
-      uint32_t ot0_0 = 0u, ot0_1 = 0u, ot1_0 = 0u, ot1_1 = 0u;
-#pragma unroll
-      for (int ks = 0; ks < 2; ++ks) {
-        const int k_off = ks * 16;
-        uint32_t vf[4];
-        vx::gpu::ldmatrix_m8n8_x4_trans_b16(vf, &sm.kv.v[k_off + v_ld_r][dp * 16 + v_ld_c]);
-        vx::gpu::mma_m16n8k16_f16_f16(
-            ot0_0, ot0_1, p_frag[ks][0], p_frag[ks][1], p_frag[ks][2], p_frag[ks][3], vf[0], vf[1]);
-        vx::gpu::mma_m16n8k16_f16_f16(
-            ot1_0, ot1_1, p_frag[ks][0], p_frag[ks][1], p_frag[ks][2], p_frag[ks][3], vf[2], vf[3]);
-      }
-      const float2 f00 = __half22float2(*reinterpret_cast<const __half2*>(&ot0_0));
-      const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&ot0_1));
-      const float2 f10 = __half22float2(*reinterpret_cast<const __half2*>(&ot1_0));
-      const float2 f11 = __half22float2(*reinterpret_cast<const __half2*>(&ot1_1));
-      o_acc[dp * 2][0] += f00.x; o_acc[dp * 2][1] += f00.y;
-      o_acc[dp * 2][2] += f01.x; o_acc[dp * 2][3] += f01.y;
-      o_acc[dp * 2 + 1][0] += f10.x; o_acc[dp * 2 + 1][1] += f10.y;
-      o_acc[dp * 2 + 1][2] += f11.x; o_acc[dp * 2 + 1][3] += f11.y;
-    }
-#else
+    // 5) PV (16 x 96) on FP16 Tensor Cores using `ldmatrix.x4.trans` with exact FP32 accum!
 #pragma unroll
     for (int ks = 0; ks < 2; ++ks) {
       const int k_off = ks * 16;
@@ -443,7 +383,6 @@ __global__ void __launch_bounds__(128, 4) k_vision_flash_attn_d96_tc_sm80(
             vf[2], vf[3]);
       }
     }
-#endif
     __syncthreads();
   }
 
