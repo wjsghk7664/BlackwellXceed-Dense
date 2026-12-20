@@ -532,11 +532,11 @@ struct HybridDenseEngine::Impl {
                                       ? (raw_spare - cfg.reserved_vram_after_engine)
                                       : 0ull;
       if (spare_vram > (1700ull * 1024 * 1024)) {
-        // Full-VRAM with >= 1.7 GiB spare HBM2 (e.g. V100 vx-prefill): 4096-token prefill chunks unpack 30B weights ONCE per 4K!
+        // Full-VRAM with >= 1.7 GiB spare VRAM: 4096-token prefill chunks unpack weights ONCE per 4K!
         max_batch = 4096;
-      } else if (spare_vram > (1200ull * 1024 * 1024)) {
+      } else if (spare_vram > (1050ull * 1024 * 1024)) {
         max_batch = 2048;
-      } else if (spare_vram > (900ull * 1024 * 1024)) {
+      } else if (spare_vram > (600ull * 1024 * 1024)) {
         max_batch = 1024;
       }
     }
@@ -1051,8 +1051,21 @@ struct HybridDenseEngine::Impl {
       if (max_n_ff > 0) {
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+          bool any_vtq_layer = is_vtq_type(head_type);
+          for (const auto& rt : layers) {
+            if (is_vtq_type(rt.attn_type) || is_vtq_type(rt.ffn_type)) {
+              any_vtq_layer = true;
+              break;
+            }
+          }
+          const bool pure_nvfp4_w4a4 = (!any_fitq_weights) && (!any_vtq_layer) &&
+                                       (kern::gpu::current_device_cc_major() >= 12) &&
+                                       (kern::gpu::bxd_w4a4_mode() != 0);
           const size_t full_b = static_cast<size_t>(max_n_ff) * spec.n_embd * sizeof(__half);
-          const size_t cap_b = (max_batch >= 1024) ? full_b : std::min<size_t>(full_b, 160ull << 20);
+          const size_t w4a4_need = kern::nvfp4_w4a4::required_act_scratch_bytes(max_batch, max_k_dim, true);
+          const size_t cap_b = pure_nvfp4_w4a4
+                                   ? std::max<size_t>(w4a4_need, 32ull << 20)
+                                   : ((max_batch >= 1024) ? full_b : std::min<size_t>(full_b, 160ull << 20));
           const size_t drafter_reserve = plan.opts.drafter_vram_bytes +
                                          (plan.opts.drafter_vram_bytes > 0 ? (96ull << 20) : 0ull);
           if (free_b > cap_b + drafter_reserve + (96ull << 20)) {
@@ -1298,7 +1311,8 @@ struct HybridDenseEngine::Impl {
         d_in, ld, d_xq, d_x_rot, d_x_sum, M, out_segs,
         accumulate, cfg.exact_fp32_fitq, cfg.allow_imma,
         act_f16,
-        cfg.force_wmma_fp16, scratch_ptr, scratch_b, fitq_sp);
+        cfg.force_wmma_fp16, scratch_ptr, scratch_b, fitq_sp,
+        /*prefer_two_term=*/!in_ffn_phase);
   }
 
   void linear_gpu(uint32_t type, const uint8_t* d_w, size_t rb, int N, int K,

@@ -1087,7 +1087,7 @@ uint64_t estimate_dflash_vram_bytes(const vx::gguf::ModelFiles& mf, int max_cont
     kv_b += static_cast<uint64_t>(cap) * 2ull * s.kv_dim() * sizeof(__half);
   }
   const uint64_t tap_b = static_cast<uint64_t>(engine::kPrefillChunkSize) * s.concat_tap_dim() * sizeof(uint16_t);
-  const uint64_t scratch_b = 160ull * 1024 * 1024;
+  const uint64_t scratch_b = 56ull * 1024 * 1024;
   return weight_b + kv_b + tap_b + scratch_b;
 }
 
@@ -1418,8 +1418,8 @@ struct DFlashDrafter::Impl {
       AXD_DF_CK(cudaMalloc(&d_x_rot_f16, ic * max_nb128 * 128 * sizeof(__half)));
       size_t free_b = 0, total_b = 0;
       if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
-        const size_t want_b = 256ull * static_cast<size_t>(max_k) * sizeof(__half);
-        if (free_b > want_b + (64ull << 20)) {
+        const size_t want_b = 128ull * static_cast<size_t>(max_k) * sizeof(__half);
+        if (free_b > want_b + (128ull << 20)) {
           if (cudaMalloc(&d_w_unpack_scratch, want_b) == cudaSuccess) {
             unpack_scratch_bytes = want_b;
           } else {

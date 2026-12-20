@@ -23,13 +23,16 @@ namespace axd::kern::vtq_gpu {
 
 #if defined(__CUDACC__)
 
-// Extract 2 consecutive `0x6000`-encoded bytes from `m4` (`sel = 0x5150` for bytes 0..1, `0x5352` for bytes 2..3)
-// into one zero-residual `__half2` (`uint32_t`): value = 0.5 * (m - 128).
-__device__ __forceinline__ uint32_t vtq_byte2_to_half2_0x6000(uint32_t m4, uint32_t sel) {
+// Extract 2 consecutive `0x4C00`-encoded bytes from `m4` (`sel = 0x5150` for bytes 0..1, `0x5352` for bytes 2..3)
+// into one 0-ULP exact `__half2` (`uint32_t`): value = (1/64) * (m - 128) in [-2.0, +1.984375].
+// Scaling by 2^-6 keeps 128-element intra-block FP16 accumulation (`mma.m16n8k16.f16`, 2x FULL-RATE on GeForce Blackwell!)
+// completely overflow-free even on extreme outliers while cross-block accumulation stays full FP32 (`32.0f * d_row`).
+__device__ __forceinline__ uint32_t vtq_byte2_to_half2_scaled64(uint32_t m4, uint32_t sel) {
 #if defined(__CUDA_ARCH__)
-  const uint32_t raw = __byte_perm(m4, vx::quant::vtq::kExp6000Mask, sel);
-  const uint32_t bias_u = vx::quant::vtq::kBias576H2;
-  const __half2 h = __hsub2(*reinterpret_cast<const __half2*>(&raw), *reinterpret_cast<const __half2*>(&bias_u));
+  constexpr uint32_t kExp4C00Mask = 0x4C004C00u;  // FP16(16.0): ULP = 16/1024 = 1/64
+  constexpr uint32_t kBias18H2 = 0x4C804C80u;     // FP16(18.0 = 16.0 + 128/64)
+  const uint32_t raw = __byte_perm(m4, kExp4C00Mask, sel);
+  const __half2 h = __hsub2(*reinterpret_cast<const __half2*>(&raw), *reinterpret_cast<const __half2*>(&kBias18H2));
   return *reinterpret_cast<const uint32_t*>(&h);
 #else
   (void)m4;
@@ -40,12 +43,12 @@ __device__ __forceinline__ uint32_t vtq_byte2_to_half2_0x6000(uint32_t m4, uint3
 
 template <int NP>
 struct alignas(16) VtqSm120Smem {
-  static constexpr int kChunkBlks = 4;                         // 4 * 128 = 512 cols per barrier
-  static constexpr int kTokStrideU32 = kChunkBlks * 64 + 4;    // 260 uint32 (16B aligned, 260 % 32 == 4 -> 0 bank conflicts!)
+  static constexpr int kChunkBlks = 2;                         // 2 * 128 = 256 cols -> 20.8 KiB total SMEM = 4 CTAs/SM on sm_120!
+  static constexpr int kTokStrideU32 = kChunkBlks * 64 + 4;    // 132 uint32 (16B aligned, 132 % 32 == 4 -> 0 bank conflicts!)
   static constexpr int kRowStrideW = 12;                       // 12 % 32 = 12 -> 8 rows hit all 8 multiples of 4 (0 conflicts!)
   static constexpr int kQStrideW = 16 * kRowStrideW + 1;       // 193 % 32 = 1 -> 4 q slices hit offsets +0..+3 (0 conflicts!)
   vx::quant::vtq::VtqSmemCb cb;
-  uint32_t x_h2[NP * 8][kTokStrideU32];                        // 8.3 KiB (NP=1) or 16.6 KiB (NP=2)
+  uint32_t x_h2[NP * 8][kTokStrideU32];                        // 4.2 KiB (NP=1) or 8.4 KiB (NP=2)
   uint32_t w_u32[4][4 * kQStrideW];                            // 12.1 KiB zero-conflict decoded weight handoff (0 SHFL!)
   int is_last_split;
 };
@@ -150,12 +153,12 @@ __global__ void __launch_bounds__(128, 4) k_vtq_qp_tc_sm120(
       if (fast0) vtq_qp_load_raw<VTYPE>(rg0_base + static_cast<size_t>(b0) * TB, lane, j_lane, r0_cur);
       if (fast1) vtq_qp_load_raw<VTYPE>(rg1_base + static_cast<size_t>(b0) * TB, lane, j_lane, r1_cur);
 
-      // Cooperatively stage `(NP * 8) x 64` uint4 (`128` threads -> `4 * NP` loads/thread, 16B aligned).
+      // Cooperatively stage `(NP * 8) x 32` uint4 (`128` threads -> `2 * NP` loads/thread, 16B aligned).
 #pragma unroll
-      for (int st = 0; st < 4 * NP; ++st) {
+      for (int st = 0; st < 2 * NP; ++st) {
         const int idx = st * 128 + tid;
-        const int tok = idx >> 6;
-        const int ku4 = idx & 63;
+        const int tok = idx >> 5;
+        const int ku4 = idx & 31;
         uint4 v = make_uint4(0u, 0u, 0u, 0u);
         if (tok < M && ku4 < valid_u4) {
           v = __ldg(reinterpret_cast<const uint4*>(
@@ -180,11 +183,12 @@ __global__ void __launch_bounds__(128, 4) k_vtq_qp_tc_sm120(
           decode_and_store_tile(row1, 8, fast1, r1_cur, b, d1_lane);
           __syncwarp();
 
-          const float d0_row = __shfl_sync(0xFFFFFFFFu, d0_lane, src_d);
-          const float d1_row = __shfl_sync(0xFFFFFFFFu, d1_lane, src_d);
+          const float d0_row = __shfl_sync(0xFFFFFFFFu, d0_lane, src_d) * 32.0f;
+          const float d1_row = __shfl_sync(0xFFFFFFFFu, d1_lane, src_d) * 32.0f;
 
-          float sub0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-          float sub1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+          // Full-rate GeForce Blackwell FP16-accum intra-block MMA (`93 TFLOPS`, 2x faster & half the sub regs!):
+          uint32_t sub0_0 = 0u, sub0_1 = 0u;
+          uint32_t sub1_0 = 0u, sub1_1 = 0u;
 
           const uint32_t* xp0_blk = sm.x_h2[g] + bl * 64;
           const uint32_t* xp1_blk = (NP == 2) ? (sm.x_h2[8 + g] + bl * 64) : nullptr;
@@ -204,32 +208,36 @@ __global__ void __launch_bounds__(128, 4) k_vtq_qp_tc_sm120(
               const uint32_t w1_lo = wp1[base];
               const uint32_t w1_hi = wp1[base + 2];
 
-              const uint32_t a0 = vtq_byte2_to_half2_0x6000(w0_lo, byte_sel);
-              const uint32_t a2 = vtq_byte2_to_half2_0x6000(w0_hi, byte_sel);
-              const uint32_t a1 = vtq_byte2_to_half2_0x6000(w1_lo, byte_sel);
-              const uint32_t a3 = vtq_byte2_to_half2_0x6000(w1_hi, byte_sel);
+              const uint32_t a0 = vtq_byte2_to_half2_scaled64(w0_lo, byte_sel);
+              const uint32_t a2 = vtq_byte2_to_half2_scaled64(w0_hi, byte_sel);
+              const uint32_t a1 = vtq_byte2_to_half2_scaled64(w1_lo, byte_sel);
+              const uint32_t a3 = vtq_byte2_to_half2_scaled64(w1_hi, byte_sel);
 
               const uint32_t b0_0 = xp0_q[sub16 * 8 + t4];
               const uint32_t b0_1 = xp0_q[sub16 * 8 + t4 + 4];
-              vx::gpu::mma_m16n8k16_f32_f16(sub0[0], sub0[1], sub0[2], sub0[3], a0, a1, a2, a3, b0_0, b0_1);
+              vx::gpu::mma_m16n8k16_f16_f16(sub0_0, sub0_1, a0, a1, a2, a3, b0_0, b0_1);
 
               if constexpr (NP == 2) {
                 const uint32_t b1_0 = xp1_q[sub16 * 8 + t4];
                 const uint32_t b1_1 = xp1_q[sub16 * 8 + t4 + 4];
-                vx::gpu::mma_m16n8k16_f32_f16(sub1[0], sub1[1], sub1[2], sub1[3], a0, a1, a2, a3, b1_0, b1_1);
+                vx::gpu::mma_m16n8k16_f16_f16(sub1_0, sub1_1, a0, a1, a2, a3, b1_0, b1_1);
               }
             }
           }
 
-          acc0[0] = __fmaf_rn(d0_row, sub0[0], acc0[0]);
-          acc0[1] = __fmaf_rn(d0_row, sub0[1], acc0[1]);
-          acc0[2] = __fmaf_rn(d1_row, sub0[2], acc0[2]);
-          acc0[3] = __fmaf_rn(d1_row, sub0[3], acc0[3]);
+          const float2 f00 = __half22float2(*reinterpret_cast<const __half2*>(&sub0_0));
+          const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&sub0_1));
+          acc0[0] = __fmaf_rn(d0_row, f00.x, acc0[0]);
+          acc0[1] = __fmaf_rn(d0_row, f00.y, acc0[1]);
+          acc0[2] = __fmaf_rn(d1_row, f01.x, acc0[2]);
+          acc0[3] = __fmaf_rn(d1_row, f01.y, acc0[3]);
           if constexpr (NP == 2) {
-            acc1[0] = __fmaf_rn(d0_row, sub1[0], acc1[0]);
-            acc1[1] = __fmaf_rn(d0_row, sub1[1], acc1[1]);
-            acc1[2] = __fmaf_rn(d1_row, sub1[2], acc1[2]);
-            acc1[3] = __fmaf_rn(d1_row, sub1[3], acc1[3]);
+            const float2 f10 = __half22float2(*reinterpret_cast<const __half2*>(&sub1_0));
+            const float2 f11 = __half22float2(*reinterpret_cast<const __half2*>(&sub1_1));
+            acc1[0] = __fmaf_rn(d0_row, f10.x, acc1[0]);
+            acc1[1] = __fmaf_rn(d0_row, f10.y, acc1[1]);
+            acc1[2] = __fmaf_rn(d1_row, f11.x, acc1[2]);
+            acc1[3] = __fmaf_rn(d1_row, f11.y, acc1[3]);
           }
           r0_cur = r0_nxt;
           r1_cur = r1_nxt;

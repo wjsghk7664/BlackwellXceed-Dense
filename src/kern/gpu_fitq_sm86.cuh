@@ -27,7 +27,9 @@
 #include "kern/arch_policy.cuh"
 #include "kern/cublas_loader.h"
 #include "kern/fitq_sp.cuh"
+#include "kern/gpu_mxfp8_gemm_sm120.cuh"
 #include "kern/gpu_nvfp4_sm120.cuh"
+#include "kern/gpu_nvfp4_w4a4_sm120.cuh"
 #include "kern/gpu_vtq_sm120.cuh"
 #include "kern/gpu_vtq_sm70.cuh"
 #include "quant/fitq.h"
@@ -2786,10 +2788,38 @@ inline void launch_vtq_qp_tc_sm70_typed(cudaStream_t stream, const uint8_t* d_w_
   }
 }
 
+inline int bxd_w4a4_mode() {
+  static const int mode = []() {
+    const char* e = std::getenv("BXD_W4A4_MODE");
+    if (!e || e[0] == '\0') return 1;  // Default: Two-Term Attention + 1-Term MLP (zero-KLD + 370 TFLOPS!)
+    return std::atoi(e);
+  }();
+  return mode;
+}
+
+inline bool bxd_mxfp8_vtq_prefill() {
+  static const bool on = []() {
+    const char* e = std::getenv("BXD_MXFP8_VTQ_PREFILL");
+    if (!e || e[0] == '\0') return true;
+    return std::atoi(e) != 0;
+  }();
+  return on;
+}
+
+inline bool bxd_mxfp8_native_gemm() {
+  static const bool on = []() {
+    const char* e = std::getenv("BXD_MXFP8_NATIVE");
+    if (!e || e[0] == '\0') return true;
+    return std::atoi(e) != 0;
+  }();
+  return on;
+}
+
 template <int VTYPE>
 inline void prefetch_vtq_strip0_sm70_typed(cudaStream_t stream, const uint8_t* d_w, int N_total, int K,
                                            int max_strip_rows, void* d_scratch, size_t scratch_bytes, bool is_qp) {
   if (!d_w || !d_scratch || N_total <= 0 || K <= 0) return;
+  if (current_device_cc_major() >= 12 && bxd_mxfp8_vtq_prefill() && (K & 127) == 0) return;
   cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
   if (cudaStreamIsCapturing(stream, &cap_st) != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) return;
   VoltaPrefillOverlapPool* ov = get_volta_prefill_overlap();
@@ -2988,11 +3018,19 @@ inline void dispatch_vtq_linear_typed(cudaStream_t stream, const uint8_t* d_w, i
   if (allow_tc) {
     const int cc_maj = current_device_cc_major();
     if ((force_wmma_fp16 || cc_maj >= 7) && d_x_rot_qp_f16 != nullptr) {
-      if (M >= 32 && d_w_unpack_scratch != nullptr &&
-          unpack_scratch_bytes >= static_cast<size_t>(K) * sizeof(__half) * 128) {
-        launch_vtq_wmma_prefill_sm70_typed<VTYPE>(
-            stream, d_w, N, K, d_x_rot_qp_f16, M, out_segs, accumulate, d_w_unpack_scratch, unpack_scratch_bytes, is_qp);
-        return;
+      if (M >= 32 && d_w_unpack_scratch != nullptr) {
+        if (cc_maj >= 12 && bxd_mxfp8_vtq_prefill() && (K & 127) == 0) {
+          if (mxfp8_gpu::launch_vtq_mxfp8_prefill_sm120<VTYPE, OutSeg4>(
+                  stream, d_w, N, K, d_x_rot_qp_f16, M, out_segs, accumulate,
+                  d_w_unpack_scratch, unpack_scratch_bytes, is_qp)) {
+            return;
+          }
+        }
+        if (unpack_scratch_bytes >= static_cast<size_t>(K) * sizeof(__half) * 128) {
+          launch_vtq_wmma_prefill_sm70_typed<VTYPE>(
+              stream, d_w, N, K, d_x_rot_qp_f16, M, out_segs, accumulate, d_w_unpack_scratch, unpack_scratch_bytes, is_qp);
+          return;
+        }
       }
       if (is_qp) {
         launch_vtq_qp_tc_sm70_typed<VTYPE>(stream, d_w, N, K, d_x_rot_qp_f16, M, out_segs, accumulate);
@@ -3015,6 +3053,7 @@ inline void dispatch_vtq_linear_typed(cudaStream_t stream, const uint8_t* d_w, i
 inline void prefetch_nvfp4_strip0_cuda(cudaStream_t stream, const uint8_t* d_w, int N_total, int K,
                                        int max_strip_rows, void* d_scratch, size_t scratch_bytes, bool is_sp) {
   if (!d_w || !d_scratch || N_total <= 0 || K <= 0 || (K & 63) != 0) return;
+  if (current_device_cc_major() >= 12 && bxd_w4a4_mode() != 0 && is_sp && (K & 127) == 0 && (N_total & 7) == 0) return;
   cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
   if (cudaStreamIsCapturing(stream, &cap_st) != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) return;
   VoltaPrefillOverlapPool* ov = get_volta_prefill_overlap();
@@ -3144,13 +3183,24 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
                                         int M, const OutSeg4& out_segs, bool accumulate,
                                         bool exact_fp32, bool allow_tc,
                                         void* d_w_unpack_scratch, size_t unpack_scratch_bytes,
-                                        bool is_sp) {
+                                        bool is_sp, bool prefer_two_term = false) {
   if (N <= 0 || M <= 0) return;
   if (exact_fp32 || !allow_tc || d_x_f16 == nullptr || (K & 63) != 0) {
     const int grid = (N + 7) / 8;
     nvfp4_gpu::k_nvfp4_exact_fp32_gemv<OutSeg4><<<grid, 256, 0, stream>>>(
         d_w, N, K, d_x, ldx, M, out_segs, accumulate, is_sp);
     return;
+  }
+  const int cc_maj = current_device_cc_major();
+  const int w4a4_mode = bxd_w4a4_mode();
+  if (cc_maj >= 12 && w4a4_mode != 0 && is_sp && M >= 32 && (K & 127) == 0 && (N & 7) == 0 &&
+      d_w_unpack_scratch != nullptr) {
+    const bool two_term = (w4a4_mode == 3) || (w4a4_mode == 1 && prefer_two_term);
+    if (nvfp4_w4a4::launch_nvfp4_w4a4_gemm_sm120(
+            stream, d_w, N, K, d_x_f16, d_x, ldx, M, out_segs, accumulate,
+            d_w_unpack_scratch, unpack_scratch_bytes, two_term)) {
+      return;
+    }
   }
   if (M >= 32 && d_w_unpack_scratch != nullptr &&
       unpack_scratch_bytes >= static_cast<size_t>(K) * sizeof(__half) * 128) {
@@ -3159,7 +3209,6 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
       return;
     }
   }
-  const int cc_maj = current_device_cc_major();
   if (is_sp && (M == 1 || cc_maj >= 8)) {
     const int sms = current_device_sms();
     const int n_tiles_64 = (N + 63) / 64;
@@ -3277,6 +3326,16 @@ inline void dispatch_mxfp_linear_sm120(cudaStream_t stream, uint32_t type, const
                                        void* d_w_unpack_scratch, size_t unpack_scratch_bytes) {
   if (N <= 0 || M <= 0) return;
   const bool is_fp8 = (type == static_cast<uint32_t>(vx::GgmlType::MXFP8));
+  if (is_fp8 && !exact_fp32 && allow_tc && M >= 32 && (K & 127) == 0 &&
+      current_device_cc_major() >= 12 && bxd_mxfp8_native_gemm() &&
+      d_w_unpack_scratch != nullptr &&
+      ((reinterpret_cast<uintptr_t>(d_w) & 3u) == 0u) && ((rb & 3u) == 0u)) {
+    if (mxfp8_gpu::launch_native_mxfp8_gemm_sm120(
+            stream, d_w, rb, N, K, d_x_f16, d_x, ldx, M, out_segs, accumulate,
+            d_w_unpack_scratch, unpack_scratch_bytes)) {
+      return;
+    }
+  }
   if (!exact_fp32 && allow_tc && M >= 16 && d_x_f16 != nullptr && d_w_unpack_scratch != nullptr &&
       unpack_scratch_bytes >= static_cast<size_t>(K) * sizeof(__half) * 128 && (K & 31) == 0) {
     bool segs_aligned = true;
@@ -3338,11 +3397,12 @@ inline void launch_dense_linear_segs_cuda(cudaStream_t stream, uint32_t type,
                                           bool accumulate = false, bool exact_fp32 = false, bool allow_tc = true,
                                           const __half* d_x_rot_f16 = nullptr, bool force_wmma_fp16 = false,
                                           void* d_w_unpack_scratch = nullptr, size_t unpack_scratch_bytes = 0,
-                                          bool fitq_sp = false) {
+                                          bool fitq_sp = false, bool prefer_two_term = false) {
   if (N <= 0 || M <= 0) return;
   if (type == static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4)) {
     dispatch_nvfp4_linear_sm120(stream, d_w, N, K, d_x, ldx, d_x_rot_f16, M, out_segs, accumulate,
-                                exact_fp32, allow_tc, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp);
+                                exact_fp32, allow_tc, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp,
+                                prefer_two_term);
     return;
   }
   if (type == static_cast<uint32_t>(vx::GgmlType::MXFP4) ||

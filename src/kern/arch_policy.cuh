@@ -372,6 +372,26 @@ __device__ __forceinline__ void mma_m16n8k16_f32_f16(
 #endif
 }
 
+// Full-rate GeForce Ampere / Ada / Blackwell FP16->FP16 Tensor Core `mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16`
+// (2x faster than FP32-accum on consumer GeForce GPUs: 93 TFLOPS vs 48 TFLOPS on RTX 5060 Ti!).
+// `d0` packs (row g, cols 2*t4..+1), `d1` packs (row g+8, cols 2*t4..+1) as `__half2`.
+__device__ __forceinline__ void mma_m16n8k16_f16_f16(
+    uint32_t& d0, uint32_t& d1,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
+      "{%0, %1}, {%2, %3, %4, %5}, {%6, %7}, {%0, %1};\n"
+      : "+r"(d0), "+r"(d1)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+  (void)d0; (void)d1;
+  (void)a0; (void)a1; (void)a2; (void)a3;
+  (void)b0; (void)b1;
+#endif
+}
+
 // Native Ada / Blackwell FP8 (e4m3) Tensor Core mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 (sm_89+)
 __device__ __forceinline__ void mma_m16n8k32_f32_e4m3(
     float& d0, float& d1, float& d2, float& d3,
@@ -454,19 +474,21 @@ __device__ __forceinline__ void mma_m16n8k32_f32_e2m1(
 #endif
 }
 
-// Native Blackwell 5th-gen Block-Scaled MXFP4 Tensor Core mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::2X.f32.e2m1.e2m1.f32.ue8m0 (sm_120a/121a)
+// Native Blackwell 5th-gen Block-Scaled MXFP4 Tensor Core mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::2X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue8m0 (sm_120a/121a)
 __device__ __forceinline__ void mma_m16n8k64_mxfp4_ue8m0(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1,
     uint32_t sfa, uint32_t sfb) {
 #if VX_ARCH_HAS_MMA_SM120_FP4
+  constexpr uint16_t kId = 0;
   asm volatile(
-      "mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::2X.f32.e2m1.e2m1.f32.ue8m0 "
+      "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::2X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue8m0 "
       "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, "
-      "{%10}, {0, 0}, {%11}, {0, 0};\n"
+      "{%10}, {%11, %12}, {%13}, {%14, %15};\n"
       : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+        "r"(sfa), "h"(kId), "h"(kId), "r"(sfb), "h"(kId), "h"(kId));
 #else
   (void)d0; (void)d1; (void)d2; (void)d3;
   (void)a0; (void)a1; (void)a2; (void)a3;
@@ -474,19 +496,21 @@ __device__ __forceinline__ void mma_m16n8k64_mxfp4_ue8m0(
 #endif
 }
 
-// Native Blackwell 5th-gen Block-Scaled NVFP4 Tensor Core mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3 (sm_120a/121a)
+// Native Blackwell 5th-gen Block-Scaled NVFP4 Tensor Core mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 (sm_120a/121a)
 __device__ __forceinline__ void mma_m16n8k64_nvfp4_ue4m3(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1,
     uint32_t sfa, uint32_t sfb) {
 #if VX_ARCH_HAS_MMA_SM120_FP4
+  constexpr uint16_t kId = 0;
   asm volatile(
-      "mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3 "
+      "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
       "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, "
-      "{%10}, {0, 0}, {%11}, {0, 0};\n"
+      "{%10}, {%11, %12}, {%13}, {%14, %15};\n"
       : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+        "r"(sfa), "h"(kId), "h"(kId), "r"(sfb), "h"(kId), "h"(kId));
 #else
   (void)d0; (void)d1; (void)d2; (void)d3;
   (void)a0; (void)a1; (void)a2; (void)a3;
@@ -495,19 +519,23 @@ __device__ __forceinline__ void mma_m16n8k64_nvfp4_ue4m3(
 }
 
 // Native Blackwell 5th-gen FULL-RATE FP8 Tensor Core (`mxf8f6f4.block_scale.scale_vec::1X`, avoids GeForce sm_120 plain-FP8 FP32-accum halving!).
-// Pass `sfa = sfb = 0x7Fu` (`2^0 = 1.0`) for unit-scaled FP8 or per-32 UE8M0 block scales for native MXFP8!
-__device__ __forceinline__ void mma_m16n8k32_mxfp8_ue8m0(
+// `KS` in 0..3 selects byte `KS` of the packed 4x UE8M0 registers `sfa` and `sfb`.
+template <int KS = 0>
+__device__ __forceinline__ void mma_m16n8k32_mxfp8_ue8m0_sel(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1,
     uint32_t sfa, uint32_t sfb) {
 #if VX_ARCH_HAS_MMA_SM120_FP4
+  constexpr uint16_t kBid = static_cast<uint16_t>(KS);
+  constexpr uint16_t kTid = 0;
   asm volatile(
       "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
       "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, "
-      "{%10}, {0, 0}, {%11}, {0, 0};\n"
+      "{%10}, {%11, %12}, {%13}, {%14, %15};\n"
       : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+        "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb), "h"(kBid), "h"(kTid));
 #elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
   (void)sfa; (void)sfb;
   mma_m16n8k32_f32_e4m3(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
@@ -515,6 +543,47 @@ __device__ __forceinline__ void mma_m16n8k32_mxfp8_ue8m0(
   (void)d0; (void)d1; (void)d2; (void)d3;
   (void)a0; (void)a1; (void)a2; (void)a3;
   (void)b0; (void)b1; (void)sfa; (void)sfb;
+#endif
+}
+
+__device__ __forceinline__ void mma_m16n8k32_mxfp8_ue8m0(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1,
+    uint32_t sfa, uint32_t sfb) {
+  mma_m16n8k32_mxfp8_ue8m0_sel<0>(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, sfa, sfb);
+}
+
+// Hardware 2x FP32 -> packed FP8 E4M3x2 (`lo` -> low byte [7:0], `hi` -> high byte [15:8]; 1-cycle HW PTX on sm_89+).
+__device__ __forceinline__ uint16_t cvt_f32x2_to_e4m3x2_u16(float lo, float hi) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+  uint16_t out16 = 0u;
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n"
+      : "=h"(out16)
+      : "f"(lo), "f"(hi));
+  return out16;
+#else
+  auto q_e4m3 = [](float v) -> uint8_t {
+    const uint8_t sign = (v < 0.0f) ? 0x80u : 0u;
+    float a = fabsf(v);
+    if (a >= 448.0f) return sign | 0x7Eu;
+    if (a < 0.0009765625f) return sign;
+    const uint32_t bits = __float_as_uint(a);
+    const int exp = static_cast<int>((bits >> 23) & 0xFFu) - 127;
+    if (exp < -6) {
+      const int mant = __float2int_rn(a * 512.0f);
+      return sign | static_cast<uint8_t>(min(7, max(0, mant)));
+    }
+    const int e4 = exp + 7;
+    const int mant = static_cast<int>(((bits >> 20) & 7u) + ((bits >> 19) & 1u));
+    if (mant >= 8) {
+      if (e4 + 1 >= 15) return sign | 0x7Eu;
+      return sign | static_cast<uint8_t>((e4 + 1) << 3);
+    }
+    if (e4 == 15 && mant >= 7) return sign | 0x7Eu;
+    return sign | static_cast<uint8_t>((e4 << 3) | mant);
+  };
+  return static_cast<uint16_t>(q_e4m3(lo)) | (static_cast<uint16_t>(q_e4m3(hi)) << 8);
 #endif
 }
 
