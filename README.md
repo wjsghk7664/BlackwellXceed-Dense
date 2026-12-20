@@ -64,34 +64,34 @@ Measured on **`1× NVIDIA GeForce RTX 5090 32GB`** (`170 SMs`, `600 W`, measured
   <img src="docs/v0.1.0_rtx5090_en.png" alt="BlackwellXceed-Dense v0.1.0 RTX 5090 32GB Benchmark" width="760">
 </p>
 
-### 1. Pure Prefill (`2K – 64K`, Hardware-Adaptive Auto W4A4 vs `basalt` v0.10.0)
+### 1. Pure Prefill (`2K – 64K`, Hardware-Adaptive Auto W4A4)
 
-| Context Length | `basalt` v0.10.0 (Official RTX 5090) | `bxd` `MODE=1` *(Default Zero-KLD)* | `bxd` `MODE=2` *(All 1-Term)* | `MODE=2` vs `basalt` |
-|---:|---:|---:|---:|---:|
-| **`2K`** (`2,048`) | `9,637` | **`15,044.8 tok/s`** (`+56.1%`) | **`16,610.2 tok/s`** | **+72.4%** |
-| **`4K`** (`4,096`) | `11,715` | **`14,310.3 tok/s`** (`+22.2%`) | **`15,842.6 tok/s`** | **+35.2%** |
-| **`8K`** (`8,192`) | `10,964` | **`13,715.6 tok/s`** (`+25.1%`) | **`15,122.5 tok/s`** | **+37.9%** |
-| **`16K`** (`16,384`) | `10,268` | **`12,867.4 tok/s`** (`+25.3%`) | **`14,059.4 tok/s`** | **+36.9%** |
-| **`32K`** (`32,768`) | `9,154` | **`11,491.7 tok/s`** (`+25.5%`) | **`12,422.7 tok/s`** | **+35.7%** |
-| **`64K`** (`65,536`) | `7,409` | **`9,501.5 tok/s`** (`+28.2%`) | **`10,141.5 tok/s`** | **+36.9%** |
+| Context Length | `bxd` `MODE=1` *(Default Zero-KLD)* | `bxd` `MODE=2` *(All 1-Term)* |
+|---:|---:|---:|
+| **`2K`** (`2,048`) | **`15,044.8 tok/s`** | **`16,610.2 tok/s`** |
+| **`4K`** (`4,096`) | **`14,310.3 tok/s`** | **`15,842.6 tok/s`** |
+| **`8K`** (`8,192`) | **`13,715.6 tok/s`** | **`15,122.5 tok/s`** |
+| **`16K`** (`16,384`) | **`12,867.4 tok/s`** | **`14,059.4 tok/s`** |
+| **`32K`** (`32,768`) | **`11,491.7 tok/s`** | **`12,422.7 tok/s`** |
+| **`64K`** (`65,536`) | **`9,501.5 tok/s`** | **`10,141.5 tok/s`** |
 
 ### 2. Pure AR & `DFlash-2` Speculative Decode (Pure `NVFP4`, `16.05 GiB` Full-VRAM, `T=0.0`)
 
-- **Pure AR (`M=1`, `--drafter none`)**: Structured **`93.00`** · Code **`94.36`** · Prose **`92.92 tok/s`** *(vs `basalt` `89–91 tok/s`)*.
+- **Pure AR (`M=1`, `--drafter none`)**: Structured **`93.00`** · Code **`94.36`** · Prose **`92.92 tok/s`**.
 - **50L Vision Encoder (`512×512`, Warm `--reps 3`)**: **`28.34 ms`** (`35.3 img/s`, `rms=0.999831`).
 
-| Domain (`sparkDash` EN + `sparkDash-KO`, `T=0.0`, `256 tok`) | Auto Route | **Lossless `T=0.0`** (`E[τ]`) | **Adaptive Relax** (`E[τ]`, `rel`) | `basalt` v0.10.0 Ref |
+| Domain (`sparkDash` EN + `sparkDash-KO`, `T=0.0`, `256 tok`) | Auto Route | **Lossless `T=0.0`** (`E[τ]`) | **Adaptive Relax** (`E[τ]`, `rel`) | Speedup vs Pure AR |
 |---|---|---:|---:|---:|
-| **`sparkDash` EN — `structured_c1`** | `to=user` | **`1,034.53 tok/s`** (`15.94`) | — | `999 tok/s` (**+3.6%**) |
-| **`sparkDash` EN — `code_c1`** | `to=user` | **`960.15 tok/s`** (`14.50`) | **`960.78 tok/s`** (`14.33`, `rel=1`) | — |
-| **`sparkDash` EN — `json_c1` (Free)** | `to=user` | **`486.89 tok/s`** (`7.29`) | **`558.78 tok/s`** (`8.50`, `rel=5`) | — |
-| **`sparkDash` EN — `json_guided_c1`** *(Byte-Trie Schema)* | `to=user` | **`441.19 tok/s`** (`7.73`) | _(100% lossless grammar)_ | — |
-| **`sparkDash` EN — `prose_c1`** | `to=self` | **`301.56 tok/s`** (`4.55`) | **`312.60 tok/s`** (`4.81`, `rel=6`) | `199 tok/s` (**+51.5%** / **+57.1%**) |
-| **`sparkDash-KO` — `structured_c1`** | `to=user` | **`1,031.75 tok/s`** (`15.94`) | — | — |
-| **`sparkDash-KO` — `code_c1`** | `to=user` | **`744.27 tok/s`** (`11.09`) | **`778.21 tok/s`** (`11.59`, `rel=1`) | — |
-| **`sparkDash-KO` — `json_c1` (Free)** | `to=user` | **`527.64 tok/s`** (`7.97`) | **`553.18 tok/s`** (`8.50`, `rel=1`) | — |
-| **`sparkDash-KO` — `json_guided_c1`** *(Byte-Trie Schema)* | `to=user` | **`474.61 tok/s`** (`8.50`) | _(100% lossless grammar)_ | — |
-| **`sparkDash-KO` — `prose_c1`** | `to=self` | **`179.35 tok/s`** (`2.68`) | **`184.16 tok/s`** (`2.83`, `rel=16`) | — |
+| **`sparkDash` EN — `structured_c1`** | `to=user` | **`1,034.53 tok/s`** (`15.94`) | — | **11.1×** |
+| **`sparkDash` EN — `code_c1`** | `to=user` | **`960.15 tok/s`** (`14.50`) | **`960.78 tok/s`** (`14.33`, `rel=1`) | **10.2×** |
+| **`sparkDash` EN — `json_c1` (Free)** | `to=user` | **`486.89 tok/s`** (`7.29`) | **`558.78 tok/s`** (`8.50`, `rel=5`) | **5.2× / 6.0×** |
+| **`sparkDash` EN — `json_guided_c1`** *(Byte-Trie Schema)* | `to=user` | **`441.19 tok/s`** (`7.73`) | _(100% lossless grammar)_ | **4.7×** |
+| **`sparkDash` EN — `prose_c1`** | `to=self` | **`301.56 tok/s`** (`4.55`) | **`312.60 tok/s`** (`4.81`, `rel=6`) | **3.2× / 3.4×** |
+| **`sparkDash-KO` — `structured_c1`** | `to=user` | **`1,031.75 tok/s`** (`15.94`) | — | **11.1×** |
+| **`sparkDash-KO` — `code_c1`** | `to=user` | **`744.27 tok/s`** (`11.09`) | **`778.21 tok/s`** (`11.59`, `rel=1`) | **7.9× / 8.2×** |
+| **`sparkDash-KO` — `json_c1` (Free)** | `to=user` | **`527.64 tok/s`** (`7.97`) | **`553.18 tok/s`** (`8.50`, `rel=1`) | **5.7× / 5.9×** |
+| **`sparkDash-KO` — `json_guided_c1`** *(Byte-Trie Schema)* | `to=user` | **`474.61 tok/s`** (`8.50`) | _(100% lossless grammar)_ | **5.1×** |
+| **`sparkDash-KO` — `prose_c1`** | `to=self` | **`179.35 tok/s`** (`2.68`) | **`184.16 tok/s`** (`2.83`, `rel=16`) | **1.9× / 2.0×** |
 
 ---
 
