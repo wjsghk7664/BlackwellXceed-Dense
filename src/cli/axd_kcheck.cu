@@ -75,7 +75,7 @@ int run_gpu_kcheck(int device) {
   cudaDeviceProp prop{};
   (void)cudaGetDeviceProperties(&prop, device);
   std::printf("================================================================================\n");
-  std::printf(" VoltaXceed-Dense Hardware & Kernel Verification (`vxd kcheck`)\n");
+  std::printf(" BlackwellXceed-Dense Hardware & Kernel Verification (`bxd kcheck`)\n");
   std::printf(" Device %d: %s (sm_%d%d, %zu MiB VRAM, AVX2=%s)\n",
               device, prop.name, prop.major, prop.minor,
               prop.totalGlobalMem / (1024 * 1024),
@@ -1031,7 +1031,7 @@ int run_gpu_kcheck(int device) {
       const bool ok_mx = (c1 > 0.99995) && (c32 > 0.99995);
       if (!ok_mx) ++failures;
       std::printf(" [%s] %-10s M1-GEMV cos=%.7f | M32-cuBLAS cos=%.7f\n",
-                  ok_mx ? "PASS" : "FAIL", vx::ggml_type_name(mxt), c1, c32);
+                  ok_mx ? "PASS" : "FAIL", std::string(vx::ggml_type_name(mxt)).c_str(), c1, c32);
     }
 
     // 5c) End-to-End Muse-Glimmer: Pure NVFP4 + Windows 16GB Mixed (NVFP4 Attn/Head + VTQ_T3P5 FFN)
