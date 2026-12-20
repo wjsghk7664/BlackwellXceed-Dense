@@ -1,0 +1,800 @@
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <vector>
+
+#include "core/ggml_types.h"
+#include "kern/cpu_fitq_avx2.h"
+#include "model/dense_model.h"
+#include "plan/dense_planner.h"
+#include "quant/dequant.h"
+#include "quant/nvfp4.h"
+#include "kern/fitq_sp.cuh"
+#include "kern/gpu_nvfp4_sm120.cuh"
+#include "spec/adaptive_relax.h"
+#include "spec/json_grammar.h"
+#include "spec/prose.h"
+#include "spec/token_recycling.h"
+#include "tokenizer/tokenizer.h"
+#include "vision/vision_image.h"
+#if defined(AXD_HAVE_CUDA)
+#include "server/openai_server.h"
+#include "spec/speculative.h"
+#endif
+
+namespace {
+
+int g_fails = 0;
+#define AXD_EXPECT(cond, msg)                                                   \
+  do {                                                                          \
+    if (!(cond)) {                                                              \
+      std::fprintf(stderr, "[FAIL] %s (%s:%d)\n", (msg), __FILE__, __LINE__);   \
+      ++g_fails;                                                                \
+    }                                                                           \
+  } while (0)
+
+void test_gemma4_31b_anatomy_and_planner() {
+  const auto spec = axd::model::make_preset_spec(
+      "gemma4-31b",
+      static_cast<uint32_t>(vx::GgmlType::FITQ_T4),
+      static_cast<uint32_t>(vx::GgmlType::FITQ_T3P5),
+      static_cast<uint32_t>(vx::GgmlType::FITQ_T4));
+
+  AXD_EXPECT(spec.n_layer == 60, "Gemma 4 31B has 60 layers");
+  AXD_EXPECT(spec.count_sliding_layers() == 50, "Gemma 4 31B has 50 Local SWA layers");
+  AXD_EXPECT(spec.count_global_layers() == 10, "Gemma 4 31B has 10 Global layers");
+  AXD_EXPECT(spec.count_k_eq_v_layers() == 10, "Gemma 4 31B has 10 Unified K==V layers");
+  const double params_b = spec.total_params() / 1e9;
+  AXD_EXPECT(params_b > 30.5 && params_b < 30.9, "Gemma 4 31B total params == ~30.70B");
+
+  axd::plan::PlanOptions opts;
+  opts.max_context = 16384;
+  opts.spec_window_m = 16;
+
+  // Test across 8GB (RTX 3070), 12GB (RTX 3060), and 24GB (RTX 3090) sm_86 cards!
+  const auto plan_8g = axd::plan::build_split_plan(spec, axd::plan::make_preset_card("rtx3070-8g"), opts);
+  const auto plan_12g = axd::plan::build_split_plan(spec, axd::plan::make_preset_card("rtx3060-12g"), opts);
+  const auto plan_24g = axd::plan::build_split_plan(spec, axd::plan::make_preset_card("rtx3090-24g"), opts);
+
+  AXD_EXPECT(plan_8g.attn_layers_in_vram == 60, "All 60 Attention layers of Gemma 4 31B fit inside 8GB RTX 3070 VRAM!");
+  AXD_EXPECT(plan_12g.attn_layers_in_vram == 60, "All 60 Attention layers fit inside 12GB RTX 3060 VRAM!");
+  AXD_EXPECT(plan_12g.kv_cache_vram_bytes < plan_12g.naive_kv_cache_bytes / 13,
+             "INT8 1536-slot SWA Ring + Unified K==V shrinks 16K KV cache by >13x (saves >13 GiB) vs naive FP16");
+  AXD_EXPECT(plan_12g.ffn_vram_ratio > 0.35 && plan_12g.ffn_dma_ratio > 0.03 && plan_12g.ffn_cpu_ratio > 0.10,
+             "12GB RTX 3060 engages balanced 3-Way (VRAM + PCIe DMA + Dual-NUMA INT8-AVX2) FFN split");
+  AXD_EXPECT(plan_24g.host_pinned_dma_bytes == 0 && plan_24g.host_avx2_ram_bytes == 0,
+             "24GB RTX 3090 runs Gemma 4 31B FITQ 100% All-VRAM");
+
+  // Test VRAM-Gated GeGLU Dynamic Sparsity (`cpu_geglu_skip_ratio = 0.60`)
+  axd::plan::PlanOptions sparse_opts = opts;
+  sparse_opts.cpu_geglu_skip_ratio = 0.60;
+  const auto plan_12g_sparse = axd::plan::build_split_plan(spec, axd::plan::make_preset_card("rtx3060-12g"), sparse_opts);
+  AXD_EXPECT(plan_12g_sparse.vram_cpu_gate_router_bytes > 0, "VRAM GeGLU gate router allocated for CPU FFN slice");
+  AXD_EXPECT(plan_12g_sparse.host_avx2_active_bytes < plan_12g_sparse.host_avx2_ram_bytes / 2,
+             "60% GeGLU cold-channel skipping cuts active CPU DDR reads by >2x");
+  AXD_EXPECT(plan_12g_sparse.est_ar_tok_s > plan_12g.est_ar_tok_s * 1.30,
+             "GeGLU dynamic sparsity accelerates M=1 AR decode throughput by >30%");
+
+  // Also test Qwen3-32B SwiGLU Dense expansion preset
+  const auto qwen_spec = axd::model::make_preset_spec("qwen3-32b");
+  const auto qwen_plan = axd::plan::build_split_plan(qwen_spec, axd::plan::make_preset_card("rtx3060-12g"), opts);
+  AXD_EXPECT(qwen_spec.act == axd::model::ActKind::SwiGLU, "Qwen3-32B binds as SwiGLU");
+  AXD_EXPECT(qwen_plan.total_vram_used_bytes <= qwen_plan.usable_vram_budget, "WDDM budget strictly respected");
+
+  // Test Muse-Glimmer-1.5-30B (27.85B Dense Text + DFlash-2) on a SINGLE 16GB Tesla V100 (sm_70): 100% Full-VRAM!
+  const auto muse_spec = axd::model::make_preset_spec(
+      "muse-glimmer-30b",
+      static_cast<uint32_t>(vx::GgmlType::FITQ_T4),
+      static_cast<uint32_t>(vx::GgmlType::FITQ_T3P5),
+      static_cast<uint32_t>(vx::GgmlType::FITQ_T4));
+  AXD_EXPECT(muse_spec.n_layer == 52, "Muse-Glimmer-1.5-30B has 52 layers");
+  AXD_EXPECT(muse_spec.count_sliding_layers() == 39, "Muse-Glimmer-1.5-30B has 39 SWA W=2048 layers");
+  AXD_EXPECT(muse_spec.count_global_layers() == 13, "Muse-Glimmer-1.5-30B has 13 Global NoPE layers");
+  axd::plan::PlanOptions v100_opts;
+  v100_opts.max_context = 32768;
+  v100_opts.spec_window_m = 16;
+  v100_opts.drafter_vram_bytes = 1380ull * 1024 * 1024;  // DFlash-2 5L FITQ_T3P5 + Q8_0 CandidateSelector
+  const auto v100_plan = axd::plan::build_split_plan(muse_spec, axd::plan::make_preset_card("v100-16g"), v100_opts);
+  AXD_EXPECT(v100_plan.attn_layers_in_vram == 52, "All 52 Gated-Attention layers fit in V100 16GB VRAM");
+  AXD_EXPECT(v100_plan.host_pinned_dma_bytes == 0 && v100_plan.host_avx2_ram_bytes == 0,
+             "Muse-Glimmer-1.5-30B + DFlash-2 + 32K KV runs 100% ALL-VRAM (0 PCIe/CPU offload!) on a single 16GB V100!");
+  std::printf(" [PASS] Muse-Glimmer-1.5-30B (Single V100 16GB 100%% Full-VRAM!) & Gemma-4 3-Way Split Planner\n");
+}
+
+void test_dual_tokenizer() {
+  // 1. SentencePiece ("llama") mode for Gemma 4
+  axd::tok::VocabConfig spm;
+  spm.model = "llama";
+  spm.tokens = {"<pad>", "<bos>", "<eos>", "<unk>", "<start_of_turn>", "<end_of_turn>",
+                "\xE2\x96\x81", "H", "e", "l", "o", "\xE2\x96\x81Hello", "He", "llo"};
+  spm.scores = {0, 0, 0, 0, 0, 0, -1.0f, -5.0f, -5.0f, -5.0f, -5.0f, -0.5f, -2.0f, -2.0f};
+  spm.types = {3, 3, 3, 2, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1};
+  spm.bos_id = 1;
+  spm.eos_id = 2;
+  spm.add_bos = true;
+  spm.add_space_prefix = false;
+
+  axd::tok::Tokenizer tok_spm(spm);
+  const auto ids = tok_spm.encode("<start_of_turn>Hello Hello<end_of_turn>");
+  AXD_EXPECT(!ids.empty() && ids[0] == 1 && ids[1] == 4 && ids.back() == 5, "Gemma SPM special token & BOS handling");
+  const std::string roundtrip = tok_spm.decode(ids, /*skip_special=*/true);
+  AXD_EXPECT(roundtrip == "Hello Hello", "Gemma SPM U+2581 space roundtrip");
+
+  // 2. Byte-BPE ("gpt2") mode for Llama / Qwen
+  axd::tok::VocabConfig bpe;
+  bpe.model = "gpt2";
+  bpe.tokens = {"<|endoftext|>", "a", "b", "c", "ab", "abc"};
+  bpe.types = {3, 1, 1, 1, 1, 1};
+  bpe.merges = {"a b", "ab c"};
+  bpe.bos_id = -1;
+  bpe.eos_id = 0;
+  bpe.add_bos = false;
+  axd::tok::Tokenizer tok_bpe(bpe);
+  const auto bpe_ids = tok_bpe.encode("abc");
+  AXD_EXPECT(bpe_ids.size() == 1 && bpe_ids[0] == 5, "Byte-BPE rank merge order");
+  std::printf(" [PASS] Dual-mode Tokenizer (Gemma 4 SentencePiece + Llama/Qwen Byte-BPE)\n");
+}
+
+void test_avx2_fitq_pool_invariance() {
+  const int H = 256;
+  const int N_CPU = 256;
+  const int M = 16;
+  std::mt19937 rng(2026);
+  std::normal_distribution<float> nd(0.0f, 0.1f);
+
+  std::vector<float> fg(H * N_CPU), fu(H * N_CPU), fd(N_CPU * H), x(M * H);
+  for (float& v : fg) v = nd(rng);
+  for (float& v : fu) v = nd(rng);
+  for (float& v : fd) v = nd(rng);
+  for (float& v : x) v = nd(rng) * 3.0f;
+
+  const uint32_t tp = static_cast<uint32_t>(vx::GgmlType::FITQ_T4);
+  const size_t rb_gu = vx::quant::row_bytes(tp, H);
+  const size_t rb_dn = vx::quant::row_bytes(tp, N_CPU);
+  std::vector<uint8_t> qg(N_CPU * rb_gu), qu(N_CPU * rb_gu), qd(H * rb_dn);
+  for (int r = 0; r < N_CPU; ++r) {
+    vx::quant::encode_fitq128_host_test(tp, fg.data() + r * H, H, qg.data() + r * rb_gu);
+    vx::quant::encode_fitq128_host_test(tp, fu.data() + r * H, H, qu.data() + r * rb_gu);
+  }
+  for (int r = 0; r < H; ++r) {
+    vx::quant::encode_fitq128_host_test(tp, fd.data() + r * N_CPU, N_CPU, qd.data() + r * rb_dn);
+  }
+
+  axd::kern::cpu::CpuFfnSlice sl{};
+  sl.type = tp;
+  sl.n_embd = H;
+  sl.n_cpu = N_CPU;
+  sl.rb_gu = rb_gu;
+  sl.rb_down = rb_dn;
+  sl.gate = qg.data();
+  sl.up = qu.data();
+  sl.down = qd.data();
+
+  for (bool exact_fp32 : {false, true}) {
+    axd::kern::cpu::CpuFfnPool pool(4, {}, exact_fp32);
+    for (auto act : {axd::model::ActKind::GeGLU, axd::model::ActKind::SwiGLU}) {
+      std::vector<float> y_m16(M * H, 0.0f), y_m1(M * H, 0.0f);
+      pool.compute_sync(act, sl, x.data(), H, M, y_m16.data(), H);
+      for (int m = 0; m < M; ++m) {
+        pool.compute_sync(act, sl, x.data() + m * H, H, 1, y_m1.data() + m * H, H);
+      }
+      float max_diff = 0.0f;
+      for (size_t i = 0; i < y_m16.size(); ++i) {
+        max_diff = std::max(max_diff, std::fabs(y_m16[i] - y_m1[i]));
+      }
+      AXD_EXPECT(max_diff == 0.0f, "Multi-thread AVX2 CpuFfnPool M=1 vs M=16 strict bit-identical invariance");
+    }
+  }
+  std::printf(" [PASS] Multi-thread 8-Wide AVX2 CpuFfnPool (vpmaddubsw INT8 & Exact FP32, M=1 vs M=16 diff == 0.0)\n");
+}
+
+void test_json_schema_grammar() {
+  const char* sparkdash_raw = R"JSON({
+    "name": "sparkdash-ko-json-guided-c1",
+    "items": [{
+      "p": "test",
+      "json_schema": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "host": { "type": "string" },
+            "gpuIndex": { "type": "integer" },
+            "utilPct": { "type": "integer" }
+          },
+          "required": ["host", "gpuIndex", "utilPct"],
+          "additionalProperties": false
+        }
+      }
+    }]
+  })JSON";
+
+  const std::string schema = axd::spec::extract_json_schema_field(sparkdash_raw);
+  AXD_EXPECT(!schema.empty(), "extract_json_schema_field extracts nested json_schema");
+
+  axd::tok::VocabConfig vc;
+  vc.model = "llama";
+  vc.tokens = {"<pad>", "<bos>", "<eos>", "<unk>", "```json", "[", "]", "{", "}", "\"", ":", ",", " ",
+               "host", "gpuIndex", "utilPct", "extra", "0", "85",
+               "<0xEC>", "<0x84>", "<0x9C>", "<0xEC>", "<0x9A>", "<0xB8>", "-01"};
+  vc.scores.assign(vc.tokens.size(), -1.0f);
+  vc.types = {3, 3, 3, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+              1, 1, 1, 1, 1, 1,
+              6, 6, 6, 6, 6, 6, 1};
+  vc.bos_id = 1;
+  vc.eos_id = 2;
+  axd::tok::Tokenizer tok(vc);
+  auto trie = axd::spec::VocabByteTrie::build(tok);
+  axd::spec::JsonSchemaGrammar g(schema, trie, {2});
+
+  // 1) Reject markdown fence ` ```json ` at start; allow `[`!
+  auto st0 = g.start_state();
+  AXD_EXPECT(!g.is_token_allowed(st0, 4), "Markdown ```json token rejected at root");
+  AXD_EXPECT(g.is_token_allowed(st0, 5), "Array '[' token allowed at root");
+
+  // 2) Full Korean UTF-8 JSON (`"서울-01"`) + multi-byte `<0xXX>` token stepping!
+  const std::string valid_ko = "[{\"host\": \"\xEC\x84\x9C\xEC\x9A\xB8-01\", \"gpuIndex\": 0, \"utilPct\": 85}]";
+  AXD_EXPECT(g.validate_complete_json(valid_ko), "Valid Korean UTF-8 array-of-objects passes schema");
+
+  // Step individual `<0xEC>`, `<0x84>`, `<0x9C>` byte tokens across token boundaries!
+  auto st = g.start_state();
+  AXD_EXPECT(g.step_bytes(st, "[{\"host\": \""), "Prefix up to Korean string value accepted");
+  st = g.advance(st, 19);  // <0xEC> (1st byte of '서')
+  AXD_EXPECT(!st.dead && !g.is_token_allowed(st, 9), "Closing quote forbidden mid-UTF8 codepoint");
+  st = g.advance(st, 20);  // <0x84> (2nd byte of '서')
+  st = g.advance(st, 21);  // <0x9C> (3rd byte of '서')
+  AXD_EXPECT(!st.dead && g.is_token_allowed(st, 9), "Closing quote allowed once 3-byte Hangul codepoint completes");
+
+  // 3) Reject missing required keys, extra keys (`additionalProperties: false`), and float for integer!
+  AXD_EXPECT(!g.validate_complete_json("[{\"host\": \"a\", \"gpuIndex\": 0}]"), "Missing required utilPct rejected");
+  AXD_EXPECT(!g.validate_complete_json("[{\"host\": \"a\", \"gpuIndex\": 0, \"utilPct\": 85, \"extra\": 1}]"),
+             "additionalProperties:false rejects extra key");
+  AXD_EXPECT(!g.validate_complete_json("[{\"host\": \"a\", \"gpuIndex\": 0.5, \"utilPct\": 85}]"),
+             "Float rejected for integer field");
+  std::printf(" [PASS] Byte-Trie JSON Schema Grammar (UTF-8 Hangul byte splits + additionalProperties:false)\n");
+}
+
+void test_fitq_sp_roundtrip_and_prose_detector() {
+  // 1) Bit-exact FITQ-SP Split-Plane concat pack + row unpack across all 6 FITQ tiers (58..63)
+  const int K = 256;
+  const int nb = K / 128;
+  const int N0 = 5, N1 = 7, N = N0 + N1;
+  std::mt19937 rng(777);
+  std::normal_distribution<float> nd(0.0f, 0.25f);
+  std::vector<float> f0(static_cast<size_t>(N0 * K)), f1(static_cast<size_t>(N1 * K));
+  for (float& v : f0) v = nd(rng);
+  for (float& v : f1) v = nd(rng);
+
+  for (uint32_t tp : {58u, 59u, 60u, 61u, 62u, 63u}) {
+    const size_t rb = vx::quant::row_bytes(tp, K);
+    std::vector<uint8_t> q0(static_cast<size_t>(N0) * rb), q1(static_cast<size_t>(N1) * rb);
+    for (int r = 0; r < N0; ++r) vx::quant::encode_fitq128_host_test(tp, f0.data() + r * K, K, q0.data() + r * rb);
+    for (int r = 0; r < N1; ++r) vx::quant::encode_fitq128_host_test(tp, f1.data() + r * K, K, q1.data() + r * rb);
+
+    std::vector<uint8_t> sp(static_cast<size_t>(N) * rb);
+    const std::pair<const uint8_t*, int> segs[2] = {{q0.data(), N0}, {q1.data(), N1}};
+    axd::kern::fitq_sp::pack_fitq_concat_sp(tp, segs, rb, sp.data(), nb);
+
+    std::vector<uint8_t> row_out(rb);
+    bool exact = true;
+    for (int r = 0; r < N; ++r) {
+      axd::kern::fitq_sp::unpack_fitq_row_sp(tp, sp.data(), N, nb, r, row_out.data());
+      const uint8_t* exp_row = (r < N0) ? (q0.data() + r * rb) : (q1.data() + (r - N0) * rb);
+      if (std::memcmp(row_out.data(), exp_row, rb) != 0) exact = false;
+    }
+    AXD_EXPECT(exact, "FITQ-SP pack_fitq_concat_sp + unpack_fitq_row_sp is 100% bit-exact");
+  }
+
+  // 2) VoltaXceed ProseState classifier across English, Korean Hangul, Fenced Code, and JSON braces
+  axd::tok::VocabConfig vc;
+  vc.model = "llama";
+  vc.tokens = {"<pad>", "<bos>", "<eos>", "<unk>",
+               "\xE2\x96\x81" "Hash", "\xE2\x96\x81" "tables", "\xE2\x96\x81" "provide", "\xE2\x96\x81" "fast",
+               "\xE2\x96\x81" "lookup", ".",
+               "\xE2\x96\x81\xED\x95\xB4\xEC\x8B\x9C",
+               "\xE2\x96\x81\xED\x85\x8C\xEC\x9D\xB4\xEB\xB8\x94",
+               "\xE2\x96\x81\xEC\x84\xA4\xEB\xAA\x85",
+               "```", "python", "\n", "{", "}", "\"k\":", "|"};
+  vc.scores.assign(vc.tokens.size(), -1.0f);
+  vc.types = {3, 3, 3, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+  vc.bos_id = 1;
+  vc.eos_id = 2;
+  axd::tok::Tokenizer tok(vc);
+  auto ptab = axd::spec::ProseTable::from_tokenizer(tok);
+
+  axd::spec::ProseState ps_en(ptab);
+  for (int i = 0; i < 20; ++i) ps_en.push(4 + (i % 6));
+  AXD_EXPECT(ps_en.prose(), "English natural prose classified as prose() == true");
+
+  axd::spec::ProseState ps_ko(ptab);
+  for (int i = 0; i < 20; ++i) ps_ko.push(10 + (i % 3));
+  AXD_EXPECT(ps_ko.prose(), "Korean Hangul natural prose classified as prose() == true");
+
+  ps_en.push(13);  // ```
+  ps_en.push(14);  // python (completes backtick run -> enters fence)
+  AXD_EXPECT(!ps_en.prose(), "Fenced code block immediately switches prose() == false");
+  ps_en.push(13);  // ```
+  ps_en.push(15);  // \n (completes closing backtick run -> exits fence)
+  AXD_EXPECT(ps_en.prose(), "Closing code fence restores prose() == true");
+
+  ps_ko.push(16);  // {
+  AXD_EXPECT(!ps_ko.prose(), "Open JSON brace depth > 0 switches prose() == false");
+  ps_ko.push(17);  // }
+  AXD_EXPECT(ps_ko.prose(), "Closing JSON brace restores prose() == true");
+
+  std::printf(" [PASS] FITQ-SP 6-Tier Concat Roundtrip & VoltaXceed ProseState (EN/KO/Fence/JSON)\n");
+}
+
+#if defined(AXD_HAVE_CUDA)
+void test_openai_server_protocol_and_chat() {
+  // 1) JSON DOM parse & dump roundtrip (nested JSON Schema + Hangul UTF-8 + integer preservation)
+  const char* req_raw = R"JSON({
+    "model": "gemma-4-31b-fitq",
+    "stream": true,
+    "temperature": 0.0,
+    "max_tokens": 128,
+    "messages": [
+      {"role": "system", "content": "You are a helpful GPU systems assistant."},
+      {"role": "user", "content": [{"type": "text", "text": "서울 GPU 상태를 요약해줘"}]}
+    ],
+    "response_format": {
+      "type": "json_schema",
+      "json_schema": {
+        "name": "telemetry",
+        "strict": true,
+        "schema": {
+          "type": "object",
+          "properties": {
+            "city": {"type": "string"},
+            "gpus": {"type": "integer"}
+          },
+          "required": ["city", "gpus"],
+          "additionalProperties": false
+        }
+      }
+    }
+  })JSON";
+  const auto dom = axd::server::JsonValue::parse(req_raw);
+  AXD_EXPECT(dom.is_object() && dom.find("stream")->as_bool() == true, "JSON DOM parses root fields");
+  const auto* rf_schema = dom.find("response_format")->find("json_schema")->find("schema");
+  AXD_EXPECT(rf_schema && rf_schema->is_object(), "Nested response_format.json_schema.schema resolved");
+  const std::string dumped_schema = rf_schema->dump();
+  const auto reparsed = axd::server::JsonValue::parse(dumped_schema);
+  AXD_EXPECT(reparsed.find("additionalProperties")->as_bool(true) == false,
+             "JsonValue::dump roundtrips nested JSON Schema cleanly");
+
+  // 2) Multi-turn Gemma 4 chat template prefix-exactness invariant (Turn 1 prompt + reply is prefix of Turn 2!)
+  std::vector<axd::server::ChatMessage> turn1 = {
+      {"user", "Write binary_search", "", {}},
+  };
+  const std::string p1 = axd::server::format_chat_messages(axd::model::Family::Gemma4, turn1, false);
+  const std::string assistant_reply = "def binary_search(a, x): return 0";
+  std::vector<axd::server::ChatMessage> turn2 = {
+      {"user", "Write binary_search", "", {}},
+      {"assistant", assistant_reply, "", {}},
+      {"user", "Explain complexity", "", {}},
+  };
+  const std::string p2 = axd::server::format_chat_messages(axd::model::Family::Gemma4, turn2, false);
+  const std::string expected_prefix = p1 + assistant_reply + "<turn|>\n";
+  AXD_EXPECT(p2.starts_with(expected_prefix),
+             "Gemma 4 Turn-2 prompt preserves Turn-1 prompt + assistant response as an exact byte/token prefix!");
+
+  // 2b) Multi-turn Muse Glimmer 1.5 chat template prefix-exactness invariant (both `to=user` & official `to=self` reasoning)
+  const std::string mp1 = axd::server::format_chat_messages(axd::model::Family::MuseGlimmer, turn1, false, "none");
+  const std::string mp2 = axd::server::format_chat_messages(axd::model::Family::MuseGlimmer, turn2, false, "none");
+  AXD_EXPECT(mp2.starts_with(mp1 + assistant_reply + "<|eot|>"),
+             "Muse Glimmer 1.5 Turn-2 (to=user) prompt preserves Turn-1 prompt + assistant response + <|eot|> as exact prefix!");
+
+  const std::string r_thought = "Need standard O(log n) binary search.";
+  std::vector<axd::server::ChatMessage> muse_think_t2 = {
+      {"user", "Write binary_search", "", {}},
+      {"assistant", assistant_reply, r_thought, {}},
+      {"user", "Explain complexity", "", {}},
+  };
+  const std::string mt1 = axd::server::format_chat_messages(axd::model::Family::MuseGlimmer, turn1, true, "low");
+  const std::string mt2 = axd::server::format_chat_messages(axd::model::Family::MuseGlimmer, muse_think_t2, true, "low");
+  AXD_EXPECT(mt1.find("Reasoning strength: 8.") != std::string::npos &&
+                 mt1.ends_with("<|start|>assistant to=self<|message|>"),
+             "Muse Glimmer 1.5 official to=self low reasoning uses strength 8 and to=self header");
+  AXD_EXPECT(mt2.starts_with(mt1 + r_thought + "<|eom|><|start|>assistant to=user<|message|>" + assistant_reply + "<|eot|>"),
+             "Muse Glimmer 1.5 Turn-2 (to=self) preserves Turn-1 prompt + reasoning + reply as exact KV prefix!");
+  const std::string mt_xh = axd::server::format_chat_messages(axd::model::Family::MuseGlimmer, turn1, true, "xhigh");
+  AXD_EXPECT(mt_xh.find("Reasoning strength: 512.") != std::string::npos,
+             "Muse Glimmer 1.5 xhigh reasoning maps to strength 512");
+
+  // 2c) Automatic domain router (`should_use_muse_thinking_auto`): prose/Q&A -> to=self, structured/code/JSON -> to=user
+  AXD_EXPECT(axd::server::should_use_muse_thinking_auto({{"user", "Write a detailed step-by-step explanation of how a hash map works.", "", {}}}, false),
+             "EN prose explanation routes to to=self reasoning");
+  AXD_EXPECT(axd::server::should_use_muse_thinking_auto({{"user", "\xed\x95\xb4\xec\x8b\x9c \xeb\xa7\xb5\xec\x9d\xb4 \xec\x96\xb4\xeb\x96\xbb\xea\xb2\x8c \xeb\x8f\x99\xec\x9e\x91\xed\x95\x98\xeb\x8a\x94\xec\xa7\x80 \xec\x84\xa4\xeb\xaa\x85\xed\x95\xb4 \xec\xa3\xbc\xec\x84\xb8\xec\x9a\x94.", "", {}}}, false),
+             "KO prose explanation routes to to=self reasoning");
+  AXD_EXPECT(!axd::server::should_use_muse_thinking_auto({{"user", "Count from 1 to 200. Output only the numbers.", "", {}}}, false),
+             "EN structured enumeration routes to direct to=user");
+  AXD_EXPECT(!axd::server::should_use_muse_thinking_auto({{"user", "def binary_search(nums, target): Output only Python source.", "", {}}}, false),
+             "EN code-only request routes to direct to=user");
+  AXD_EXPECT(!axd::server::should_use_muse_thinking_auto({{"user", "1\xeb\xb6\x80\xed\x84\xb0 200\xea\xb9\x8c\xec\xa7\x80 \xec\x88\xab\xec\x9e\x90\xeb\xa7\x8c \xec\xb6\x9c\xeb\xa0\xa5\xed\x95\xb4 \xec\xa3\xbc\xec\x84\xb8\xec\x9a\x94.", "", {}}}, false),
+             "KO structured enumeration routes to direct to=user");
+  AXD_EXPECT(!axd::server::should_use_muse_thinking_auto({{"user", "Emit only a JSON array of GPU metrics.", "", {}}}, false),
+             "Free JSON-only request routes to direct to=user");
+  AXD_EXPECT(!axd::server::should_use_muse_thinking_auto({{"user", "Explain hash maps.", "", {}}}, true),
+             "Active JSON Schema grammar always forces direct to=user");
+
+  // 3) Streaming StopSequenceFilter holdback across partial multi-chunk stop prefixes
+  axd::server::StopSequenceFilter sf({"END_TURN", "\n---\n"});
+  std::string out, chunk;
+  AXD_EXPECT(!sf.push("Hello END", chunk), "Partial stop prefix held back without premature stop");
+  out += chunk;
+  AXD_EXPECT(out == "Hello ", "Safe prefix before 'END' emitted immediately");
+  AXD_EXPECT(!sf.push(" world\n--", chunk), "Non-matching 'END ' released while '\\n--' held back");
+  out += chunk;
+  AXD_EXPECT(out == "Hello END world", "Held-back 'END' released once mismatch confirmed");
+  AXD_EXPECT(sf.push("-\nignored_trailing", chunk), "Full '\\n---\\n' match triggers immediate stop");
+  out += chunk;
+  AXD_EXPECT(out == "Hello END world", "Matched stop sequence and trailing text excluded from output");
+
+  std::printf(" [PASS] OpenAI HTTP/SSE JSON DOM, Gemma 4 Multi-Turn Prefix Template & StopSequenceFilter\n");
+}
+
+void test_specinfer_multibranch_unbiasedness() {
+  // Verify Theorem 3.1 exact target distribution (`KL == 0`) on a 5-node hybrid multi-branch tree:
+  //   node 0 (root) -> child 1 (stochastic primary), child 2 (deterministic Rank-2) -> child 4 (det cont), child 3 (det Rank-3)
+  const int V = 6;
+  axd::engine::TreeWindow tree;
+  tree.tokens = {0, 1, 2, 3, 4};
+  tree.parent = {-1, 0, 0, 0, 2};
+  const int32_t node_stoch[5] = {-1, 0, -1, -1, -1};
+
+  const float logits[5 * V] = {
+      // node 0: true P proportional to varied logits
+      1.10f, 1.45f, 1.30f, 0.95f, 0.40f, -0.20f,
+      // node 1
+      0.20f, 0.80f, 1.50f, 0.10f, -0.30f, 0.60f,
+      // node 2 (has det child 4)
+      -0.10f, 0.50f, 0.30f, 1.10f, 1.40f, 0.00f,
+      // node 3
+      0.50f, 0.40f, 0.30f, 0.20f, 0.10f, 0.00f,
+      // node 4
+      0.00f, 0.10f, 0.20f, 0.30f, 0.40f, 0.50f,
+  };
+  const float temp = 0.7f;
+  // Intentionally miscalibrated Top-3 draft probabilities at step 0 (overestimates tok 1, underestimates tok 2 & 3!):
+  const int32_t sparse_ids[3] = {1, 2, 5};
+  const float sparse_probs[3] = {0.62f, 0.13f, 0.25f};
+
+  auto exact_softmax = [&](const float* row) {
+    std::vector<double> p(V);
+    double mx = -1e30, s = 0.0;
+    for (int i = 0; i < V; ++i) mx = std::max(mx, static_cast<double>(row[i]) / temp);
+    for (int i = 0; i < V; ++i) { p[i] = std::exp(static_cast<double>(row[i]) / temp - mx); s += p[i]; }
+    for (int i = 0; i < V; ++i) p[i] /= s;
+    return p;
+  };
+  const auto p0_true = exact_softmax(logits + 0 * V);
+  const auto p2_true = exact_softmax(logits + 2 * V);
+
+  std::mt19937_64 rng(20261219ULL);
+  std::uniform_real_distribution<double> u01(0.0, 1.0);
+  const int trials = 80000;
+  std::vector<int> cnt_step1(V, 0);
+  std::vector<int> cnt_after_node2(V, 0);
+  int node2_visits = 0;
+  std::vector<int32_t> acc;
+
+  for (int t = 0; t < trials; ++t) {
+    // Draw primary child token `c1 ~ sparse_probs` just like k_dflash2_selector_parallel!
+    double r = u01(rng);
+    int32_t c1 = sparse_ids[2];
+    if (r < sparse_probs[0]) c1 = sparse_ids[0];
+    else if (r < sparse_probs[0] + sparse_probs[1]) c1 = sparse_ids[1];
+    tree.tokens[1] = c1;
+    // Ensure deterministic backup siblings under root are distinct from sampled `c1`:
+    tree.tokens[2] = (c1 != 2) ? 2 : 0;
+    tree.tokens[3] = (c1 != 3 && tree.tokens[2] != 3) ? 3 : 4;
+
+    int32_t bonus = -1;
+    axd::spec::verify_specinfer_tree_sample(
+        tree, logits, V, temp, node_stoch, sparse_ids, sparse_probs, 3, nullptr,
+        -1, -1, 10, [](int32_t) { return false; }, rng, acc, bonus);
+
+    const int32_t first_out = (acc.size() >= 2) ? tree.tokens[static_cast<size_t>(acc[1])] : bonus;
+    ++cnt_step1[static_cast<size_t>(first_out)];
+    if (acc.size() >= 2 && acc[1] == 2) {
+      ++node2_visits;
+      const int32_t second_out = (acc.size() >= 3) ? tree.tokens[static_cast<size_t>(acc[2])] : bonus;
+      ++cnt_after_node2[static_cast<size_t>(second_out)];
+    }
+  }
+
+  double max_err0 = 0.0, max_err2 = 0.0;
+  for (int i = 0; i < V; ++i) {
+    max_err0 = std::max(max_err0, std::fabs(static_cast<double>(cnt_step1[i]) / trials - p0_true[i]));
+    if (node2_visits > 2000) {
+      max_err2 = std::max(max_err2, std::fabs(static_cast<double>(cnt_after_node2[i]) / node2_visits - p2_true[i]));
+    }
+  }
+  AXD_EXPECT(max_err0 < 0.008 && node2_visits > 3000 && max_err2 < 0.015,
+             "SpecInfer Multi-Branch Tree Rejection Sampling is strictly lossless (empirical TV -> 0)");
+  std::printf(" [PASS] SpecInfer Multi-Branch Tree T=0.7 Unbiasedness (80K trials: max_TV0=%.4f, backup_rescues=%d, max_TV2=%.4f)\n",
+              max_err0, node2_visits, max_err2);
+}
+
+void test_adaptive_relax_recycling_and_grammar_jump() {
+  // 1) AdaptiveRelaxState: warmup -> high-exact bypass -> periodic probe -> drift backoff
+  axd::spec::AdaptiveRelaxState ar;
+  AXD_EXPECT(ar.effective_relax_r(0.0f, true) == 0.0f, "base_r=0 always returns 0");
+  AXD_EXPECT(std::fabs(ar.effective_relax_r(0.30f, true) - 0.30f) < 1e-6f, "warmup window 0 returns base_r");
+  ar.observe(10, 9, 0, 0.30f);
+  ar.observe(10, 9, 0, 0.30f);
+  AXD_EXPECT(ar.effective_relax_r(0.30f, true) == 0.0f, "high exact ratio >= 0.76 triggers strict exact bypass");
+  for (int w = 0; w < 8; ++w) ar.observe(10, 9, 0, 0.0f);
+  AXD_EXPECT(std::fabs(ar.effective_relax_r(0.30f, true) - 0.30f) < 1e-6f, "periodic probe re-engages after 8 bypasses");
+
+  axd::spec::AdaptiveRelaxState ar_drift;
+  for (int w = 0; w < 8; ++w) {
+    ar_drift.observe(8, (w % 2 == 0) ? 2 : 0, (w % 2 == 0) ? 1 : 0, 0.30f);
+  }
+  const float r_after_drift = ar_drift.effective_relax_r(0.30f, true);
+  AXD_EXPECT(r_after_drift == 0.0f || r_after_drift > 0.30f, "post-relax collapse tightens or bypasses");
+
+  // 2) TokenRecyclingCache: rejected-branch carryover + trigram + adjacency
+  auto rc = std::make_unique<axd::spec::TokenRecyclingCache>();
+  const int32_t nodes[3] = {10, 20, 30};
+  const int32_t parents[3] = {-1, 0, 0};
+  const int32_t argmaxes[3] = {20, 40, 50};
+  const uint8_t acc_f[3] = {1, 1, 0};  // node 2 (tok 30) was rejected, its target argmax 50 is harvested as carryover!
+  rc->record_verified_window(nodes, parents, argmaxes, nullptr, acc_f, 3, 5);
+  const auto prop_co = rc->propose_continuation(30, 10, 0.0f, -1, 0.45f);
+  AXD_EXPECT(prop_co.source == axd::spec::TokenRecyclingCache::kCarryover && prop_co.top1 == 50,
+             "TokenRecyclingCache harvests rejected-branch carryover transition");
+  const auto prop_tri = rc->propose_continuation(20, 10, 0.0f, -1, 0.45f);
+  AXD_EXPECT(prop_tri.source == axd::spec::TokenRecyclingCache::kTrigram && prop_tri.top1 == 40,
+             "TokenRecyclingCache recalls verified trigram transition");
+
+  // 3) verify_relaxed_from_topk20: exact priority + relaxed pass + protected/special token guard
+  axd::engine::TreeWindow tw;
+  tw.tokens = {0, 2, 3};
+  tw.parent = {-1, 0, 1};
+  axd::engine::Top20Row rows[3];
+  for (int r = 0; r < 3; ++r) {
+    for (int k = 0; k < 20; ++k) { rows[r].ids[k] = -1; rows[r].vals[k] = -1e38f; }
+  }
+  // Node 0: argmax=1 (z=10.0), runner-up=2 (z=9.0 -> exp(-1.0)=0.368 >= 0.30 -> relaxed accept!)
+  rows[0].ids[0] = 1; rows[0].vals[0] = 10.0f;
+  rows[0].ids[1] = 2; rows[0].vals[1] = 9.0f;
+  // Node 1: argmax=7 (EOS/protected! z=10.0), runner-up=3 (z=9.9) -> MUST NOT override protected argmax!
+  rows[1].ids[0] = 7; rows[1].vals[0] = 10.0f;
+  rows[1].ids[1] = 3; rows[1].vals[1] = 9.9f;
+  rows[2].ids[0] = 4; rows[2].vals[0] = 10.0f;
+
+  std::vector<int32_t> acc_nodes;
+  int32_t bonus = -1;
+  const int rel_n = axd::spec::verify_relaxed_from_topk20(
+      tw, rows, 0.30, 8,
+      [](int32_t t) { return t == 7; },
+      [](int32_t t) { return t == 7; },
+      acc_nodes, bonus);
+  AXD_EXPECT(rel_n == 1 && acc_nodes.size() == 2 && acc_nodes[1] == 1 && bonus == 7,
+             "verify_relaxed_from_topk20 accepts node 1 via R=0.30 and refuses to override protected EOS argmax 7");
+
+  // 4) JsonSchemaGrammar::forced_tokens (Lossless Grammar Jump-Forward)
+  axd::tok::VocabConfig v;
+  v.model = "gpt2";
+  v.tokens = {"<eos>", "{", "}", "\"", ":", "name", "\"name\":", "true", "tr", "ue", "x"};
+  v.scores.assign(v.tokens.size(), -1.0f);
+  v.types = {3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+  v.eos_id = 0;
+  axd::tok::Tokenizer tok(v);
+  auto trie = axd::spec::VocabByteTrie::build(tok);
+  const std::string schema = R"({"type":"object","properties":{"name":{"type":"boolean"}},"required":["name"],"additionalProperties":false})";
+  axd::spec::JsonSchemaGrammar g(schema, trie, {0});
+  auto st = g.start_state();
+  st = g.advance(st, 1);  // '{'
+  const auto jf = g.forced_tokens(st, 4);
+  AXD_EXPECT(!jf.empty() && jf[0] == 6, "forced_tokens jumps mandatory literal '\"name\":' in 1 token");
+
+  // 5) ProseState: Korean markdown prose stays prose()==true while Korean JSON is prose()==false!
+  axd::tok::VocabConfig kv;
+  kv.model = "spm";
+  kv.tokens = {"<eos>", "해시", "맵은", "키를", "값에", "연결하는", "자료구조", "입니다.", "\n\n", "###", ":", "`", "{", "}", "\""};
+  kv.scores.assign(kv.tokens.size(), -1.0f);
+  kv.types.assign(kv.tokens.size(), 1);
+  kv.types[0] = 3;
+  axd::tok::Tokenizer ktok(kv);
+  auto ptab = axd::spec::ProseTable::from_tokenizer(ktok);
+  axd::spec::ProseState ps_ko(ptab);
+  // Push 20 tokens of Korean markdown prose including headings, paragraph breaks, and colon:
+  for (int i = 0; i < 3; ++i) {
+    ps_ko.push(1); ps_ko.push(2); ps_ko.push(3); ps_ko.push(4); ps_ko.push(5); ps_ko.push(6); ps_ko.push(7);
+  }
+  ps_ko.push(8); ps_ko.push(9); ps_ko.push(10); ps_ko.push(8);
+  AXD_EXPECT(ps_ko.prose(), "ProseState recognizes Korean markdown prose with Hangul wcwidth=2 weighting");
+  axd::spec::ProseState ps_json(ptab);
+  ps_json.push(12); ps_json.push(14); ps_json.push(1); ps_json.push(14); ps_json.push(10);
+  AXD_EXPECT(!ps_json.prose(), "ProseState rejects Korean JSON immediately via brace_depth");
+
+  std::printf(" [PASS] AdaptiveRelaxState + TokenRecyclingCache + Top20 verify_relaxed + Grammar Jump-Forward + KO ProseState\n");
+}
+#endif
+
+void test_vision_preprocessing_and_geometry() {
+  // 1) smart_resize_muse aspect-preserving grid under token cap
+  const auto [rh1, rw1] = axd::vision::smart_resize_muse(480, 640, 28, 4096);
+  AXD_EXPECT((rh1 % 28) == 0 && (rw1 % 28) == 0, "smart_resize outputs multiples of patch*merge (28)");
+  AXD_EXPECT((rh1 / 28) * (rw1 / 28) <= 4096, "smart_resize respects max_image_tokens");
+  AXD_EXPECT(std::abs(static_cast<double>(rh1) / rw1 - 480.0 / 640.0) < 0.06, "smart_resize preserves 4:3 aspect ratio");
+
+  const auto [rh2, rw2] = axd::vision::smart_resize_muse(4000, 4000, 28, 4096);
+  AXD_EXPECT(rh2 == 1792 && rw2 == 1792, "smart_resize caps 4000x4000 to 64x64 merged tokens (1792x1792)");
+
+  // 2) base64 decode
+  const auto dec = axd::vision::base64_decode("SGVsbG8h");
+  AXD_EXPECT(dec.size() == 6 && std::memcmp(dec.data(), "Hello!", 6) == 0, "base64_decode decodes ASCII cleanly");
+
+  // 3) preprocess_muse_image (T, C, P, P) temporal duplication & [-1, 1] normalization
+  axd::vision::RgbImage img;
+  img.width = 56;
+  img.height = 28;
+  img.rgb.resize(static_cast<size_t>(img.width * img.height * 3));
+  for (int y = 0; y < img.height; ++y) {
+    for (int x = 0; x < img.width; ++x) {
+      const size_t i = static_cast<size_t>(y * img.width + x) * 3u;
+      img.rgb[i + 0] = 255;  // R -> +1.0
+      img.rgb[i + 1] = 0;    // G -> -1.0
+      img.rgb[i + 2] = 128;  // B -> ~0.00392
+    }
+  }
+  const auto prep = axd::vision::preprocess_muse_image(img, 14, 2, 2, 4096);
+  AXD_EXPECT(prep.grid_h == 2 && prep.grid_w == 4 && prep.num_patches == 8 && prep.num_merged_tokens == 2,
+             "preprocess_muse_image computes exact non-square patch/merged grid");
+  AXD_EXPECT(prep.patch_dim == 1176 && prep.pixel_values.size() == 8u * 1176u, "patch_dim == 1176");
+  // Verify (t=0, c=0) == +1.0, (t=0, c=1) == -1.0, and t=1 duplicates t=0 identically:
+  AXD_EXPECT(std::abs(prep.pixel_values[0] - 1.0f) < 1e-4f, "patch (t=0, c=0) R=+1.0");
+  AXD_EXPECT(std::abs(prep.pixel_values[196] - (-1.0f)) < 1e-4f, "patch (t=0, c=1) G=-1.0");
+  AXD_EXPECT(std::abs(prep.pixel_values[588 + 0] - 1.0f) < 1e-4f && std::abs(prep.pixel_values[588 + 196] - (-1.0f)) < 1e-4f,
+             "patch layout is (T, C, P, P) with temporal duplication");
+
+  // 4) Non-square multi-window geometry (grid_h=34, grid_w=66 -> 2x3 = 6 windows)
+  const auto geo = axd::vision::build_muse_vision_geometry(34, 66, 32, 14, 2, 96, 10000.0f);
+  const int N = 34 * 66;
+  AXD_EXPECT(geo.num_patches == N && geo.num_merged_tokens == N / 4, "geometry counts match");
+  AXD_EXPECT(geo.cu_window_seqlens.size() == 7 && geo.cu_window_seqlens.back() == N,
+             "34x66 grid splits into 2x3=6 windows covering all N patches");
+  bool inv_ok = true;
+  for (int i = 0; i < N; ++i) {
+    if (geo.reverse_window_index[static_cast<size_t>(geo.window_index[static_cast<size_t>(i)])] != i) {
+      inv_ok = false;
+      break;
+    }
+  }
+  AXD_EXPECT(inv_ok, "reverse_window_index is exact inverse of window_index");
+  // Verify 2D Axial RoPE recomposition symmetry: cos[0..47] == cos[48..95] and sin[0..47] == sin[48..95]
+  bool rope_ok = true;
+  for (int d = 0; d < 48; ++d) {
+    if (std::abs(geo.rope_cos[static_cast<size_t>(d)] - geo.rope_cos[static_cast<size_t>(48 + d)]) > 1e-6f ||
+        std::abs(geo.rope_sin[static_cast<size_t>(d)] - geo.rope_sin[static_cast<size_t>(48 + d)]) > 1e-6f) {
+      rope_ok = false;
+      break;
+    }
+  }
+  AXD_EXPECT(rope_ok, "2D axial RoPE halves are identical for rotate_half");
+
+#if defined(AXD_HAVE_CUDA)
+  // 5) Sentinel-safe Muse chat template preserves real image placeholder while escaping user '<|'
+  std::vector<axd::server::ChatMessage> vm = {
+      {"user", std::string(axd::server::kImagePlaceholderSentinel) + "What is <|patch|> in this photo?", "", {"a.png"}}};
+  const std::string fmt = axd::server::format_chat_messages(axd::model::Family::MuseGlimmer, vm, false, "none");
+  AXD_EXPECT(fmt.find("<|message|><|patch|>What is < |patch|> in this photo?") != std::string::npos,
+             "Real image sentinel emits <|patch|> while user-typed <|patch|> is safely escaped");
+#endif
+  std::printf(" [PASS] Vision Image Preprocessing, Lanczos-3, Non-Square Window/RoPE Geometry & Sentinel Safety\n");
+}
+
+void test_blackwell_nvfp4_mxfp_and_planner() {
+  // 1) NVFP4 encode/decode + scale2 + NVFP4-SP concat super-tile roundtrip (with non-mult-8 tail)
+  std::mt19937 rng(5060);
+  std::normal_distribution<float> nd(0.0f, 0.2f);
+  const int K = 128;
+  const int N0 = 5, N1 = 7, N = N0 + N1;
+  const float scale2 = 0.042f;
+  const uint32_t nv_t = static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4);
+  const size_t rb = vx::quant::row_bytes(nv_t, K);
+  AXD_EXPECT(rb == 72, "GGML_NVFP4 K=128 row_bytes == 72");
+  AXD_EXPECT(vx::quant::row_bytes(static_cast<uint32_t>(vx::GgmlType::MXFP4), 128) == 68, "MXFP4 K=128 row_bytes == 68");
+  AXD_EXPECT(vx::quant::row_bytes(static_cast<uint32_t>(vx::GgmlType::MXFP8), 128) == 132, "MXFP8 K=128 row_bytes == 132");
+
+  std::vector<float> f_in(static_cast<size_t>(N) * K);
+  for (float& v : f_in) v = nd(rng);
+  std::vector<uint8_t> raw(static_cast<size_t>(N) * rb);
+  for (int r = 0; r < N; ++r) {
+    for (int b = 0; b < K / 64; ++b) {
+      vx::quant::nvfp4::encode_block_nvfp4(f_in.data() + r * K + b * 64, scale2, raw.data() + r * rb + b * 36);
+    }
+  }
+  double sig = 0.0, err = 0.0;
+  std::vector<float> f_deq(static_cast<size_t>(N) * K);
+  for (int r = 0; r < N; ++r) {
+    vx::quant::dequant_row_scaled(nv_t, raw.data() + r * rb, K, scale2, f_deq.data() + r * K);
+    for (int k = 0; k < K; ++k) {
+      const double d = static_cast<double>(f_in[r * K + k]) - f_deq[r * K + k];
+      sig += static_cast<double>(f_in[r * K + k]) * f_in[r * K + k];
+      err += d * d;
+    }
+  }
+  const double sqnr_db = 10.0 * std::log10(sig / std::max(err, 1e-30));
+  AXD_EXPECT(sqnr_db > 15.0, "NVFP4 Gaussian SQNR > 15 dB");
+
+  // Verify NVFP4-SP packing preserves every scale and nibble across both full 8-row tile and 4-row tail
+  std::vector<uint8_t> sp(raw.size());
+  const std::pair<const uint8_t*, int> segs[2] = {{raw.data(), N0}, {raw.data() + N0 * rb, N1}};
+  axd::kern::nvfp4_gpu::pack_nvfp4_concat_sp(segs, rb, sp.data(), K / 64);
+  bool sp_exact = true;
+  for (int r = 0; r < 8; ++r) {
+    for (int b = 0; b < K / 64; ++b) {
+      const uint8_t* src_blk = raw.data() + r * rb + b * 36;
+      const uint8_t* tile = sp.data() + b * 288;
+      if (std::memcmp(tile + r * 4, src_blk, 4) != 0) sp_exact = false;
+      if (std::memcmp(tile + 32 + r * 32, src_blk + 4, 32) != 0) sp_exact = false;
+    }
+  }
+  for (int r = 8; r < N; ++r) {
+    const uint8_t* tail_row = sp.data() + (K / 64) * 288 + static_cast<size_t>(r - 8) * rb;
+    if (std::memcmp(tail_row, raw.data() + r * rb, rb) != 0) sp_exact = false;
+  }
+  AXD_EXPECT(sp_exact, "NVFP4-SP concat pack is 100% bit-exact for tiles and non-mult-8 tail");
+
+  // 2) Blackwell Windows WDDM planner checks for 12GB / 16GB / 32GB tiers
+  const auto win16_spec = axd::model::make_preset_spec(
+      "muse-glimmer-30b",
+      static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4),
+      static_cast<uint32_t>(vx::GgmlType::VTQ_T3P5),
+      static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4));
+  const auto hw_5060ti_win = axd::plan::make_preset_card("rtx5060ti-16g-win");
+  axd::plan::PlanOptions po;
+  po.max_context = 32768;
+  po.drafter_vram_bytes = 1380ull * 1024 * 1024;
+  const auto sp16 = axd::plan::build_split_plan(win16_spec, hw_5060ti_win, po);
+  AXD_EXPECT(sp16.host_pinned_dma_bytes == 0 && sp16.host_avx2_ram_bytes == 0,
+             "Windows 16GB Mixed NVFP4+VTQ_T3P5 + DFlash-2 + 32K KV fits 100% Full-VRAM under WDDM");
+
+  const auto nv32_spec = axd::model::make_preset_spec(
+      "muse-glimmer-30b",
+      static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4),
+      static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4),
+      static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4));
+  const auto hw_5090 = axd::plan::make_preset_card("rtx5090-32g");
+  const auto sp32 = axd::plan::build_split_plan(nv32_spec, hw_5090, po);
+  AXD_EXPECT(sp32.host_pinned_dma_bytes == 0 && sp32.host_avx2_ram_bytes == 0,
+             "RTX 5090 32GB Pure QAT NVFP4 + DFlash-2 + 32K KV fits 100% Full-VRAM");
+
+  std::printf(" [PASS] Blackwell NVFP4/MXFP4/MXFP8 (SQNR=%.2f dB), NVFP4-SP Pack & Win16G/32G WDDM Planner\n", sqnr_db);
+}
+
+}  // namespace
+
+int main() {
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
+  std::printf("Running BlackwellXceed-Dense Host Unit Tests...\n");
+  try {
+    test_gemma4_31b_anatomy_and_planner();
+    test_dual_tokenizer();
+    test_avx2_fitq_pool_invariance();
+    test_json_schema_grammar();
+    test_fitq_sp_roundtrip_and_prose_detector();
+    test_vision_preprocessing_and_geometry();
+    test_blackwell_nvfp4_mxfp_and_planner();
+#if defined(AXD_HAVE_CUDA)
+    test_openai_server_protocol_and_chat();
+    test_specinfer_multibranch_unbiasedness();
+    test_adaptive_relax_recycling_and_grammar_jump();
+#endif
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "[EXCEPTION] %s\n", e.what());
+    ++g_fails;
+  }
+  if (g_fails == 0) {
+    std::printf("ALL HOST TESTS PASSED (0 failures).\n");
+    return 0;
+  }
+  std::fprintf(stderr, "%d host test failure(s).\n", g_fails);
+  return 1;
+}

@@ -1,0 +1,300 @@
+#pragma once
+// Blackwell `sm_120a` / Ampere+ (`sm_80..sm_120a`) Native `VTQ 1.0` Quadpair Tensor Core Kernel (`m16n8k16`).
+//
+// Executes `VTQ_T2..VTQ_T5` (`M = 2..16` DFlash-2 drafting & SpecTree verification) on `sm_80+` / `sm_120a`
+// using native `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32` (instead of Volta `m8n8k4` warp-shuffle emulation),
+// reusing the exact same zero-overhead `[M=8 x K=128]` Quadpair super-tile layout (`pack_vtq_concat_qp`) and
+// achieving strict `M=2..8` vs `M=16` batch invariance (`diff == 0.0f`) with 0-bank-conflict SMEM activation staging.
+//
+// Copyright 2026 BlackwellXceed-Dense Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
+
+#include "kern/arch_policy.cuh"
+#include "kern/gpu_vtq_sm70.cuh"
+#include "quant/vtq.h"
+
+namespace axd::kern::vtq_gpu {
+
+#if defined(__CUDACC__)
+
+// Extract 2 consecutive `0x6000`-encoded bytes from `m4` (`sel = 0x5150` for bytes 0..1, `0x5352` for bytes 2..3)
+// into one zero-residual `__half2` (`uint32_t`): value = 0.5 * (m - 128).
+__device__ __forceinline__ uint32_t vtq_byte2_to_half2_0x6000(uint32_t m4, uint32_t sel) {
+#if defined(__CUDA_ARCH__)
+  const uint32_t raw = __byte_perm(m4, vx::quant::vtq::kExp6000Mask, sel);
+  const uint32_t bias_u = vx::quant::vtq::kBias576H2;
+  const __half2 h = __hsub2(*reinterpret_cast<const __half2*>(&raw), *reinterpret_cast<const __half2*>(&bias_u));
+  return *reinterpret_cast<const uint32_t*>(&h);
+#else
+  (void)m4;
+  (void)sel;
+  return 0u;
+#endif
+}
+
+template <int NP>
+struct alignas(16) VtqSm120Smem {
+  static constexpr int kChunkBlks = 4;                         // 4 * 128 = 512 cols per barrier
+  static constexpr int kTokStrideU32 = kChunkBlks * 64 + 4;    // 260 uint32 (16B aligned, 260 % 32 == 4 -> 0 bank conflicts!)
+  vx::quant::vtq::VtqSmemCb cb;
+  uint32_t x_h2[NP * 8][kTokStrideU32];                        // 8.3 KiB (NP=1) or 16.6 KiB (NP=2)
+  int is_last_split;
+};
+
+// Native `sm_80..sm_120a` `mma.sync.aligned.m16n8k16` Quadpair `VTQ 1.0` Tensor Core kernel (`M = 2..16`).
+//   - 4 warps (128 threads) per CTA -> 64 output rows per CTA (`16` rows / warp = two 8-row Quadpair super-tiles).
+//   - Zero weight SMEM, 0-bank-conflict SMEM-X staging, exact `M=2..8` vs `M=16` invariance under identical Split-K `S`.
+template <int VTYPE, typename OutSegT, int NP, bool SPLIT_K = true, bool ALIGNED = true>
+__global__ void __launch_bounds__(128, 4) k_vtq_qp_tc_sm120(
+    const uint8_t* __restrict__ weight_qp, int N, int K,
+    const __half* __restrict__ x_rot_qp_f16, int M,
+    OutSegT out_segs, bool accumulate,
+    int S, float* __restrict__ split_ws, unsigned int* __restrict__ split_cnt) {
+  static_assert(NP == 1 || NP == 2, "NP must be 1 (M<=8) or 2 (M<=16)");
+  using namespace vx::quant::vtq;
+  static constexpr int BB = Traits<VTYPE>::kBlockBytes;
+  static constexpr int TB = Traits<VTYPE>::kTileBytes;
+  static constexpr int kChunkBlks = VtqSm120Smem<NP>::kChunkBlks;
+  __shared__ VtqSm120Smem<NP> sm;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int q_lane = lane_quadpair(lane);
+  const int j_lane = lane_row(lane);
+  const int g = lane >> 2;   // 0..7 (MMA row within 8-row tile, and token within 8-token pass)
+  const int t4 = lane & 3;   // 0..3 (MMA col pair)
+  const uint32_t byte_sel = (t4 & 1) ? 0x5352u : 0x5150u;
+
+  init_vtq_smem_cb(sm.cb, tid);
+  __syncthreads();
+
+  const int nb = K >> 7;
+  const int tile = static_cast<int>(blockIdx.x);
+  if (tile * 64 >= N) return;
+  const int full_rows = N & ~7;
+  (void)BB;
+  (void)full_rows;
+
+  const int s = SPLIT_K ? static_cast<int>(blockIdx.y) : 0;
+  const int blks_per_split = SPLIT_K ? (((nb + S - 1) / S + 3) & ~3) : nb;
+  const int b_start = SPLIT_K ? (s * blks_per_split) : 0;
+  const int b_end = SPLIT_K ? min(nb, b_start + blks_per_split) : nb;
+
+  const int row0 = tile * 64 + warp * 16;
+  const int row1 = row0 + 8;
+
+  float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+  if (b_start < b_end) {
+    const bool fast0 = ALIGNED ? (row0 < N) : (row0 + 8 <= full_rows);
+    const bool fast1 = ALIGNED ? (row1 < N) : (row1 + 8 <= full_rows);
+    const uint8_t* rg0_base = fast0 ? (weight_qp + static_cast<size_t>(row0 >> 3) * nb * TB) : nullptr;
+    const uint8_t* rg1_base = fast1 ? (weight_qp + static_cast<size_t>(row1 >> 3) * nb * TB) : nullptr;
+    const uint8_t* tail_base = (!ALIGNED && (row0 < N))
+                                   ? (weight_qp + static_cast<size_t>(full_rows >> 3) * nb * TB)
+                                   : nullptr;
+    (void)tail_base;
+
+    auto load_tile_block = [&](int r_base, bool is_fast, const uint8_t* rg_base, int b,
+                               float& d_out, uint32_t (&mw)[8]) {
+      if (is_fast) {
+        VtqQpRaw<VTYPE> raw;
+        vtq_qp_load_raw<VTYPE>(rg_base + static_cast<size_t>(b) * TB, lane, j_lane, raw);
+        vtq_qp_decode_raw_cb<VTYPE>(raw, sm.cb, d_out, mw);
+      } else if constexpr (!ALIGNED) {
+        const int g_row = r_base + j_lane;
+        if (g_row < N) {
+          const uint8_t* blk = tail_base + (static_cast<size_t>(g_row - full_rows) * nb + b) * BB;
+          d_out = f16_to_f32(rd_u16_le(blk));
+          decode_slice_canonical<VTYPE>(blk + 2, q_lane, mw);
+        } else {
+          d_out = 0.0f;
+#pragma unroll
+          for (int z = 0; z < 8; ++z) mw[z] = 0x80808080u;
+        }
+      } else {
+        d_out = 0.0f;
+#pragma unroll
+        for (int z = 0; z < 8; ++z) mw[z] = 0x80808080u;
+      }
+    };
+
+    const int src_d = make_lane(g, 0);
+
+    for (int b0 = b_start; b0 < b_end; b0 += kChunkBlks) {
+      const int chunk_blks = min(kChunkBlks, b_end - b0);
+      const int valid_u4 = chunk_blks * 16;
+
+      // Cooperatively stage `(NP * 8) x 64` uint4 (`128` threads -> `4 * NP` loads/thread, 16B aligned).
+#pragma unroll
+      for (int st = 0; st < 4 * NP; ++st) {
+        const int idx = st * 128 + tid;
+        const int tok = idx >> 6;
+        const int ku4 = idx & 63;
+        uint4 v = make_uint4(0u, 0u, 0u, 0u);
+        if (tok < M && ku4 < valid_u4) {
+          v = __ldg(reinterpret_cast<const uint4*>(
+                        x_rot_qp_f16 + static_cast<size_t>(tok) * K + b0 * 128) +
+                    ku4);
+        }
+        reinterpret_cast<uint4*>(sm.x_h2[tok])[ku4] = v;
+      }
+      __syncthreads();
+
+      if (row0 < N) {
+        for (int bl = 0; bl < chunk_blks; ++bl) {
+          const int b = b0 + bl;
+          float d0_lane = 0.0f, d1_lane = 0.0f;
+          uint32_t mw0[8], mw1[8];
+          load_tile_block(row0, fast0, rg0_base, b, d0_lane, mw0);
+          load_tile_block(row1, fast1, rg1_base, b, d1_lane, mw1);
+
+          const float d0_row = __shfl_sync(0xFFFFFFFFu, d0_lane, src_d);
+          const float d1_row = __shfl_sync(0xFFFFFFFFu, d1_lane, src_d);
+
+          float sub0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+          float sub1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+          const uint32_t* xp0_blk = sm.x_h2[g] + bl * 64;
+          const uint32_t* xp1_blk = (NP == 2) ? (sm.x_h2[8 + g] + bl * 64) : nullptr;
+
+#pragma unroll
+          for (int q = 0; q < 4; ++q) {
+            const int src_q = make_lane(g, q);
+            const uint32_t* xp0_q = xp0_blk + q * 16;
+            const uint32_t* xp1_q = (NP == 2) ? (xp1_blk + q * 16) : nullptr;
+
+#pragma unroll
+            for (int sub16 = 0; sub16 < 2; ++sub16) {
+              const int base = sub16 * 4;
+              const uint32_t u0 = __shfl_sync(0xFFFFFFFFu, mw0[base + 0], src_q);
+              const uint32_t u1 = __shfl_sync(0xFFFFFFFFu, mw0[base + 1], src_q);
+              const uint32_t u2 = __shfl_sync(0xFFFFFFFFu, mw0[base + 2], src_q);
+              const uint32_t u3 = __shfl_sync(0xFFFFFFFFu, mw0[base + 3], src_q);
+
+              const uint32_t v0 = __shfl_sync(0xFFFFFFFFu, mw1[base + 0], src_q);
+              const uint32_t v1 = __shfl_sync(0xFFFFFFFFu, mw1[base + 1], src_q);
+              const uint32_t v2 = __shfl_sync(0xFFFFFFFFu, mw1[base + 2], src_q);
+              const uint32_t v3 = __shfl_sync(0xFFFFFFFFu, mw1[base + 3], src_q);
+
+              const uint32_t w0_lo = (t4 & 2) ? u1 : u0;
+              const uint32_t w0_hi = (t4 & 2) ? u3 : u2;
+              const uint32_t w1_lo = (t4 & 2) ? v1 : v0;
+              const uint32_t w1_hi = (t4 & 2) ? v3 : v2;
+
+              const uint32_t a0 = vtq_byte2_to_half2_0x6000(w0_lo, byte_sel);
+              const uint32_t a2 = vtq_byte2_to_half2_0x6000(w0_hi, byte_sel);
+              const uint32_t a1 = vtq_byte2_to_half2_0x6000(w1_lo, byte_sel);
+              const uint32_t a3 = vtq_byte2_to_half2_0x6000(w1_hi, byte_sel);
+
+              const uint32_t b0_0 = xp0_q[sub16 * 8 + t4];
+              const uint32_t b0_1 = xp0_q[sub16 * 8 + t4 + 4];
+              vx::gpu::mma_m16n8k16_f32_f16(sub0[0], sub0[1], sub0[2], sub0[3], a0, a1, a2, a3, b0_0, b0_1);
+
+              if constexpr (NP == 2) {
+                const uint32_t b1_0 = xp1_q[sub16 * 8 + t4];
+                const uint32_t b1_1 = xp1_q[sub16 * 8 + t4 + 4];
+                vx::gpu::mma_m16n8k16_f32_f16(sub1[0], sub1[1], sub1[2], sub1[3], a0, a1, a2, a3, b1_0, b1_1);
+              }
+            }
+          }
+
+          acc0[0] = __fmaf_rn(d0_row, sub0[0], acc0[0]);
+          acc0[1] = __fmaf_rn(d0_row, sub0[1], acc0[1]);
+          acc0[2] = __fmaf_rn(d1_row, sub0[2], acc0[2]);
+          acc0[3] = __fmaf_rn(d1_row, sub0[3], acc0[3]);
+          if constexpr (NP == 2) {
+            acc1[0] = __fmaf_rn(d0_row, sub1[0], acc1[0]);
+            acc1[1] = __fmaf_rn(d0_row, sub1[1], acc1[1]);
+            acc1[2] = __fmaf_rn(d1_row, sub1[2], acc1[2]);
+            acc1[3] = __fmaf_rn(d1_row, sub1[3], acc1[3]);
+          }
+        }
+      }
+      __syncthreads();
+    }
+  }
+
+  const int r0 = row0 + g;
+  const int r1 = row1 + g;
+  const int c0 = 2 * t4;
+
+  if constexpr (!SPLIT_K) {
+    (void)S;
+    (void)split_ws;
+    (void)split_cnt;
+    auto wr = [&](int r, int t, float v) {
+      if (r < N && t < M) {
+        float* dst = out_segs.ptr(t, r);
+        *dst = accumulate ? (*dst + v) : v;
+      }
+    };
+    wr(r0, c0 + 0, acc0[0]);
+    wr(r0, c0 + 1, acc0[1]);
+    wr(r1, c0 + 0, acc0[2]);
+    wr(r1, c0 + 1, acc0[3]);
+    if constexpr (NP == 2) {
+      wr(r0, 8 + c0 + 0, acc1[0]);
+      wr(r0, 8 + c0 + 1, acc1[1]);
+      wr(r1, 8 + c0 + 0, acc1[2]);
+      wr(r1, 8 + c0 + 1, acc1[3]);
+    }
+  } else {
+    float* ws_base = split_ws + static_cast<size_t>(s) * 16 * N;
+    auto wr_ws = [&](int r, int t, float v) {
+      if (r < N && t < M) ws_base[static_cast<size_t>(t) * N + r] = v;
+    };
+    wr_ws(r0, c0 + 0, acc0[0]);
+    wr_ws(r0, c0 + 1, acc0[1]);
+    wr_ws(r1, c0 + 0, acc0[2]);
+    wr_ws(r1, c0 + 1, acc0[3]);
+    if constexpr (NP == 2) {
+      wr_ws(r0, 8 + c0 + 0, acc1[0]);
+      wr_ws(r0, 8 + c0 + 1, acc1[1]);
+      wr_ws(r1, 8 + c0 + 0, acc1[2]);
+      wr_ws(r1, 8 + c0 + 1, acc1[3]);
+    }
+    __syncthreads();
+    if (tid == 0) {
+      __threadfence();
+      sm.is_last_split =
+          (atomicInc(&split_cnt[tile], static_cast<unsigned int>(S - 1)) == static_cast<unsigned int>(S - 1)) ? 1 : 0;
+    }
+    __syncthreads();
+    if (sm.is_last_split) {
+      __threadfence();
+      const int tile_rows = min(64, N - tile * 64);
+      const int total_cells = M * tile_rows;
+      for (int e = tid; e < total_cells; e += 128) {
+        const int t = e / tile_rows;
+        const int r_loc = e - t * tile_rows;
+        const int g_row = tile * 64 + r_loc;
+        float sum = 0.0f;
+        for (int ks = 0; ks < S; ++ks) {
+          const float* p_ws = split_ws + (static_cast<size_t>(ks) * 16 + t) * N + g_row;
+#if defined(__CUDA_ARCH__)
+          float val;
+          asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(val) : "l"(p_ws));
+          sum += val;
+#else
+          sum += *p_ws;
+#endif
+        }
+        float* dst = out_segs.ptr(t, g_row);
+        *dst = accumulate ? (*dst + sum) : sum;
+      }
+    }
+  }
+}
+
+#endif  // defined(__CUDACC__)
+
+}  // namespace axd::kern::vtq_gpu

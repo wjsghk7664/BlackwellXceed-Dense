@@ -1,0 +1,488 @@
+#include "vision/vision_image.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <set>
+
+#include "core/error.h"
+#include "platform/platform.h"
+
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_NO_HDR
+#define STBI_NO_LINEAR
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wsign-compare"
+#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
+#endif
+#if defined(_MSC_VER)
+#pragma warning(push, 0)
+#endif
+#include "stb/stb_image.h"
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+
+namespace axd::vision {
+
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+
+double sinc_pi(double x) {
+  if (std::abs(x) < 1e-12) return 1.0;
+  const double px = kPi * x;
+  return std::sin(px) / px;
+}
+
+double lanczos3_kernel(double x) {
+  const double ax = std::abs(x);
+  if (ax >= 3.0) return 0.0;
+  return sinc_pi(ax) * sinc_pi(ax / 3.0);
+}
+
+struct AxisFilter {
+  std::vector<int> start;
+  std::vector<int> count;
+  std::vector<int> offsets;
+  std::vector<float> weights;
+};
+
+AxisFilter build_lanczos3_filter(int src_len, int dst_len) {
+  AxisFilter f;
+  f.start.resize(static_cast<size_t>(dst_len));
+  f.count.resize(static_cast<size_t>(dst_len));
+  f.offsets.resize(static_cast<size_t>(dst_len));
+
+  const double scale = static_cast<double>(src_len) / static_cast<double>(dst_len);
+  const double filter_scale = std::max(1.0, scale);
+  const double support = 3.0 * filter_scale;
+  const double inv_fs = 1.0 / filter_scale;
+
+  for (int i = 0; i < dst_len; ++i) {
+    const double center = (static_cast<double>(i) + 0.5) * scale;
+    const int xmin = std::max(0, static_cast<int>(std::floor(center - support)));
+    const int xmax = std::min(src_len, static_cast<int>(std::ceil(center + support)));
+    const int n = std::max(1, xmax - xmin);
+    f.start[static_cast<size_t>(i)] = xmin;
+    f.count[static_cast<size_t>(i)] = n;
+    f.offsets[static_cast<size_t>(i)] = static_cast<int>(f.weights.size());
+
+    double wsum = 0.0;
+    const size_t w0 = f.weights.size();
+    for (int x = xmin; x < xmin + n; ++x) {
+      const double t = (static_cast<double>(x) + 0.5 - center) * inv_fs;
+      const double w = lanczos3_kernel(t);
+      f.weights.push_back(static_cast<float>(w));
+      wsum += w;
+    }
+    if (std::abs(wsum) > 1e-12) {
+      const float inv_s = static_cast<float>(1.0 / wsum);
+      for (int k = 0; k < n; ++k) f.weights[w0 + static_cast<size_t>(k)] *= inv_s;
+    } else {
+      f.weights[w0] = 1.0f;
+    }
+  }
+  return f;
+}
+
+}  // namespace
+
+std::vector<uint8_t> base64_decode(std::string_view b64) {
+  static constexpr std::array<int8_t, 256> kTable = []() {
+    std::array<int8_t, 256> t{};
+    t.fill(-1);
+    for (int i = 0; i < 26; ++i) t[static_cast<size_t>('A' + i)] = static_cast<int8_t>(i);
+    for (int i = 0; i < 26; ++i) t[static_cast<size_t>('a' + i)] = static_cast<int8_t>(26 + i);
+    for (int i = 0; i < 10; ++i) t[static_cast<size_t>('0' + i)] = static_cast<int8_t>(52 + i);
+    t[static_cast<size_t>('+')] = 62;
+    t[static_cast<size_t>('-')] = 62;  // url-safe variant
+    t[static_cast<size_t>('/')] = 63;
+    t[static_cast<size_t>('_')] = 63;  // url-safe variant
+    return t;
+  }();
+
+  std::vector<uint8_t> out;
+  out.reserve((b64.size() * 3) / 4);
+  uint32_t acc = 0;
+  int bits = 0;
+  for (unsigned char ch : b64) {
+    if (ch == '=') break;
+    if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') continue;
+    const int8_t v = kTable[ch];
+    if (v < 0) vx::fail("vision: invalid base64 character (0x{:02x})", static_cast<unsigned>(ch));
+    acc = (acc << 6) | static_cast<uint32_t>(v);
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out.push_back(static_cast<uint8_t>((acc >> bits) & 0xFFu));
+    }
+  }
+  return out;
+}
+
+RgbImage decode_image_bytes(std::span<const uint8_t> bytes) {
+  if (bytes.empty()) vx::fail("vision: empty image buffer");
+  if (bytes.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+    vx::fail("vision: image buffer too large ({} bytes)", bytes.size());
+  }
+  int w = 0, h = 0, ch = 0;
+  unsigned char* pixels = stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h, &ch, 3);
+  if (!pixels || w <= 0 || h <= 0) {
+    const char* reason = stbi_failure_reason();
+    if (pixels) stbi_image_free(pixels);
+    vx::fail("vision: failed to decode image ({})", reason ? reason : "unknown format");
+  }
+  RgbImage img;
+  img.width = w;
+  img.height = h;
+  img.rgb.assign(pixels, pixels + static_cast<size_t>(w) * static_cast<size_t>(h) * 3u);
+  stbi_image_free(pixels);
+  return img;
+}
+
+RgbImage load_image_from_source(std::string_view src) {
+  while (!src.empty() && (src.front() == ' ' || src.front() == '\t' || src.front() == '\r' || src.front() == '\n')) {
+    src.remove_prefix(1);
+  }
+  while (!src.empty() && (src.back() == ' ' || src.back() == '\t' || src.back() == '\r' || src.back() == '\n')) {
+    src.remove_suffix(1);
+  }
+  if (src.empty()) vx::fail("vision: empty image source");
+
+  if (src.starts_with("data:")) {
+    const size_t comma = src.find(',');
+    if (comma == std::string_view::npos) vx::fail("vision: malformed data URI (missing comma)");
+    const std::string_view meta = src.substr(0, comma);
+    if (meta.find(";base64") == std::string_view::npos) {
+      vx::fail("vision: data URI must be base64-encoded (got '{}')", meta);
+    }
+    const auto raw = base64_decode(src.substr(comma + 1));
+    return decode_image_bytes(raw);
+  }
+  if (src.starts_with("http://") || src.starts_with("https://")) {
+    vx::fail("vision: remote HTTP(S) image URLs are not fetched directly; pass a data:image/...;base64 URI or local file path");
+  }
+
+  std::string path_str(src);
+  if (src.starts_with("file://")) {
+    path_str = std::string(src.substr(7));
+#if defined(_WIN32)
+    if (path_str.size() >= 3 && path_str[0] == '/' && path_str[2] == ':') path_str.erase(0, 1);
+#endif
+  }
+
+  std::ifstream f(vx::platform::utf8_path(path_str), std::ios::binary | std::ios::ate);
+  if (!f) vx::fail("vision: cannot open image file '{}'", path_str);
+  const std::streamsize sz = f.tellg();
+  if (sz <= 0) vx::fail("vision: empty image file '{}'", path_str);
+  f.seekg(0, std::ios::beg);
+  std::vector<uint8_t> raw(static_cast<size_t>(sz));
+  if (!f.read(reinterpret_cast<char*>(raw.data()), sz)) {
+    vx::fail("vision: failed to read image file '{}'", path_str);
+  }
+  return decode_image_bytes(raw);
+}
+
+std::pair<int, int> smart_resize_muse(int height, int width, int factor, int max_tokens) {
+  if (height <= 0 || width <= 0 || factor <= 0 || max_tokens <= 0) {
+    vx::fail("vision: invalid smart_resize inputs h={} w={} factor={} max_tokens={}", height, width, factor, max_tokens);
+  }
+  double ideal_h = static_cast<double>(height) / static_cast<double>(factor);
+  double ideal_w = static_cast<double>(width) / static_cast<double>(factor);
+  const double ratio = (ideal_h > 0.0) ? (ideal_w / ideal_h) : 1.0;
+  if (ideal_h * ideal_w > static_cast<double>(max_tokens)) {
+    ideal_h = std::sqrt(static_cast<double>(max_tokens) / ratio);
+    ideal_w = ideal_h * ratio;
+  }
+
+  std::set<std::pair<int, int>> cands;
+  const int h_lo = static_cast<int>(std::floor(ideal_h));
+  const int h_hi = static_cast<int>(std::ceil(ideal_h));
+  const int w_lo = static_cast<int>(std::floor(ideal_w));
+  const int w_hi = static_cast<int>(std::ceil(ideal_w));
+  for (int ph : {h_lo, h_hi}) {
+    for (int pw : {w_lo, w_hi}) {
+      if (ph >= 1 && pw >= 1 && static_cast<int64_t>(ph) * pw <= max_tokens) {
+        cands.emplace(ph, pw);
+      }
+    }
+  }
+  if (cands.empty()) {
+    cands.emplace(std::max(1, static_cast<int>(std::llround(ideal_h))),
+                  std::max(1, static_cast<int>(std::llround(ideal_w))));
+  }
+
+  const double target_aspect = static_cast<double>(height) / static_cast<double>(width);
+  std::pair<int, int> best = *cands.begin();
+  double best_err = std::numeric_limits<double>::infinity();
+  for (const auto& [ph, pw] : cands) {
+    const double err = std::abs(static_cast<double>(ph) / static_cast<double>(pw) - target_aspect);
+    if (err < best_err - 1e-12) {
+      best_err = err;
+      best = {ph, pw};
+    }
+  }
+  return {best.first * factor, best.second * factor};
+}
+
+std::vector<float> lanczos3_resize_rgb_f32(const RgbImage& img, int dst_h, int dst_w) {
+  if (img.width <= 0 || img.height <= 0 || dst_h <= 0 || dst_w <= 0) {
+    vx::fail("vision: invalid resize dimensions ({}x{} -> {}x{})", img.width, img.height, dst_w, dst_h);
+  }
+  const int src_w = img.width;
+  const int src_h = img.height;
+  if (src_w == dst_w && src_h == dst_h) {
+    std::vector<float> out(img.rgb.size());
+    for (size_t i = 0; i < img.rgb.size(); ++i) out[i] = static_cast<float>(img.rgb[i]);
+    return out;
+  }
+
+  const AxisFilter fx = build_lanczos3_filter(src_w, dst_w);
+  const AxisFilter fy = build_lanczos3_filter(src_h, dst_h);
+
+  // Horizontal pass: [src_h, dst_w, 3]
+  std::vector<float> tmp(static_cast<size_t>(src_h) * static_cast<size_t>(dst_w) * 3u);
+  for (int y = 0; y < src_h; ++y) {
+    const uint8_t* src_row = img.rgb.data() + static_cast<size_t>(y) * src_w * 3u;
+    float* tmp_row = tmp.data() + static_cast<size_t>(y) * dst_w * 3u;
+    for (int dx = 0; dx < dst_w; ++dx) {
+      const int x0 = fx.start[static_cast<size_t>(dx)];
+      const int cnt = fx.count[static_cast<size_t>(dx)];
+      const float* w = fx.weights.data() + fx.offsets[static_cast<size_t>(dx)];
+      float r = 0.0f, g = 0.0f, b = 0.0f;
+      for (int k = 0; k < cnt; ++k) {
+        const float wk = w[k];
+        const uint8_t* p = src_row + static_cast<size_t>(x0 + k) * 3u;
+        r += wk * static_cast<float>(p[0]);
+        g += wk * static_cast<float>(p[1]);
+        b += wk * static_cast<float>(p[2]);
+      }
+      tmp_row[static_cast<size_t>(dx) * 3u + 0u] = r;
+      tmp_row[static_cast<size_t>(dx) * 3u + 1u] = g;
+      tmp_row[static_cast<size_t>(dx) * 3u + 2u] = b;
+    }
+  }
+
+  // Vertical pass: [dst_h, dst_w, 3], clamped to [0, 255] matching PIL uint8 output
+  std::vector<float> out(static_cast<size_t>(dst_h) * static_cast<size_t>(dst_w) * 3u);
+  for (int dy = 0; dy < dst_h; ++dy) {
+    const int y0 = fy.start[static_cast<size_t>(dy)];
+    const int cnt = fy.count[static_cast<size_t>(dy)];
+    const float* w = fy.weights.data() + fy.offsets[static_cast<size_t>(dy)];
+    float* dst_row = out.data() + static_cast<size_t>(dy) * dst_w * 3u;
+    std::fill_n(dst_row, static_cast<size_t>(dst_w) * 3u, 0.0f);
+    for (int k = 0; k < cnt; ++k) {
+      const float wk = w[k];
+      const float* t_row = tmp.data() + static_cast<size_t>(y0 + k) * dst_w * 3u;
+      const size_t n_vals = static_cast<size_t>(dst_w) * 3u;
+      for (size_t i = 0; i < n_vals; ++i) dst_row[i] += wk * t_row[i];
+    }
+    const size_t n_vals = static_cast<size_t>(dst_w) * 3u;
+    for (size_t i = 0; i < n_vals; ++i) {
+      dst_row[i] = std::clamp(std::round(dst_row[i]), 0.0f, 255.0f);
+    }
+  }
+  return out;
+}
+
+PreprocessedImage preprocess_muse_image(const RgbImage& img,
+                                        int patch_size,
+                                        int temporal_patch_size,
+                                        int merge_size,
+                                        int max_image_tokens) {
+  const auto [dst_h, dst_w] = smart_resize_muse(img.height, img.width, patch_size * merge_size, max_image_tokens);
+  const auto resized = lanczos3_resize_rgb_f32(img, dst_h, dst_w);
+
+  const int grid_h = dst_h / patch_size;
+  const int grid_w = dst_w / patch_size;
+  const int num_patches = grid_h * grid_w;
+  const int patch_dim = temporal_patch_size * 3 * patch_size * patch_size;
+
+  PreprocessedImage out;
+  out.grid_t = 1;
+  out.grid_h = grid_h;
+  out.grid_w = grid_w;
+  out.num_patches = num_patches;
+  out.num_merged_tokens = num_patches / (merge_size * merge_size);
+  out.patch_dim = patch_dim;
+  out.pixel_values.resize(static_cast<size_t>(num_patches) * static_cast<size_t>(patch_dim));
+
+  constexpr float kScale = 2.0f / 255.0f;  // (x / 255 - 0.5) / 0.5
+  const int p_area = patch_size * patch_size;
+  const int frame_patch_elems = 3 * p_area;
+
+  for (int gh = 0; gh < grid_h; ++gh) {
+    for (int gw = 0; gw < grid_w; ++gw) {
+      const size_t p_idx = static_cast<size_t>(gh * grid_w + gw);
+      float* dst = out.pixel_values.data() + p_idx * static_cast<size_t>(patch_dim);
+      // Layout: (temporal_patch_size, channel=3, patch_size, patch_size) — matches MuseGlimmerImageProcessor.patchify
+      for (int c = 0; c < 3; ++c) {
+        float* dst_c = dst + static_cast<size_t>(c) * p_area;
+        for (int py = 0; py < patch_size; ++py) {
+          const int y = gh * patch_size + py;
+          const float* row = resized.data() + (static_cast<size_t>(y) * dst_w + static_cast<size_t>(gw * patch_size)) * 3u;
+          for (int px = 0; px < patch_size; ++px) {
+            dst_c[py * patch_size + px] = row[px * 3 + c] * kScale - 1.0f;
+          }
+        }
+      }
+      // Replicate the spatial patch across temporal_patch_size frames (t = 1..T_p-1)
+      for (int t = 1; t < temporal_patch_size; ++t) {
+        std::memcpy(dst + static_cast<size_t>(t) * frame_patch_elems,
+                    dst, static_cast<size_t>(frame_patch_elems) * sizeof(float));
+      }
+    }
+  }
+  return out;
+}
+
+VisionGridGeometry build_muse_vision_geometry(int grid_h,
+                                              int grid_w,
+                                              int pos_side,
+                                              int patch_size,
+                                              int merge_size,
+                                              int head_dim,
+                                              float rope_theta) {
+  (void)patch_size;
+  const int N = grid_h * grid_w;
+  if (N <= 0 || (grid_h % merge_size) != 0 || (grid_w % merge_size) != 0) {
+    vx::fail("vision: invalid grid ({}x{}) for merge_size={}", grid_h, grid_w, merge_size);
+  }
+  if ((head_dim % 4) != 0) {
+    vx::fail("vision: head_dim={} must be divisible by 4 for 2D axial RoPE", head_dim);
+  }
+
+  VisionGridGeometry geo;
+  geo.num_patches = N;
+  geo.num_merged_tokens = N / (merge_size * merge_size);
+  geo.head_dim = head_dim;
+
+  // 1. Bilinear 4-tap position-embedding interpolation matching:
+  //    get_vision_interpolation_indices_and_weights(grid_thw[:, [0, 2, 1]], side=pos_side,
+  //                                                 mode="bilinear", align_corners=False,
+  //                                                 spatial_merge_size=1, padding="zeros")
+  geo.interp_indices.resize(static_cast<size_t>(N) * 4u);
+  geo.interp_weights.resize(static_cast<size_t>(N) * 4u);
+  const float fside = static_cast<float>(pos_side);
+  for (int within = 0; within < N; ++within) {
+    // Swapped grid_thw[:, [0, 2, 1]] => heights = grid_w, widths = grid_h
+    const int row = within / grid_h;
+    const int col = within % grid_h;
+    const float src_h = (static_cast<float>(row) + 0.5f) * fside / static_cast<float>(grid_w) - 0.5f;
+    const float src_w = (static_cast<float>(col) + 0.5f) * fside / static_cast<float>(grid_h) - 0.5f;
+    const int fh = static_cast<int>(std::floor(src_h));
+    const int fw = static_cast<int>(std::floor(src_w));
+
+    int h_tap[2], w_tap[2];
+    float h_w[2], w_w[2];
+    for (int o = 0; o < 2; ++o) {
+      const int rh = fh + o;
+      h_tap[o] = std::clamp(rh, 0, pos_side - 1);
+      float wh = std::max(0.0f, 1.0f - std::abs(src_h - static_cast<float>(rh)));
+      if (rh < 0 || rh >= pos_side) wh = 0.0f;
+      h_w[o] = wh;
+
+      const int rw = fw + o;
+      w_tap[o] = std::clamp(rw, 0, pos_side - 1);
+      float ww = std::max(0.0f, 1.0f - std::abs(src_w - static_cast<float>(rw)));
+      if (rw < 0 || rw >= pos_side) ww = 0.0f;
+      w_w[o] = ww;
+    }
+
+    int32_t* idx_out = geo.interp_indices.data() + static_cast<size_t>(within) * 4u;
+    float* w_out = geo.interp_weights.data() + static_cast<size_t>(within) * 4u;
+    idx_out[0] = h_tap[0] * pos_side + w_tap[0];
+    idx_out[1] = h_tap[0] * pos_side + w_tap[1];
+    idx_out[2] = h_tap[1] * pos_side + w_tap[0];
+    idx_out[3] = h_tap[1] * pos_side + w_tap[1];
+    w_out[0] = h_w[0] * w_w[0];
+    w_out[1] = h_w[0] * w_w[1];
+    w_out[2] = h_w[1] * w_w[0];
+    w_out[3] = h_w[1] * w_w[1];
+  }
+
+  // 2. Window permutation (spatial_merge_size = 1, vit_window = pos_side = 32 patches)
+  const int win = pos_side;
+  geo.window_index.reserve(static_cast<size_t>(N));
+  geo.cu_window_seqlens.push_back(0);
+  for (int h0 = 0; h0 < grid_h; h0 += win) {
+    const int h1 = std::min(grid_h, h0 + win);
+    for (int w0 = 0; w0 < grid_w; w0 += win) {
+      const int w1 = std::min(grid_w, w0 + win);
+      for (int h = h0; h < h1; ++h) {
+        for (int w = w0; w < w1; ++w) {
+          geo.window_index.push_back(h * grid_w + w);
+        }
+      }
+      geo.cu_window_seqlens.push_back(static_cast<int32_t>(geo.window_index.size()));
+    }
+  }
+  geo.reverse_window_index.resize(static_cast<size_t>(N));
+  for (int i = 0; i < N; ++i) {
+    geo.reverse_window_index[static_cast<size_t>(geo.window_index[static_cast<size_t>(i)])] = i;
+  }
+  geo.cu_full_seqlens = {0, N};
+
+  // 3. 2D Axial RoPE in windowed token order:
+  //    position_ids = get_vision_position_ids(grid_thw, 1).flip(-1) + 1  -> (w + 1, h + 1)
+  //    position_ids = position_ids[window_index, :]
+  const int spatial_dim = head_dim / 2;
+  const int n_freq = spatial_dim / 2;  // 24 for head_dim=96
+  std::vector<double> inv_freq(static_cast<size_t>(n_freq));
+  for (int k = 0; k < n_freq; ++k) {
+    inv_freq[static_cast<size_t>(k)] =
+        1.0 / std::pow(static_cast<double>(rope_theta), static_cast<double>(2 * k) / static_cast<double>(spatial_dim));
+  }
+
+  geo.rope_cos.resize(static_cast<size_t>(N) * static_cast<size_t>(head_dim));
+  geo.rope_sin.resize(static_cast<size_t>(N) * static_cast<size_t>(head_dim));
+  for (int i = 0; i < N; ++i) {
+    const int orig = geo.window_index[static_cast<size_t>(i)];
+    const double h_pos = static_cast<double>(orig / grid_w) + 1.0;
+    const double w_pos = static_cast<double>(orig % grid_w) + 1.0;
+    float* c_row = geo.rope_cos.data() + static_cast<size_t>(i) * static_cast<size_t>(head_dim);
+    float* s_row = geo.rope_sin.data() + static_cast<size_t>(i) * static_cast<size_t>(head_dim);
+    for (int k = 0; k < n_freq; ++k) {
+      const double a0 = w_pos * inv_freq[static_cast<size_t>(k)];
+      const double a1 = h_pos * inv_freq[static_cast<size_t>(k)];
+      const float c0 = static_cast<float>(std::cos(a0));
+      const float s0 = static_cast<float>(std::sin(a0));
+      const float c1 = static_cast<float>(std::cos(a1));
+      const float s1 = static_cast<float>(std::sin(a1));
+      c_row[k] = c0;
+      c_row[n_freq + k] = c1;
+      c_row[spatial_dim + k] = c0;
+      c_row[spatial_dim + n_freq + k] = c1;
+      s_row[k] = s0;
+      s_row[n_freq + k] = s1;
+      s_row[spatial_dim + k] = s0;
+      s_row[spatial_dim + n_freq + k] = s1;
+    }
+  }
+
+  // 4. Pixel shuffle index: groups merge_size x merge_size spatial blocks
+  geo.pixel_shuffle_index.reserve(static_cast<size_t>(N));
+  const int bh_cnt = grid_h / merge_size;
+  const int bw_cnt = grid_w / merge_size;
+  for (int bh = 0; bh < bh_cnt; ++bh) {
+    for (int bw = 0; bw < bw_cnt; ++bw) {
+      for (int ih = 0; ih < merge_size; ++ih) {
+        for (int iw = 0; iw < merge_size; ++iw) {
+          geo.pixel_shuffle_index.push_back((bh * merge_size + ih) * grid_w + (bw * merge_size + iw));
+        }
+      }
+    }
+  }
+  return geo;
+}
+
+}  // namespace axd::vision

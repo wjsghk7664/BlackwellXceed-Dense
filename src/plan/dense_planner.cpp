@@ -1,0 +1,717 @@
+#include "plan/dense_planner.h"
+
+#include <algorithm>
+#include <cmath>
+#include <format>
+#include <unordered_set>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+#include "core/error.h"
+
+namespace axd::plan {
+
+namespace {
+
+// On Windows WDDM, `cudaMemGetInfo` reports per-process virtual WDDM quota (~11.5 GiB on 12 GiB) even when other
+// desktop processes hold 2+ GiB of physical GDDR6, triggering catastrophic silent WDDM paging over PCIe!
+// Querying `nvml.dll` (`nvmlDeviceGetMemoryInfo`) returns the TRUE physical free GDDR6 across the entire OS!
+uint64_t query_nvml_physical_free_vram(int gpu_idx) {
+#if defined(_WIN32)
+  struct NvmlMemory {
+    unsigned long long total;
+    unsigned long long free;
+    unsigned long long used;
+  };
+  HMODULE h = LoadLibraryA("nvml.dll");
+  if (!h) return 0;
+  using FnInit = int (*)();
+  using FnGetDev = int (*)(unsigned int, void**);
+  using FnGetMem = int (*)(void*, NvmlMemory*);
+  auto fn_init = reinterpret_cast<FnInit>(GetProcAddress(h, "nvmlInit_v2"));
+  auto fn_dev = reinterpret_cast<FnGetDev>(GetProcAddress(h, "nvmlDeviceGetHandleByIndex_v2"));
+  auto fn_mem = reinterpret_cast<FnGetMem>(GetProcAddress(h, "nvmlDeviceGetMemoryInfo"));
+  uint64_t phys_free = 0;
+  if (fn_init && fn_dev && fn_mem && fn_init() == 0) {
+    void* dev = nullptr;
+    NvmlMemory mem{};
+    if (fn_dev(static_cast<unsigned int>(std::max(0, gpu_idx)), &dev) == 0 && fn_mem(dev, &mem) == 0) {
+      phys_free = static_cast<uint64_t>(mem.free);
+    }
+  }
+  return phys_free;
+#else
+  (void)gpu_idx;
+  return 0;
+#endif
+}
+
+}  // namespace
+
+HardwareEnvelope envelope_from_probe(const vx::probe::Result& pr, int gpu_idx) {
+  HardwareEnvelope env;
+  env.host_ram_avail_bytes = pr.mem.available > 0 ? pr.mem.available : pr.mem.total;
+
+  // Deterministic Memory-Controller NUMA Node Selector:
+  // On multi-die systems (e.g. Threadripper 2970WX: Nodes {0, 2} own local quad-channel DDR4 while Nodes {1, 3} have 0 local DRAM!),
+  // select ALL NUMA nodes that physically own local DRAM (`max(mem_total, mem_free) > 512 MiB`) and count exact physical cores
+  // on those DRAM dies (12 physical cores = 6 + 6 on {0, 2}), leaving SMT siblings free so main thread never preempts workers!
+  std::unordered_set<int> dram_node_set;
+  for (const auto& n : pr.mem.nodes) {
+    if (std::max(n.mem_total, n.mem_free) > (512ull * 1024 * 1024) && !n.cpus.empty()) {
+      env.active_numa_nodes.push_back(n.id);
+      dram_node_set.insert(n.id);
+    }
+  }
+
+  double sum_selected_nodes_bw = 0.0;
+  int selected_workers = 0;
+  if (!dram_node_set.empty()) {
+    std::unordered_set<int> seen_phys;
+    for (const auto& lc : pr.cpu.cpus) {
+      if (lc.kind == vx::platform::CoreKind::Efficiency) continue;
+      if (dram_node_set.count(lc.numa_node) == 0) continue;
+      const int core_key = (lc.core >= 0) ? (lc.package * 65536 + lc.core) : lc.id;
+      if (seen_phys.insert(core_key).second) ++selected_workers;
+    }
+    for (const auto& mb : pr.membw) {
+      if (mb.node >= 0 && dram_node_set.count(mb.node) > 0) {
+        sum_selected_nodes_bw += mb.read_gbs;
+      }
+    }
+  } else {
+    double max_node_bw = 0.0;
+    for (const auto& mb : pr.membw) {
+      if (mb.node >= 0) max_node_bw = std::max(max_node_bw, mb.read_gbs);
+    }
+    if (max_node_bw > 1.0 && pr.membw.size() > 1) {
+      for (const auto& mb : pr.membw) {
+        if (mb.node >= 0 && mb.read_gbs >= max_node_bw * 0.72) {
+          env.active_numa_nodes.push_back(mb.node);
+          sum_selected_nodes_bw += mb.read_gbs;
+          selected_workers += std::max(1, mb.threads);
+        }
+      }
+    }
+  }
+
+  double all_bw = 0.0;
+  for (const auto& mb : pr.worker_bw_curve) all_bw = std::max(all_bw, mb.read_gbs);
+  for (const auto& mb : pr.membw) if (mb.node < 0) all_bw = std::max(all_bw, mb.read_gbs);
+
+  const double raw_ram_bw = std::max(sum_selected_nodes_bw, all_bw);
+  if (!env.active_numa_nodes.empty() && selected_workers > 0) {
+    env.cpu_workers = selected_workers;
+  } else {
+    env.active_numa_nodes.clear();
+    env.cpu_workers = std::max(1, pr.cpu.physical_cores > 0 ? pr.cpu.physical_cores : 8);
+  }
+  // Under concurrent PCIe H2D DMA (~13 GB/s sharing DDR4 channels with CPU cores!), net concurrent Dual-NUMA
+  // `vpmaddubsw` INT8 AVX2 read rate is ~66% of unloaded raw DRAM stream BW (~35 GB/s on 2970WX {0,2}).
+  env.cpu_avx2_bw_gbs = std::max(18.0, (raw_ram_bw > 5.0 ? raw_ram_bw : 50.0) * 0.66);
+
+  const vx::probe::GpuInfo* found_gpu = nullptr;
+  for (const auto& g : pr.gpus) {
+    if (g.index == gpu_idx) { found_gpu = &g; break; }
+  }
+  if (!found_gpu && gpu_idx >= 0 && static_cast<size_t>(gpu_idx) < pr.gpus.size()) {
+    found_gpu = &pr.gpus[gpu_idx];
+  }
+  if (!found_gpu && !pr.gpus.empty()) {
+    found_gpu = &pr.gpus[0];
+  }
+  if (found_gpu) {
+    const auto& g = *found_gpu;
+    env.gpu_name = std::format("{} (sm_{}{})", g.name, g.cc_major, g.cc_minor);
+    env.cc_major = g.cc_major;
+    env.cc_minor = g.cc_minor;
+    env.is_wddm = (g.driver_model == "WDDM");
+    env.vram_total_bytes = g.vram_total;
+    env.vram_free_bytes = g.vram_free > 0 ? g.vram_free : static_cast<uint64_t>(g.vram_total * 0.94);
+    const uint64_t nvml_free = query_nvml_physical_free_vram(gpu_idx);
+    if (nvml_free > 0 && nvml_free < env.vram_free_bytes) {
+      env.vram_free_bytes = nvml_free;
+    }
+    if (env.is_wddm && env.vram_free_bytes > (1152ull * 1024 * 1024)) {
+      // Reserve 1024 MiB for CUDA Context + WDDM DWM compositor headroom so SplitPlan NEVER triggers PCIe VRAM paging!
+      env.vram_free_bytes -= 1024ull * 1024 * 1024;
+    }
+  }
+  for (const auto& lk : pr.links) {
+    if (lk.gpu == gpu_idx) {
+      if (lk.hbm_gbs > 10.0) env.gddr_bw_gbs = lk.hbm_gbs;
+      if (lk.h2d_gbs > 1.0) env.pcie_h2d_bw_gbs = lk.h2d_gbs;
+      break;
+    }
+  }
+  return env;
+}
+
+HardwareEnvelope make_preset_card(std::string_view slug) {
+  HardwareEnvelope e;
+  if (slug == "v100-16g" || slug == "v100") {
+    e.gpu_name = "NVIDIA Tesla V100-SXM2-16GB (sm_70, HBM2 900 GB/s)";
+    e.cc_major = 7;
+    e.cc_minor = 0;
+    e.is_wddm = false;
+    e.vram_total_bytes = 16ull * 1024 * 1024 * 1024;
+    e.vram_free_bytes = 15950ull * 1024 * 1024;
+    e.gddr_bw_gbs = 830.0;  // Practical sustained HBM2 BW on V100 SXM2 (900 GB/s peak)
+    e.pcie_h2d_bw_gbs = 12.8;
+    e.cpu_avx2_bw_gbs = 65.0;
+    e.cpu_workers = 16;
+  } else if (slug == "v100-pcie-16g") {
+    e.gpu_name = "NVIDIA Tesla V100-PCIE-16GB (sm_70, HBM2 900 GB/s)";
+    e.cc_major = 7;
+    e.cc_minor = 0;
+    e.is_wddm = false;
+    e.vram_total_bytes = 16ull * 1024 * 1024 * 1024;
+    e.vram_free_bytes = 15950ull * 1024 * 1024;
+    e.gddr_bw_gbs = 810.0;
+    e.pcie_h2d_bw_gbs = 12.8;
+    e.cpu_avx2_bw_gbs = 60.0;
+    e.cpu_workers = 16;
+  } else if (slug == "v100-32g") {
+    e.gpu_name = "NVIDIA Tesla V100-SXM2-32GB (sm_70, HBM2 900 GB/s)";
+    e.cc_major = 7;
+    e.cc_minor = 0;
+    e.is_wddm = false;
+    e.vram_total_bytes = 32ull * 1024 * 1024 * 1024;
+    e.vram_free_bytes = 31800ull * 1024 * 1024;
+    e.gddr_bw_gbs = 835.0;
+    e.pcie_h2d_bw_gbs = 12.8;
+    e.cpu_avx2_bw_gbs = 70.0;
+    e.cpu_workers = 16;
+  } else if (slug == "t4-16g") {
+    e.gpu_name = "NVIDIA Tesla T4 16GB (sm_75, GDDR6 320 GB/s)";
+    e.cc_major = 7;
+    e.cc_minor = 5;
+    e.is_wddm = false;
+    e.vram_total_bytes = 16ull * 1024 * 1024 * 1024;
+    e.vram_free_bytes = 15700ull * 1024 * 1024;
+    e.gddr_bw_gbs = 295.0;
+    e.pcie_h2d_bw_gbs = 12.5;
+    e.cpu_avx2_bw_gbs = 55.0;
+    e.cpu_workers = 12;
+  } else if (slug == "rtx3060-12g") {
+    e.gpu_name = "NVIDIA GeForce RTX 3060 12GB (sm_86, PCIe 3.0/4.0)";
+    e.vram_total_bytes = 12ull * 1024 * 1024 * 1024;
+    e.vram_free_bytes = 11500ull * 1024 * 1024;
+    e.gddr_bw_gbs = 328.0;
+    e.pcie_h2d_bw_gbs = 13.0;
+    e.cpu_avx2_bw_gbs = 50.0;
+    e.cpu_workers = 12;
+    e.active_numa_nodes = {0, 2};
+  } else if (slug == "rtx3070-8g" || slug == "rtx3060ti-8g") {
+    e.gpu_name = "NVIDIA GeForce RTX 3070 8GB (sm_86, PCIe 4.0)";
+    e.vram_total_bytes = 8ull * 1024 * 1024 * 1024;
+    e.vram_free_bytes = 7550ull * 1024 * 1024;
+    e.gddr_bw_gbs = 415.0;
+    e.pcie_h2d_bw_gbs = 24.0;
+    e.cpu_avx2_bw_gbs = 54.0;
+    e.cpu_workers = 12;
+  } else if (slug == "rtx3080-10g") {
+    e.gpu_name = "NVIDIA GeForce RTX 3080 10GB (sm_86, GDDR6X)";
+    e.vram_total_bytes = 10ull * 1024 * 1024 * 1024;
+    e.vram_free_bytes = 9450ull * 1024 * 1024;
+    e.gddr_bw_gbs = 690.0;
+    e.pcie_h2d_bw_gbs = 24.5;
+    e.cpu_avx2_bw_gbs = 58.0;
+    e.cpu_workers = 12;
+  } else if (slug == "rtx3090-24g") {
+    e.gpu_name = "NVIDIA GeForce RTX 3090 24GB (sm_86, GDDR6X)";
+    e.vram_total_bytes = 24ull * 1024 * 1024 * 1024;
+    e.vram_free_bytes = 23000ull * 1024 * 1024;
+    e.gddr_bw_gbs = 850.0;
+    e.pcie_h2d_bw_gbs = 24.5;
+    e.cpu_avx2_bw_gbs = 62.0;
+    e.cpu_workers = 16;
+  } else if (slug == "rtx5060ti-16g" || slug == "rtx5060ti") {
+    e.gpu_name = "NVIDIA GeForce RTX 5060 Ti 16GB (sm_120, GDDR7 448 GB/s)";
+    e.cc_major = 12;
+    e.cc_minor = 0;
+    e.is_wddm = false;
+    e.vram_total_bytes = 16ull * 1024 * 1024 * 1024;
+    e.vram_free_bytes = 15600ull * 1024 * 1024;
+    e.gddr_bw_gbs = 410.0;
+    e.pcie_h2d_bw_gbs = 24.0;
+    e.cpu_avx2_bw_gbs = 65.0;
+    e.cpu_workers = 16;
+  } else if (slug == "rtx5060ti-16g-win") {
+    e.gpu_name = "NVIDIA GeForce RTX 5060 Ti 16GB Windows WDDM (sm_120, GDDR7 448 GB/s)";
+    e.cc_major = 12;
+    e.cc_minor = 0;
+    e.is_wddm = true;
+    e.vram_total_bytes = 16ull * 1024 * 1024 * 1024;
+    e.vram_free_bytes = 14800ull * 1024 * 1024;
+    e.gddr_bw_gbs = 410.0;
+    e.pcie_h2d_bw_gbs = 24.0;
+    e.cpu_avx2_bw_gbs = 60.0;
+    e.cpu_workers = 12;
+  } else if (slug == "rtx5070-12g" || slug == "rtx5070") {
+    e.gpu_name = "NVIDIA GeForce RTX 5070 12GB (sm_120, GDDR7 672 GB/s)";
+    e.cc_major = 12;
+    e.cc_minor = 0;
+    e.is_wddm = false;
+    e.vram_total_bytes = 12ull * 1024 * 1024 * 1024;
+    e.vram_free_bytes = 11600ull * 1024 * 1024;
+    e.gddr_bw_gbs = 620.0;
+    e.pcie_h2d_bw_gbs = 48.0;
+    e.cpu_avx2_bw_gbs = 65.0;
+    e.cpu_workers = 16;
+  } else if (slug == "rtx5070-12g-win") {
+    e.gpu_name = "NVIDIA GeForce RTX 5070 12GB Windows WDDM (sm_120, GDDR7 672 GB/s)";
+    e.cc_major = 12;
+    e.cc_minor = 0;
+    e.is_wddm = true;
+    e.vram_total_bytes = 12ull * 1024 * 1024 * 1024;
+    e.vram_free_bytes = 10900ull * 1024 * 1024;
+    e.gddr_bw_gbs = 620.0;
+    e.pcie_h2d_bw_gbs = 48.0;
+    e.cpu_avx2_bw_gbs = 60.0;
+    e.cpu_workers = 12;
+  } else if (slug == "rtx5080-16g" || slug == "rtx5080") {
+    e.gpu_name = "NVIDIA GeForce RTX 5080 16GB (sm_120, GDDR7 960 GB/s)";
+    e.cc_major = 12;
+    e.cc_minor = 0;
+    e.is_wddm = false;
+    e.vram_total_bytes = 16ull * 1024 * 1024 * 1024;
+    e.vram_free_bytes = 15600ull * 1024 * 1024;
+    e.gddr_bw_gbs = 880.0;
+    e.pcie_h2d_bw_gbs = 48.0;
+    e.cpu_avx2_bw_gbs = 65.0;
+    e.cpu_workers = 16;
+  } else if (slug == "rtx5090-32g" || slug == "rtx5090") {
+    e.gpu_name = "NVIDIA GeForce RTX 5090 32GB (sm_120, GDDR7 1792 GB/s)";
+    e.cc_major = 12;
+    e.cc_minor = 0;
+    e.is_wddm = false;
+    e.vram_total_bytes = 32ull * 1024 * 1024 * 1024;
+    e.vram_free_bytes = 31400ull * 1024 * 1024;
+    e.gddr_bw_gbs = 1650.0;
+    e.pcie_h2d_bw_gbs = 48.0;
+    e.cpu_avx2_bw_gbs = 70.0;
+    e.cpu_workers = 16;
+  } else {
+    vx::fail("make_preset_card: unknown card '{}' (expected rtx5060ti-16g, rtx5070-12g, rtx5080-16g, rtx5090-32g, v100-16g, rtx3060-12g, rtx3090-24g)", slug);
+  }
+  return e;
+}
+
+SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelope& hw, const PlanOptions& opts) {
+  SplitPlan p;
+  p.hw = hw;
+  p.opts = opts;
+  p.layers.resize(m.n_layer);
+
+  // 1. Strict physical GDDR6 WDDM safety margin (prevents Windows WDDM from silently paging weights to PCIe shared RAM!).
+  const uint64_t margin = hw.is_wddm ? opts.wddm_margin_bytes : (256ull * 1024 * 1024);
+  const uint64_t cap_total = (hw.vram_total_bytes > margin) ? (hw.vram_total_bytes - margin) : 0;
+  const uint64_t free_safe = (hw.vram_free_bytes > margin) ? (hw.vram_free_bytes - margin) : (hw.vram_free_bytes / 2);
+  p.usable_vram_budget = std::min(cap_total, free_safe);
+
+  // 2. Exact KV Cache sizing (INT8 + FP16 per-head scale = ~1.03125 B/elem vs FP16 = 2.0 B/elem).
+  const double elem_bytes = opts.kv_fp8_or_q8 ? 1.03125 : 2.0;
+  uint64_t kv_opt = 0;
+  uint64_t kv_naive = 0;
+  const int ctx = std::max(64, opts.max_context);
+  for (int l = 0; l < m.n_layer; ++l) {
+    const auto& ls = m.layers[l];
+    // Naive baseline is always FP16 full-context (2 B * K + V on all layers).
+    kv_naive += static_cast<uint64_t>(ctx) * 2ull * ls.kv_dim() * 2ull;
+
+    const int eff_tokens = ls.is_sliding
+                               ? std::min(ctx, ls.sliding_window + 512 + std::max(16, opts.spec_window_m) + 8)
+                               : ctx;
+    if (ls.k_eq_v && opts.unified_global_kv) {
+      const int stored_dim_per_head = ls.head_dim + ls.rope_dim;
+      kv_opt += static_cast<uint64_t>(std::ceil(static_cast<double>(eff_tokens) * ls.n_head_kv * stored_dim_per_head * elem_bytes));
+    } else {
+      kv_opt += static_cast<uint64_t>(std::ceil(static_cast<double>(eff_tokens) * 2.0 * ls.kv_dim() * elem_bytes));
+    }
+  }
+  p.kv_cache_vram_bytes = kv_opt;
+  p.naive_kv_cache_bytes = kv_naive;
+
+  // 3. Exact Activation + Prefill/DMA Staging Workspace (accounts for 256-token prefill buffers + 2-slot prefill/DMA ping-pong!).
+  uint64_t max_l_ffn = 0;
+  for (uint64_t fb : m.layer_ffn_bytes) max_l_ffn = std::max(max_l_ffn, fb);
+  const uint64_t base_ws = 264ull * 1024 * 1024;
+  p.drafter_vram_bytes = (opts.spec_window_m > 1) ? opts.drafter_vram_bytes : 0;
+  const uint64_t all_vram_needed = p.kv_cache_vram_bytes + base_ws + p.drafter_vram_bytes +
+                                   m.bytes_head + m.bytes_norms + m.bytes_attn_total + m.bytes_ffn_total;
+  const bool fits_all_vram = (all_vram_needed <= p.usable_vram_budget);
+
+  // Reserve exact 2-layer prefill CPU-stream + decode DMA ping-pong buffers when model spills to host RAM:
+  p.dma_pingpong_vram_bytes = (!fits_all_vram) ? std::min<uint64_t>(360ull * 1024 * 1024, max_l_ffn * 3 + 16ull * 1024 * 1024) : 0ull;
+  p.workspace_vram_bytes = base_ws + p.dma_pingpong_vram_bytes;
+  p.host_embd_ple_bytes = m.bytes_embd + m.bytes_ple_ram;
+
+  uint64_t rem_vram = p.usable_vram_budget;
+  auto consume_vram = [&](uint64_t need) -> bool {
+    if (rem_vram >= need) {
+      rem_vram -= need;
+      return true;
+    }
+    return false;
+  };
+
+  if (!consume_vram(p.kv_cache_vram_bytes + p.workspace_vram_bytes)) {
+    vx::fail("dense_planner: KV cache + workspace ({:.2f} GiB) exceeds usable VRAM ({:.2f} GiB)",
+             (p.kv_cache_vram_bytes + p.workspace_vram_bytes) / 1073741824.0,
+             p.usable_vram_budget / 1073741824.0);
+  }
+  if (p.drafter_vram_bytes > 0 && !consume_vram(p.drafter_vram_bytes)) {
+    p.drafter_vram_bytes = 0;
+  }
+
+  // Pin Head + Norms + All Attention layers in VRAM.
+  const uint64_t head_and_norms = m.bytes_head + m.bytes_norms;
+  if (consume_vram(head_and_norms)) {
+    p.pinned_head_vram_bytes = head_and_norms;
+  } else {
+    p.pinned_head_vram_bytes = m.bytes_norms;
+    consume_vram(std::min(rem_vram, m.bytes_norms));
+    p.host_avx2_ram_bytes += m.bytes_head;
+  }
+
+  std::vector<int> attn_order;
+  for (int l = 0; l < m.n_layer; ++l) if (!m.layers[l].is_sliding) attn_order.push_back(l);
+  for (int l = 0; l < m.n_layer; ++l) if (m.layers[l].is_sliding) attn_order.push_back(l);
+  for (int l : attn_order) {
+    if (consume_vram(m.layer_attn_bytes[l])) {
+      p.layers[l].attn_in_vram = true;
+      p.pinned_attn_vram_bytes += m.layer_attn_bytes[l];
+      ++p.attn_layers_in_vram;
+    } else {
+      p.layers[l].attn_in_vram = false;
+      p.host_avx2_ram_bytes += m.layer_attn_bytes[l];
+    }
+  }
+
+  // 4. Prioritize pinning the 10 Global reasoning layers' FFNs in VRAM if possible, OR symmetric split across Local layers!
+  // Wait: symmetric per-layer split keeps EVERY layer balanced (`GPU || PCIe || AVX2`) with zero bursty stalls.
+  // When GeGLU dynamic sparsity (`cpu_geglu_skip_ratio > 0`) is enabled:
+  //   Each CPU-spilled block keeps its `W_gate` (`1/3` of block bytes) in GPU VRAM (`vram_cpu_gate_router_bytes`),
+  //   leaving only `W_up + W_down^T` (`2/3` of block bytes) on CPU, and CPU only reads `(1 - skip_ratio)` of those!
+  const double skip_r = (m.act == model::ActKind::GeGLU) ? std::clamp(opts.cpu_geglu_skip_ratio, 0.0, 0.85) : 0.0;
+  const bool use_vram_gate_router = (skip_r > 0.01);
+
+  int64_t total_blocks_all = 0;
+  for (int l = 0; l < m.n_layer; ++l) {
+    p.layers[l].layer_idx = l;
+    p.layers[l].total_ffn_blocks128 = m.layers[l].n_ff / 128;
+    total_blocks_all += p.layers[l].total_ffn_blocks128;
+  }
+
+  // Effective CPU read throughput (accounting for pre-unpacked 132-byte zero-decode INT8 blocks in DDR4 vs compressed FITQ over PCIe!):
+  // Note: `total_blocks_all` counts 128-neuron blocks (`n_ff / 128`), so total 128-element FITQ blocks across 3 matrices
+  // (`gate`, `up`, `down`) is `3 * (total_blocks_all * 128) * (n_embd / 128) = 3 * total_blocks_all * n_embd`!
+  double avg_fitq_blk_b = 50.0;
+  if (total_blocks_all > 0 && m.n_embd > 0) {
+    avg_fitq_blk_b = static_cast<double>(m.bytes_ffn_total) /
+                     (3.0 * static_cast<double>(total_blocks_all) * static_cast<double>(m.n_embd));
+  }
+  const bool can_unpack_i8 = (hw.host_ram_avail_bytes > (12ull * 1024 * 1024 * 1024));
+  const double unpack_ratio = can_unpack_i8 ? (132.0 / std::max(34.0, avg_fitq_blk_b)) : 1.0;
+
+  // When a dedicated VRAM block drafter (e.g. DFlash `B = 16`, `drafter_vram_bytes > 512 MiB`) executes sustained `M = 16`
+  // verification windows every round, `sm_86` IMMA Tensor Core compute over PCIe DMA remains M-invariant while AVX2 CPU
+  // MAC count scales linearly with `M`. Shift overflow toward PCIe DMA -> GPU Tensor Cores to equalize round latency!
+  const bool sustained_large_m = (p.drafter_vram_bytes >= (512ull * 1024 * 1024)) && (opts.spec_window_m >= 8);
+  const double batch_cpu_factor = sustained_large_m
+                                      ? (1.0 / (1.0 + 0.17 * static_cast<double>(opts.spec_window_m - 1)))
+                                      : ((opts.spec_window_m > 4) ? 0.90 : 1.0);
+  const double m_cpu_eff = batch_cpu_factor * (use_vram_gate_router ? 0.68 : 1.0);
+  const double active_frac = use_vram_gate_router ? (1.0 - skip_r) : 1.0;
+  const double bw_dma = opts.enable_pcie_dma_overlap ? hw.pcie_h2d_bw_gbs : 0.0;
+  const double cpu_bytes_factor = (use_vram_gate_router ? ((2.0 / 3.0) * active_frac) : 1.0) * unpack_ratio;
+  const double eff_bw_cpu_logical = opts.enable_cpu_avx2_overlap
+                                        ? ((hw.cpu_avx2_bw_gbs * m_cpu_eff) / std::max(0.1, cpu_bytes_factor))
+                                        : 0.0;
+  const double dma_share = (bw_dma + eff_bw_cpu_logical > 1e-6) ? (bw_dma / (bw_dma + eff_bw_cpu_logical)) : 0.0;
+
+  // Compute how much VRAM we can devote to full VRAM blocks while reserving `1/3` gate bytes for any CPU-routed blocks!
+  uint64_t total_ffn_bytes = m.bytes_ffn_total;
+  double vram_frac = 1.0;
+  if (total_ffn_bytes > rem_vram) {
+    if (use_vram_gate_router) {
+      // Solve: v * Total + (1 - v) * (1 - dma_share) * (1/3) * Total <= rem_vram
+      const double gate_tax = (1.0 - dma_share) * (1.0 / 3.0);
+      const double rhs = static_cast<double>(rem_vram) / static_cast<double>(total_ffn_bytes);
+      vram_frac = std::clamp((rhs - gate_tax) / std::max(1e-6, 1.0 - gate_tax), 0.0, 1.0);
+    } else {
+      vram_frac = std::clamp(static_cast<double>(rem_vram) / static_cast<double>(total_ffn_bytes), 0.0, 1.0);
+    }
+  }
+
+  int64_t vram_blks_sum = 0, dma_blks_sum = 0, cpu_blks_sum = 0;
+  uint64_t max_single_layer_dma = 0;
+
+  for (int l = 0; l < m.n_layer; ++l) {
+    auto& lp = p.layers[l];
+    const int tot = lp.total_ffn_blocks128;
+    const uint64_t b_per_blk = (tot > 0) ? (m.layer_ffn_bytes[l] / static_cast<uint64_t>(tot)) : 0;
+    const uint64_t gate_b_per_blk = b_per_blk / 3;
+
+    int v_blk = static_cast<int>(std::floor(tot * vram_frac + 1e-9));
+    int over = tot - v_blk;
+    int d_blk = 0, c_blk = 0;
+    if (over > 0) {
+      if (opts.enable_pcie_dma_overlap && opts.enable_cpu_avx2_overlap) {
+        d_blk = std::clamp(static_cast<int>(std::nearbyint(over * dma_share)), 0, over);
+        c_blk = over - d_blk;
+      } else if (opts.enable_pcie_dma_overlap) {
+        d_blk = over;
+      } else {
+        c_blk = over;
+      }
+    }
+
+    uint64_t vram_need_l = static_cast<uint64_t>(v_blk) * b_per_blk +
+                           (use_vram_gate_router ? static_cast<uint64_t>(c_blk) * gate_b_per_blk : 0ull);
+    while (v_blk > 0 && vram_need_l > rem_vram) {
+      --v_blk;
+      ++c_blk;
+      vram_need_l = static_cast<uint64_t>(v_blk) * b_per_blk +
+                    (use_vram_gate_router ? static_cast<uint64_t>(c_blk) * gate_b_per_blk : 0ull);
+    }
+    const bool gate_fits = (vram_need_l <= rem_vram);
+    if (gate_fits) {
+      rem_vram -= vram_need_l;
+      lp.cpu_gate_in_vram = (use_vram_gate_router && c_blk > 0);
+    } else {
+      const uint64_t plain_v = static_cast<uint64_t>(v_blk) * b_per_blk;
+      rem_vram -= std::min(rem_vram, plain_v);
+      lp.cpu_gate_in_vram = false;
+    }
+
+    lp.vram_ffn_blocks128 = v_blk;
+    lp.dma_ffn_blocks128 = d_blk;
+    lp.cpu_ffn_blocks128 = c_blk;
+
+    p.static_ffn_vram_bytes += static_cast<uint64_t>(v_blk) * b_per_blk;
+    const uint64_t l_dma_bytes = static_cast<uint64_t>(d_blk) * b_per_blk;
+    p.host_pinned_dma_bytes += l_dma_bytes;
+    max_single_layer_dma = std::max(max_single_layer_dma, l_dma_bytes);
+
+    if (lp.cpu_gate_in_vram) {
+      const uint64_t gb = static_cast<uint64_t>(c_blk) * gate_b_per_blk;
+      const uint64_t udb = static_cast<uint64_t>(c_blk) * (b_per_blk - gate_b_per_blk);
+      p.vram_cpu_gate_router_bytes += gb;
+      p.host_avx2_ram_bytes += udb;
+      p.host_avx2_active_bytes += static_cast<uint64_t>(std::ceil(udb * active_frac));
+    } else {
+      const uint64_t cb = static_cast<uint64_t>(c_blk) * b_per_blk;
+      p.host_avx2_ram_bytes += cb;
+      p.host_avx2_active_bytes += cb;
+    }
+
+    vram_blks_sum += v_blk;
+    dma_blks_sum += d_blk;
+    cpu_blks_sum += c_blk;
+  }
+
+  // Exact-size the 2-slot DMA + 2-slot Prefill CPU ping-pong buffers and pour any reclaimed VRAM back into static VRAM FFN!
+  uint64_t max_single_layer_cpu = 0;
+  for (int l = 0; l < m.n_layer; ++l) {
+    const int tot = p.layers[l].total_ffn_blocks128;
+    const uint64_t b_per_blk = (tot > 0) ? (m.layer_ffn_bytes[l] / static_cast<uint64_t>(tot)) : 0;
+    max_single_layer_cpu = std::max(max_single_layer_cpu, static_cast<uint64_t>(p.layers[l].cpu_ffn_blocks128) * b_per_blk);
+  }
+  const uint64_t exact_pp = ((dma_blks_sum > 0) ? (2ull * max_single_layer_dma) : 0ull) +
+                            ((cpu_blks_sum > 0) ? (2ull * max_single_layer_cpu) : 0ull) +
+                            ((dma_blks_sum + cpu_blks_sum > 0) ? (4ull * 1024 * 1024) : 0ull);
+  if (exact_pp < p.dma_pingpong_vram_bytes) {
+    const uint64_t refund = p.dma_pingpong_vram_bytes - exact_pp;
+    p.dma_pingpong_vram_bytes = exact_pp;
+    p.workspace_vram_bytes = base_ws + exact_pp;
+    rem_vram += refund;
+  }
+
+  for (int l : attn_order) {
+    if (rem_vram == 0) break;
+    auto& lp = p.layers[l];
+    const int tot = lp.total_ffn_blocks128;
+    const uint64_t b_per_blk = (tot > 0) ? (m.layer_ffn_bytes[l] / static_cast<uint64_t>(tot)) : 0;
+    const uint64_t gate_b = b_per_blk / 3;
+    if (b_per_blk == 0) continue;
+
+    while (lp.cpu_ffn_blocks128 > 0 || lp.dma_ffn_blocks128 > 0) {
+      const double cur_spill = static_cast<double>(lp.cpu_ffn_blocks128 + lp.dma_ffn_blocks128);
+      const bool prefer_cpu = (lp.dma_ffn_blocks128 == 0) ||
+                              (lp.cpu_ffn_blocks128 > 0 &&
+                               (static_cast<double>(lp.cpu_ffn_blocks128) / cur_spill) >= (1.0 - dma_share));
+      const bool take_cpu = prefer_cpu && (lp.cpu_ffn_blocks128 > 0);
+      const uint64_t net_vram_cost = (take_cpu && lp.cpu_gate_in_vram) ? (b_per_blk - gate_b) : b_per_blk;
+      if (rem_vram < net_vram_cost) break;
+      rem_vram -= net_vram_cost;
+      p.static_ffn_vram_bytes += b_per_blk;
+      ++lp.vram_ffn_blocks128;
+      ++vram_blks_sum;
+      if (take_cpu) {
+        --lp.cpu_ffn_blocks128;
+        --cpu_blks_sum;
+        if (lp.cpu_gate_in_vram) {
+          p.vram_cpu_gate_router_bytes -= gate_b;
+          const uint64_t udb = b_per_blk - gate_b;
+          p.host_avx2_ram_bytes -= udb;
+          p.host_avx2_active_bytes = (p.host_avx2_active_bytes > static_cast<uint64_t>(udb * active_frac))
+                                         ? (p.host_avx2_active_bytes - static_cast<uint64_t>(udb * active_frac))
+                                         : 0;
+          if (lp.cpu_ffn_blocks128 == 0) lp.cpu_gate_in_vram = false;
+        } else {
+          p.host_avx2_ram_bytes -= b_per_blk;
+          p.host_avx2_active_bytes -= b_per_blk;
+        }
+      } else {
+        --lp.dma_ffn_blocks128;
+        --dma_blks_sum;
+        p.host_pinned_dma_bytes -= b_per_blk;
+      }
+    }
+  }
+
+  p.total_vram_used_bytes = p.kv_cache_vram_bytes + p.workspace_vram_bytes + p.drafter_vram_bytes +
+                            p.pinned_head_vram_bytes + p.pinned_attn_vram_bytes +
+                            p.static_ffn_vram_bytes + p.vram_cpu_gate_router_bytes;
+
+  if (total_blocks_all > 0) {
+    p.ffn_vram_ratio = static_cast<double>(vram_blks_sum) / total_blocks_all;
+    p.ffn_dma_ratio = static_cast<double>(dma_blks_sum) / total_blocks_all;
+    p.ffn_cpu_ratio = static_cast<double>(cpu_blks_sum) / total_blocks_all;
+  }
+
+  // 5. Roofline timing with Zero-Copy Spin-Doorbell (2.6 us RTT!) + Dual-NUMA `vpmaddubsw` + PCIe Full-Step Overlap:
+  const uint64_t active_kv_bytes = std::min<uint64_t>(p.kv_cache_vram_bytes, 256ull * 1024 * 1024);
+  const uint64_t gpu_bytes_read = p.pinned_head_vram_bytes + p.pinned_attn_vram_bytes +
+                                  p.static_ffn_vram_bytes + p.vram_cpu_gate_router_bytes +
+                                  p.host_pinned_dma_bytes + active_kv_bytes;
+  p.est_gpu_compute_ms = (static_cast<double>(gpu_bytes_read) / 1e9) / std::max(10.0, hw.gddr_bw_gbs) * 1000.0;
+  p.est_pcie_dma_ms = (p.host_pinned_dma_bytes > 0 && bw_dma > 0.1)
+                          ? ((static_cast<double>(p.host_pinned_dma_bytes) / 1e9) / bw_dma * 1000.0)
+                          : 0.0;
+  const double cpu_phys_bw = hw.cpu_avx2_bw_gbs * m_cpu_eff;
+  p.est_cpu_avx2_ms = (p.host_avx2_active_bytes > 0 && cpu_phys_bw > 0.1)
+                          ? ((static_cast<double>(p.host_avx2_active_bytes) * unpack_ratio / 1e9) / cpu_phys_bw * 1000.0)
+                          : 0.0;
+
+  const double attn_head_ms = (static_cast<double>(p.pinned_head_vram_bytes + p.pinned_attn_vram_bytes + active_kv_bytes) / 1e9) /
+                              std::max(10.0, hw.gddr_bw_gbs) * 1000.0;
+  const double gpu_ffn_ms = std::max(0.0, p.est_gpu_compute_ms - attn_head_ms);
+  // Zero-copy spin-doorbell (`2.6 us` measured on 2970WX + RTX 3060!) * 60 layers = only `0.16 ms` total sync overhead!
+  const double sync_overhead_ms = (p.host_avx2_active_bytes > 0) ? (m.n_layer * 0.004) : 0.15;
+
+  p.est_ar_step_ms = std::max(attn_head_ms + std::max(gpu_ffn_ms, p.est_cpu_avx2_ms), p.est_pcie_dma_ms) + sync_overhead_ms;
+  p.est_ar_tok_s = 1000.0 / std::max(0.1, p.est_ar_step_ms);
+
+  p.est_draft_ms = (p.drafter_vram_bytes > 0)
+                       ? ((static_cast<double>(p.drafter_vram_bytes) / 1e9) / std::max(50.0, hw.gddr_bw_gbs) * 1000.0 * 3.0 + 0.8)
+                       : 0.20;
+  const double verify_compute_ms = attn_head_ms * 1.05 + std::max(gpu_ffn_ms * 1.04, p.est_cpu_avx2_ms);
+  p.est_verify_step_ms = std::max(p.est_draft_ms + verify_compute_ms, p.est_pcie_dma_ms) + sync_overhead_ms;
+
+  p.est_spec_prose_tok_s = 4.5 * 1000.0 / std::max(0.2, p.est_verify_step_ms);
+  p.est_spec_code_tok_s = 8.5 * 1000.0 / std::max(0.2, p.est_verify_step_ms);
+
+  const uint64_t prefill_h2d_bytes = p.host_pinned_dma_bytes + p.host_avx2_ram_bytes;
+  const double pf_chunks_4k = 4096.0 / 512.0;
+  const double prefill_h2d_s = (prefill_h2d_bytes > 0)
+                                   ? (pf_chunks_4k * (static_cast<double>(prefill_h2d_bytes) / 1e9) /
+                                      std::max(1.0, hw.pcie_h2d_bw_gbs))
+                                   : 0.0;
+  double eff_tc_tops = std::max(40.0, hw.gddr_bw_gbs * 0.125);
+  if (hw.cc_major == 7 && hw.cc_minor == 0) {
+    eff_tc_tops = 102.0;  // Volta GV100 (Tesla V100): 125 TFLOPS HMMA.884 FP16->FP32 peak (~102 TFLOPS sustained + strip unpack)
+  } else if (hw.cc_major == 7) {
+    eff_tc_tops = 52.0;   // Turing TU104 (Tesla T4): 65 TFLOPS FP16 Tensor Core peak
+  }
+  const double prefill_4k_ops = 2.0 * static_cast<double>(m.total_params()) * 4096.0;
+  const double prefill_compute_s = prefill_4k_ops / (eff_tc_tops * 1e12) + 0.12;
+  p.est_prefill_tok_s = 4096.0 / (std::max(prefill_compute_s, prefill_h2d_s) + 0.02);
+
+  return p;
+}
+
+std::string format_split_plan(const model::DenseModelSpec& m, const SplitPlan& p) {
+  auto gib = [](uint64_t b) { return static_cast<double>(b) / 1073741824.0; };
+  auto mib = [](uint64_t b) { return static_cast<double>(b) / 1048576.0; };
+
+  std::string numa_str = "all";
+  if (!p.hw.active_numa_nodes.empty()) {
+    numa_str = "";
+    for (size_t i = 0; i < p.hw.active_numa_nodes.size(); ++i) {
+      if (i > 0) numa_str += ",";
+      numa_str += std::to_string(p.hw.active_numa_nodes[i]);
+    }
+  }
+
+  std::string out;
+  out += std::format("================================================================================\n");
+  out += std::format(" VoltaXceed-Dense v0.1 (`vxd`) sm_70 / sm_86 Full-VRAM & 3-Way Hybrid Plan\n");
+  out += std::format("================================================================================\n");
+  out += std::format(" Model          : {} ({}, {}, {:.2f}B params, {} layers)\n",
+                     m.name, model::family_name(m.family), model::act_name(m.act),
+                     m.total_params() / 1e9, m.n_layer);
+  out += std::format(" Attention Topo : {} Local SWA + {} Global ({} K==V unified) | Tied Head: {}\n",
+                     m.count_sliding_layers(), m.count_global_layers(), m.count_k_eq_v_layers(),
+                     m.tied_lm_head ? "yes" : "no");
+  out += std::format(" Weight Recipe  : Attn={} | LocalFFN={} | GlobalFFN={} | Eff={:.2f} bpw ({:.2f} GiB)\n",
+                     vx::ggml_type_name(m.attn_type), vx::ggml_type_name(m.ffn_type),
+                     vx::ggml_type_name(m.global_ffn_type), m.effective_bpw(), gib(m.total_model_bytes()));
+  out += std::format(" Target GPU     : {} | Usable {:.2f} / {:.2f} GiB ({})\n",
+                     p.hw.gpu_name, gib(p.usable_vram_budget), gib(p.hw.vram_total_bytes),
+                     p.hw.is_wddm ? "WDDM Guard" : "Linux TCC/HBM2");
+  out += std::format(" Bandwidths     : HBM/GDDR {:.1f} GB/s | PCIe H2D {:.2f} GB/s | NUMA[{}] INT8-AVX2 {:.1f} GB/s ({} cores)\n",
+                     p.hw.gddr_bw_gbs, p.hw.pcie_h2d_bw_gbs, numa_str, p.hw.cpu_avx2_bw_gbs, p.hw.cpu_workers);
+  out += std::format("--------------------------------------------------------------------------------\n");
+  out += std::format(" VRAM Allocation Ledger ({:.2f} / {:.2f} GiB used):\n",
+                     gib(p.total_vram_used_bytes), gib(p.usable_vram_budget));
+  out += std::format("   - {} KV Cache (ctx={}) : {:6.1f} MiB  [Saved {:.2f} GiB vs naive {:.2f} GiB FP16 KV!]\n",
+                     p.opts.kv_fp8_or_q8 ? "INT8" : "FP16", p.opts.max_context, mib(p.kv_cache_vram_bytes),
+                     gib(p.naive_kv_cache_bytes > p.kv_cache_vram_bytes ? p.naive_kv_cache_bytes - p.kv_cache_vram_bytes : 0),
+                     gib(p.naive_kv_cache_bytes));
+  out += std::format("   - Workspace + PingPong   : {:6.1f} MiB  (Exact 2-layer DMA ring: {:.1f} MiB)\n",
+                     mib(p.workspace_vram_bytes), mib(p.dma_pingpong_vram_bytes));
+  out += std::format("   - VRAM Drafter (M={:2d})    : {:6.1f} MiB\n",
+                     p.opts.spec_window_m, mib(p.drafter_vram_bytes));
+  out += std::format("   - Pinned Head + Norms    : {:6.2f} GiB\n", gib(p.pinned_head_vram_bytes));
+  out += std::format("   - Pinned Attention       : {:6.2f} GiB  ({}/{} layers 100% in VRAM)\n",
+                     gib(p.pinned_attn_vram_bytes), p.attn_layers_in_vram, m.n_layer);
+  out += std::format("   - Static VRAM FFN        : {:6.2f} GiB  ({:5.1f}% of FFN 128-blocks)\n",
+                     gib(p.static_ffn_vram_bytes), p.ffn_vram_ratio * 100.0);
+  if (p.vram_cpu_gate_router_bytes > 0) {
+    out += std::format("   - VRAM GeGLU Gate Router : {:6.2f} GiB  (Routes CPU FFN -> skips {:.0f}% cold channels!)\n",
+                       gib(p.vram_cpu_gate_router_bytes), p.opts.cpu_geglu_skip_ratio * 100.0);
+  }
+  out += std::format(" Host Memory-Controller NUMA RAM Ledger:\n");
+  out += std::format("   - Async PCIe DMA FFN     : {:6.2f} GiB  ({:5.1f}% of FFN 128-blocks -> Stream 1 H2D)\n",
+                     gib(p.host_pinned_dma_bytes), p.ffn_dma_ratio * 100.0);
+  out += std::format("   - Dual-NUMA INT8-AVX2    : {:6.2f} GiB  ({:5.1f}% of FFN -> Active read {:.2f} GiB/step!)\n",
+                     gib(p.host_avx2_ram_bytes), p.ffn_cpu_ratio * 100.0, gib(p.host_avx2_active_bytes));
+  if (p.host_embd_ple_bytes > 0) {
+    out += std::format("   - Host TokenEmbd / PLE   : {:6.2f} GiB  (O(1) row gather)\n", gib(p.host_embd_ple_bytes));
+  }
+  out += std::format("--------------------------------------------------------------------------------\n");
+  out += std::format(" Roofline Timing & Throughput Projection:\n");
+  out += std::format("   - Step Overlap           : GPU {:.1f} ms || PCIe DMA {:.1f} ms || CPU AVX2 {:.1f} ms (+Draft {:.1f} ms)\n",
+                     p.est_gpu_compute_ms, p.est_pcie_dma_ms, p.est_cpu_avx2_ms, p.est_draft_ms);
+  out += std::format("   - Pure AR Decode (M=1)   : {:6.1f} tok/s  ({:.1f} ms/tok)\n",
+                     p.est_ar_tok_s, p.est_ar_step_ms);
+  out += std::format("   - SpecDecode Prose       : {:6.1f} tok/s  (E[tau] = 4.5, M = {})\n",
+                     p.est_spec_prose_tok_s, p.opts.spec_window_m);
+  out += std::format("   - SpecDecode Code/JSON   : {:6.1f} tok/s  (E[tau] = 8.5, M = {})\n",
+                     p.est_spec_code_tok_s, p.opts.spec_window_m);
+  out += std::format("   - Pure Prefill (4K)      : {:6.0f} tok/s  ({})\n",
+                     p.est_prefill_tok_s,
+                     (p.hw.cc_major == 7) ? "Volta sm_70 FP16 WMMA Tensor Core" : "Double-Buffered H2D + Tensor Core");
+  out += std::format("================================================================================\n");
+  return out;
+}
+
+}  // namespace axd::plan

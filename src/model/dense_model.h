@@ -1,0 +1,165 @@
+#pragma once
+// Universal Multi-Family Dense Model Specification & GGUF Binder for VoltaXceed-Dense (`vxd` v0.1).
+//
+// First-class architectures:
+//   1. Meta `MuseGlimmerForConditionalGeneration` (`Muse-Glimmer-1.5-30B`, `27.85B` Dense Text Decoder):
+//      - 52 layers: 39 Sliding-Window (`W=2048`, NeoX RoPE `theta=500000`) + 13 Full Global `NoPE` (`l % 4 == 3`)
+//      - 16:1 GQA (`32 Q / 2 KV`, `head_dim=128`), sigmoid-gated attention (`attn_out * sigmoid(gate_proj(x_norm))`),
+//        weightless QK-Norm with `qk_scale_factor = 3.87`, weightless `embed_norm` (`eps=1e-5`),
+//        4 Centered RMSNorms per layer (`rms_eps=1e-5`, `post_rms_eps=1e-8`), uncentered final RMSNorm,
+//        SwiGLU FFN (`H=6656`, `FFN=19968`), `output_multiplier = 0.196116135` + `final_logit_softcap = 20.0`.
+//   2. Google `Gemma4ForConditionalGeneration` (`gemma-4-31B-it` / `12B` / `E2B`):
+//      - 5 Local SWA + 1 Global Unified `K == V` (`p-RoPE p=0.25`), `v_norm`, 4-Norm, `layer_scalar`, GeGLU.
+//   3. Qwen 2.5 / 3 / 3.5 Dense, Llama 3 / 4 Dense, Mistral Dense.
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "core/ggml_types.h"
+#include "gguf/gguf.h"
+
+namespace axd::model {
+
+enum class Family : uint8_t {
+  Gemma4 = 0,
+  Gemma3 = 1,
+  Gemma2 = 2,
+  Llama = 3,
+  Qwen = 4,
+  Mistral = 5,
+  GenericDense = 6,
+  MuseGlimmer = 7,
+};
+
+enum class ActKind : uint8_t {
+  GeGLU = 0,   // GELU_tanh(gate) * up  (Gemma 2 / 3 / 4)
+  SwiGLU = 1,  // SiLU(gate) * up       (Muse Glimmer / Llama / Qwen / Mistral)
+};
+
+struct LayerSpec {
+  int layer_idx = 0;
+  bool is_sliding = false;
+  int sliding_window = 0;     // > 0 for Local SWA circular ring buffer (e.g. 2048 on Muse Glimmer, 1024 on Gemma 4)
+  bool k_eq_v = false;        // true on Gemma 4 Global layers (no separate V projection)
+  int n_head = 32;
+  int n_head_kv = 8;
+  int head_dim = 128;
+  int rope_dim = 128;         // 0 for NoPE (Muse Glimmer Global layers l % 4 == 3!)
+  bool rope_proportional = false;
+  float rope_base = 10000.0f;
+  float rope_freq_scale = 1.0f;
+  float attn_scale = 0.0f;
+  float attn_softcap = 0.0f;
+  float qk_scale_factor = 1.0f;  // 3.87f on Muse Glimmer weightless Q-Norm
+  int n_ff = 0;
+  uint32_t layer_attn_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T4);
+  uint32_t layer_ffn_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T3P5);
+  bool has_qkv_bias = false;
+  bool has_attn_gate = false; // true on Muse Glimmer (`attn_out *= sigmoid(gate_proj(x_norm))` before `o_proj`)
+  bool has_qk_norm = false;
+  bool has_v_norm = false;
+  bool has_post_attn_norm = false;
+  bool has_post_ffn_norm = false;
+  bool has_layer_scalar = false;
+
+  int q_dim() const { return n_head * head_dim; }
+  int kv_dim() const { return n_head_kv * head_dim; }
+};
+
+struct LayerTensors {
+  const vx::gguf::TensorInfo* attn_norm = nullptr;
+  const vx::gguf::TensorInfo* wq = nullptr;
+  const vx::gguf::TensorInfo* wk = nullptr;
+  const vx::gguf::TensorInfo* wv = nullptr;
+  const vx::gguf::TensorInfo* wgate = nullptr;  // Muse Glimmer `blk.L.attn_gate.weight` (`[n_embd, q_dim]`)
+  const vx::gguf::TensorInfo* wo = nullptr;
+  const vx::gguf::TensorInfo* bq = nullptr;
+  const vx::gguf::TensorInfo* bk = nullptr;
+  const vx::gguf::TensorInfo* bv = nullptr;
+  const vx::gguf::TensorInfo* q_norm = nullptr;
+  const vx::gguf::TensorInfo* k_norm = nullptr;
+  const vx::gguf::TensorInfo* post_attn_norm = nullptr;
+  const vx::gguf::TensorInfo* ffn_norm = nullptr;
+  const vx::gguf::TensorInfo* ffn_gate = nullptr;
+  const vx::gguf::TensorInfo* ffn_up = nullptr;
+  const vx::gguf::TensorInfo* ffn_down = nullptr;
+  const vx::gguf::TensorInfo* post_ffn_norm = nullptr;
+  const vx::gguf::TensorInfo* layer_scalar = nullptr;
+  const vx::gguf::TensorInfo* ple_proj = nullptr;
+};
+
+struct DenseModelSpec {
+  std::string name;
+  std::string arch_str;
+  Family family = Family::MuseGlimmer;
+  ActKind act = ActKind::SwiGLU;
+
+  int n_layer = 0;
+  int n_embd = 0;
+  int n_vocab = 0;
+  int ctx_train = 32768;
+  float rms_eps = 1e-5f;
+  float post_rms_eps = 0.0f;       // > 0 overrides rms_eps on post_attn_norm & post_ffn_norm (1e-8 on Muse Glimmer!)
+  bool norm_add_unit_offset = false;
+  bool has_embed_norm = false;     // Weightless RMSNorm on input token embedding (`MuseGlimmerTextNormedEmbedding`)
+  bool rope_neox = true;
+  float embd_scale = 1.0f;
+  float output_multiplier = 1.0f;  // 0.196116135f on Muse Glimmer (applied before final_logit_softcap = 20.0f)
+  float final_logit_softcap = 0.0f;
+  bool tied_lm_head = false;
+  int ple_dim = 0;
+
+  uint32_t embd_type = static_cast<uint32_t>(vx::GgmlType::F16);
+  uint32_t head_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T4);
+  uint32_t attn_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T4);
+  uint32_t ffn_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T3P5);
+  uint32_t global_ffn_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T3P5);
+
+  std::vector<LayerSpec> layers;
+
+  uint64_t bytes_embd = 0;
+  uint64_t bytes_head = 0;
+  uint64_t bytes_norms = 0;
+  uint64_t bytes_ple_ram = 0;
+  uint64_t bytes_attn_total = 0;
+  uint64_t bytes_ffn_total = 0;
+  std::vector<uint64_t> layer_attn_bytes;
+  std::vector<uint64_t> layer_ffn_bytes;
+
+  float effective_post_rms_eps() const { return (post_rms_eps > 0.0f) ? post_rms_eps : rms_eps; }
+  uint64_t total_params() const;
+  uint64_t total_model_bytes() const {
+    return bytes_embd + bytes_head + bytes_norms + bytes_ple_ram + bytes_attn_total + bytes_ffn_total;
+  }
+  double effective_bpw() const {
+    const uint64_t p = total_params();
+    return p > 0 ? (static_cast<double>(total_model_bytes()) * 8.0 / static_cast<double>(p)) : 0.0;
+  }
+  int count_sliding_layers() const;
+  int count_global_layers() const;
+  int count_k_eq_v_layers() const;
+};
+
+struct BoundDenseModel {
+  DenseModelSpec spec;
+  const vx::gguf::TensorInfo* token_embd = nullptr;
+  const vx::gguf::TensorInfo* output_norm = nullptr;
+  const vx::gguf::TensorInfo* output_head = nullptr;
+  const vx::gguf::TensorInfo* ple_table = nullptr;
+  std::vector<LayerTensors> layers;
+  std::vector<std::string> notes;
+};
+
+const char* family_name(Family f);
+const char* act_name(ActKind a);
+
+BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf);
+
+DenseModelSpec make_preset_spec(std::string_view preset_name,
+                                uint32_t attn_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T4),
+                                uint32_t local_ffn_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T3P5),
+                                uint32_t head_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T4),
+                                uint32_t global_ffn_type = 0);
+
+}  // namespace axd::model
