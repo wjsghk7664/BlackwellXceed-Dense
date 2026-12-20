@@ -2600,47 +2600,6 @@ inline void dispatch_fitq_linear_typed(cudaStream_t stream, const uint8_t* d_w, 
       k_fitq_dp4a_gemv_sm86<FTYPE, 1><<<grid, 256, 0, stream>>>(d_w, rb, N, K, xq_sub, 1, sub_segs, accumulate, is_sp);
     } else if (mn <= 4) {
       k_fitq_dp4a_gemv_sm86<FTYPE, 4><<<grid, 256, 0, stream>>>(d_w, rb, N, K, xq_sub, mn, sub_segs, accumulate, is_sp);
-    } else if (current_device_cc_major() >= 8) {
-      // Native Ampere / Ada / Hopper / Blackwell `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32`:
-      if (mn <= 8) {
-        if (S <= 1) {
-          if (aligned8) {
-            vtq_gpu::k_vtq_qp_tc_sm120<VTYPE, OutSeg4, 1, false, true><<<n_tiles_64, 128, 0, stream>>>(
-                d_w_qp, N, K, x_sub, mn, sub_segs, accumulate, 1, nullptr, nullptr);
-          } else {
-            vtq_gpu::k_vtq_qp_tc_sm120<VTYPE, OutSeg4, 1, false, false><<<n_tiles_64, 128, 0, stream>>>(
-                d_w_qp, N, K, x_sub, mn, sub_segs, accumulate, 1, nullptr, nullptr);
-          }
-        } else {
-          const dim3 grid(static_cast<unsigned>(n_tiles_64), static_cast<unsigned>(S));
-          if (aligned8) {
-            vtq_gpu::k_vtq_qp_tc_sm120<VTYPE, OutSeg4, 1, true, true><<<grid, 128, 0, stream>>>(
-                d_w_qp, N, K, x_sub, mn, sub_segs, accumulate, S, d_ws, d_cnt);
-          } else {
-            vtq_gpu::k_vtq_qp_tc_sm120<VTYPE, OutSeg4, 1, true, false><<<grid, 128, 0, stream>>>(
-                d_w_qp, N, K, x_sub, mn, sub_segs, accumulate, S, d_ws, d_cnt);
-          }
-        }
-      } else {
-        if (S <= 1) {
-          if (aligned8) {
-            vtq_gpu::k_vtq_qp_tc_sm120<VTYPE, OutSeg4, 2, false, true><<<n_tiles_64, 128, 0, stream>>>(
-                d_w_qp, N, K, x_sub, mn, sub_segs, accumulate, 1, nullptr, nullptr);
-          } else {
-            vtq_gpu::k_vtq_qp_tc_sm120<VTYPE, OutSeg4, 2, false, false><<<n_tiles_64, 128, 0, stream>>>(
-                d_w_qp, N, K, x_sub, mn, sub_segs, accumulate, 1, nullptr, nullptr);
-          }
-        } else {
-          const dim3 grid(static_cast<unsigned>(n_tiles_64), static_cast<unsigned>(S));
-          if (aligned8) {
-            vtq_gpu::k_vtq_qp_tc_sm120<VTYPE, OutSeg4, 2, true, true><<<grid, 128, 0, stream>>>(
-                d_w_qp, N, K, x_sub, mn, sub_segs, accumulate, S, d_ws, d_cnt);
-          } else {
-            vtq_gpu::k_vtq_qp_tc_sm120<VTYPE, OutSeg4, 2, true, false><<<grid, 128, 0, stream>>>(
-                d_w_qp, N, K, x_sub, mn, sub_segs, accumulate, S, d_ws, d_cnt);
-          }
-        }
-      }
     } else if (mn <= 8) {
       k_fitq_dp4a_gemv_sm86<FTYPE, 8><<<grid, 256, 0, stream>>>(d_w, rb, N, K, xq_sub, mn, sub_segs, accumulate, is_sp);
     } else {
