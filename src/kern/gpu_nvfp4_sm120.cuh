@@ -19,8 +19,10 @@
 // Copyright 2026 BlackwellXceed-Dense Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#if defined(__CUDACC__)
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <cstddef>

@@ -261,7 +261,7 @@ RawDenseWeights make_synthetic_gemma4_fitq(int n_layer, int n_embd, int n_ff, in
     ls.attn_scale = 1.0f;
     ls.n_ff = n_ff;
     ls.layer_attn_type = fitq_type;
-    ls.layer_ffn_type = eff_ffn_type;
+    ls.layer_ffn_type = fitq_type;
     ls.has_qk_norm = true;
     ls.has_post_attn_norm = true;
     ls.has_post_ffn_norm = true;

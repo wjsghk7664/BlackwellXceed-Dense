@@ -63,6 +63,7 @@ uint32_t parse_type_name(std::string_view s) {
   vx::fail("Unknown quantization type '{}' (expected NVFP4, MXFP4, MXFP8, VTQ_T2..T5, FITQ_T2..T5, Q8_0, F16, BF16)", s);
 }
 
+#if defined(AXD_HAVE_CUDA)
 struct LoadedPrompt {
   std::string label;
   std::string text;
@@ -140,6 +141,7 @@ LoadedPrompt load_prompt_case(const std::string& path) {
   lp.text = std::move(out);
   return lp;
 }
+#endif
 
 void print_usage() {
   std::printf(
