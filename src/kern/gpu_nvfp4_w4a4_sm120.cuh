@@ -23,6 +23,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <type_traits>
@@ -1592,9 +1593,35 @@ inline HwAdaptiveW4A4Caps query_hw_adaptive_w4a4_caps() {
   return cached;
 }
 
+inline int select_w4a4_group_m(const HwAdaptiveW4A4Caps& hw, int M, int K, bool two_term, bool use_large) {
+  const int bm = use_large ? 128 : (two_term ? 64 : 128);
+  const int bn = use_large ? (two_term ? 128 : 256) : 128;
+  const int tok_tiles = std::max(1, (M + bm - 1) / bm);
+
+  if (hw.gm_override > 0) {
+    return std::clamp(hw.gm_override, 1, tok_tiles);
+  }
+
+  // L2-Aware 2D Swizzle `group_m`:
+  // Active L2 working set ~= `group_m * BM * A_bytes + ceil(active_ctas / group_m) * BN * B_bytes`.
+  // Auto-scales to every Blackwell SKU's SM count & L2 cache (5060/5060 Ti 32 MiB -> 5090 96 MiB -> PRO 6000 128 MiB).
+  const int active_ctas = use_large ? hw.sms : (hw.sms * 2);
+  const double a_tile_b = static_cast<double>(bm) * static_cast<double>(K) * (two_term ? 1.125 : 0.5625);
+  const double b_tile_b = static_cast<double>(bn) * static_cast<double>(K) * 0.5625;
+  const double l2_budget = std::max(16.0 * 1024.0 * 1024.0, 0.55 * static_cast<double>(hw.l2_bytes));
+  const int ideal_gm = static_cast<int>(std::lround(std::sqrt(
+      static_cast<double>(active_ctas) * b_tile_b / std::max(1.0, a_tile_b))));
+  const int max_a_gm = std::max(4, static_cast<int>((0.35 * l2_budget) / std::max(1.0, a_tile_b)));
+  const int cap_gm = std::min({16, tok_tiles, max_a_gm});
+  return std::clamp(ideal_gm, std::min(4, tok_tiles), std::max(1, cap_gm));
+}
+
 struct W4A4DispatchPlan {
   bool use_large = false;
   int group_m = 8;
+  int gm_large = 8;
+  int gm_compact = 8;
+  bool can_autotune = false;
 };
 
 inline W4A4DispatchPlan select_w4a4_dispatch_plan(int M, int N, int K, bool two_term) {
@@ -1609,12 +1636,14 @@ inline W4A4DispatchPlan select_w4a4_dispatch_plan(int M, int N, int K, bool two_
                               : static_cast<int>(sizeof(Nvfp4W4A4SmemLarge1T));
   const bool hw_can_large = (hw.max_smem_optin >= smem_l);
 
+  p.gm_large = select_w4a4_group_m(hw, M, K, two_term, true);
+  p.gm_compact = select_w4a4_group_m(hw, M, K, two_term, false);
+
   if (hw.tile_override == 1) {
     p.use_large = hw_can_large;
   } else if (hw.tile_override == 2) {
     p.use_large = false;
   } else if (hw_can_large && M >= 96 && N >= bn_l) {
-    // Compare tail-wave quantization efficiency weighted by the Large 3-stage ring's measured ~1.30x throughput advantage:
     const int ctas_l = ((M + bm_l - 1) / bm_l) * ((N + bn_l - 1) / bn_l);
     const int ctas_s = ((M + bm_s - 1) / bm_s) * ((N + bn_s - 1) / bn_s);
     const int slots_l = std::max(1, hw.sms);
@@ -1623,32 +1652,11 @@ inline W4A4DispatchPlan select_w4a4_dispatch_plan(int M, int N, int K, bool two_
     const float waves_s = static_cast<float>((ctas_s + slots_s - 1) / slots_s);
     const float eff_l = static_cast<float>(ctas_l) / (waves_l * static_cast<float>(slots_l));
     const float eff_s = static_cast<float>(ctas_s) / (waves_s * static_cast<float>(slots_s));
-    const float gain = two_term ? 1.24f : 1.32f;
-    p.use_large = (ctas_l >= slots_l) && (eff_l * gain >= eff_s);
+    p.use_large = (ctas_l >= slots_l) && (eff_l * 1.05f >= eff_s);
+    p.can_autotune = (M >= 128) && (ctas_l >= slots_l);
   }
 
-  const int bm = p.use_large ? bm_l : bm_s;
-  const int bn = p.use_large ? bn_l : bn_s;
-  const int tok_tiles = std::max(1, (M + bm - 1) / bm);
-
-  if (hw.gm_override > 0) {
-    p.group_m = std::clamp(hw.gm_override, 1, tok_tiles);
-    return p;
-  }
-
-  // L2-Aware 2D Swizzle `group_m`:
-  // Active L2 working set ~= `group_m * BM * A_bytes_per_row + ceil(active_ctas / group_m) * BN * B_bytes_per_row`.
-  // Pick the `group_m` in `[4, min(16, tok_tiles)]` minimizing working-set pressure relative to `0.55 * hw.l2_bytes`!
-  const int active_ctas = p.use_large ? hw.sms : (hw.sms * 2);
-  const double a_tile_b = static_cast<double>(bm) * static_cast<double>(K) * (two_term ? 1.125 : 0.5625);
-  const double b_tile_b = static_cast<double>(bn) * static_cast<double>(K) * 0.5625;
-  const double l2_budget = std::max(16.0 * 1024.0 * 1024.0, 0.55 * static_cast<double>(hw.l2_bytes));
-  int ideal_gm = static_cast<int>(std::lround(std::sqrt(
-      static_cast<double>(active_ctas) * b_tile_b / std::max(1.0, a_tile_b))));
-  // Keep A-strip comfortably inside 35% of L2 budget so B-tiles don't thrash on smaller L2 GPUs (e.g. 5060/5060 Ti 32 MiB):
-  const int max_a_gm = std::max(4, static_cast<int>((0.35 * l2_budget) / std::max(1.0, a_tile_b)));
-  const int cap_gm = std::min({16, tok_tiles, max_a_gm});
-  p.group_m = std::clamp(ideal_gm, std::min(4, tok_tiles), std::max(1, cap_gm));
+  p.group_m = p.use_large ? p.gm_large : p.gm_compact;
   return p;
 }
 
@@ -1799,6 +1807,24 @@ inline bool launch_nvfp4_w4a4_gemm_sm120(
   const auto bufs = slice_act_scratch(d_scratch, M, K, two_term);
   const W4A4DispatchPlan plan = select_w4a4_dispatch_plan(M, N, K, two_term);
 
+  // One-time empirical per-SKU micro-autotuner (~2-4 ms once on Layer 0):
+  // Directly times Compact 2-CTA/SM (`128x128` / `64x128` S=2) vs Large 1-CTA/SM (`128x256` / `128x128` S=3 512t)
+  // on the user's actual Blackwell GPU (5060 / 5060 Ti / 5070 / 5080 / 5090 / PRO 6000) and caches the winner!
+  static int8_t autotune_cache[8][2][2][2][2] = {};  // [dev&7][two_term][big_m][wide_n][deep_k]: 0=untuned, 1=large, 2=compact
+  int cur_dev = 0;
+  (void)cudaGetDevice(&cur_dev);
+  const int dev_slot = cur_dev & 7;
+  const int big_m = (M >= 1024) ? 1 : 0;
+  const int wide_n = (N >= 16384) ? 1 : 0;
+  const int deep_k = (K >= 12288) ? 1 : 0;
+  const int t_slot = two_term ? 1 : 0;
+  int8_t& cached_choice = autotune_cache[dev_slot][t_slot][big_m][wide_n][deep_k];
+
+  auto stream_not_capturing = [&](cudaStream_t st) -> bool {
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    return (cudaStreamGetCaptureInfo(st, &cap, nullptr) == cudaSuccess) && (cap == cudaStreamCaptureStatusNone);
+  };
+
   if (two_term) {
     if (!pre_quantized) {
       if (d_x_f16) {
@@ -1809,40 +1835,72 @@ inline bool launch_nvfp4_w4a4_gemm_sm120(
             d_x_f32, ldx_f32, M, K, bufs.a_scale2, bufs.a1_codes, bufs.a1_scales, bufs.a2_codes, bufs.a2_scales);
       }
     }
-    bool run_large = plan.use_large;
-    if (run_large) {
-      static int large_2t_ready = 0;  // 0=uninit, 1=ok, -1=fallback
-      if (large_2t_ready == 0) {
-        constexpr int kSmem = static_cast<int>(sizeof(Nvfp4W4A4SmemLarge2T));
-        const cudaError_t e1 = cudaFuncSetAttribute(
-            k_nvfp4_w4a4_gemm_2t_128x128_s3_sm120<OutSegT>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem);
-        (void)cudaFuncSetAttribute(
-            k_nvfp4_w4a4_gemm_2t_128x128_s3_sm120<OutSegT>,
-            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        if (e1 == cudaSuccess) {
-          large_2t_ready = 1;
-        } else {
-          (void)cudaGetLastError();
-          large_2t_ready = -1;
-        }
+    static int large_2t_ready = 0;  // 0=uninit, 1=ok, -1=fallback
+    if (large_2t_ready == 0 && (plan.use_large || plan.can_autotune)) {
+      constexpr int kSmem = static_cast<int>(sizeof(Nvfp4W4A4SmemLarge2T));
+      const cudaError_t e1 = cudaFuncSetAttribute(
+          k_nvfp4_w4a4_gemm_2t_128x128_s3_sm120<OutSegT>,
+          cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem);
+      (void)cudaFuncSetAttribute(
+          k_nvfp4_w4a4_gemm_2t_128x128_s3_sm120<OutSegT>,
+          cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      if (e1 == cudaSuccess) {
+        large_2t_ready = 1;
+      } else {
+        (void)cudaGetLastError();
+        large_2t_ready = -1;
       }
-      run_large = (large_2t_ready == 1);
     }
-    if (run_large) {
+    auto run_2t_large = [&]() {
       const int tok_tiles = (M + Nvfp4W4A4SmemLarge2T::kBM - 1) / Nvfp4W4A4SmemLarge2T::kBM;
       const int row_tiles = (N + Nvfp4W4A4SmemLarge2T::kBN - 1) / Nvfp4W4A4SmemLarge2T::kBN;
       k_nvfp4_w4a4_gemm_2t_128x128_s3_sm120<OutSegT>
           <<<static_cast<unsigned>(tok_tiles * row_tiles), 512, sizeof(Nvfp4W4A4SmemLarge2T), stream>>>(
               d_weight_sp, N, K, bufs.a1_codes, bufs.a1_scales, bufs.a2_codes, bufs.a2_scales,
-              bufs.a_scale2, M, bufs.a_scale_stride, plan.group_m, out_segs, accumulate);
-    } else {
+              bufs.a_scale2, M, bufs.a_scale_stride, plan.gm_large, out_segs, accumulate);
+    };
+    auto run_2t_compact = [&]() {
       const int tok_tiles = (M + Nvfp4W4A4Smem<true>::kBM - 1) / Nvfp4W4A4Smem<true>::kBM;
       const int row_tiles = (N + Nvfp4W4A4Smem<true>::kBN - 1) / Nvfp4W4A4Smem<true>::kBN;
       k_nvfp4_w4a4_gemm_sm120<OutSegT, true><<<static_cast<unsigned>(tok_tiles * row_tiles), 256, 0, stream>>>(
           d_weight_sp, N, K, bufs.a1_codes, bufs.a1_scales, bufs.a2_codes, bufs.a2_scales,
-          bufs.a_scale2, M, bufs.a_scale_stride, plan.group_m, out_segs, accumulate);
+          bufs.a_scale2, M, bufs.a_scale_stride, plan.gm_compact, out_segs, accumulate);
+    };
+    if (plan.can_autotune && large_2t_ready == 1 && !accumulate && cached_choice == 0 && stream_not_capturing(stream)) {
+      cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+      if (cudaEventCreate(&ev0) == cudaSuccess && cudaEventCreate(&ev1) == cudaSuccess) {
+        run_2t_compact();
+        (void)cudaEventRecord(ev0, stream);
+        run_2t_compact();
+        (void)cudaEventRecord(ev1, stream);
+        (void)cudaEventSynchronize(ev1);
+        float ms_c = 1e9f;
+        (void)cudaEventElapsedTime(&ms_c, ev0, ev1);
+
+        run_2t_large();
+        (void)cudaEventRecord(ev0, stream);
+        run_2t_large();
+        (void)cudaEventRecord(ev1, stream);
+        (void)cudaEventSynchronize(ev1);
+        float ms_l = 1e9f;
+        (void)cudaEventElapsedTime(&ms_l, ev0, ev1);
+
+        cached_choice = (ms_l < ms_c) ? 1 : 2;
+        if (std::getenv("BXD_W4A4_VERBOSE")) {
+          std::printf("[W4A4-AUTOTUNE] 2T M=%d N=%d K=%d: compact=%.3fms (gm=%d) vs large=%.3fms (gm=%d) -> %s\n",
+                      M, N, K, ms_c, plan.gm_compact, ms_l, plan.gm_large, cached_choice == 1 ? "LARGE" : "COMPACT");
+        }
+        (void)cudaEventDestroy(ev0);
+        (void)cudaEventDestroy(ev1);
+        return true;  // `run_2t_large()` already wrote exact output (since `!accumulate`)!
+      }
+      if (ev0) (void)cudaEventDestroy(ev0);
+      if (ev1) (void)cudaEventDestroy(ev1);
     }
+    const bool run_large = (large_2t_ready == 1) &&
+                           (plan.can_autotune && cached_choice != 0 ? (cached_choice == 1) : plan.use_large);
+    if (run_large) run_2t_large();
+    else run_2t_compact();
   } else {
     if (!pre_quantized) {
       if (d_x_f16) {
@@ -1853,40 +1911,72 @@ inline bool launch_nvfp4_w4a4_gemm_sm120(
             d_x_f32, ldx_f32, M, K, bufs.a_scale2, bufs.a1_codes, bufs.a1_scales, nullptr, nullptr);
       }
     }
-    bool run_large = plan.use_large;
-    if (run_large) {
-      static int large_1t_ready = 0;  // 0=uninit, 1=ok, -1=fallback
-      if (large_1t_ready == 0) {
-        constexpr int kSmem = static_cast<int>(sizeof(Nvfp4W4A4SmemLarge1T));
-        const cudaError_t e1 = cudaFuncSetAttribute(
-            k_nvfp4_w4a4_gemm_1t_128x256_s3_sm120<OutSegT>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem);
-        (void)cudaFuncSetAttribute(
-            k_nvfp4_w4a4_gemm_1t_128x256_s3_sm120<OutSegT>,
-            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        if (e1 == cudaSuccess) {
-          large_1t_ready = 1;
-        } else {
-          (void)cudaGetLastError();
-          large_1t_ready = -1;
-        }
+    static int large_1t_ready = 0;  // 0=uninit, 1=ok, -1=fallback
+    if (large_1t_ready == 0 && (plan.use_large || plan.can_autotune)) {
+      constexpr int kSmem = static_cast<int>(sizeof(Nvfp4W4A4SmemLarge1T));
+      const cudaError_t e1 = cudaFuncSetAttribute(
+          k_nvfp4_w4a4_gemm_1t_128x256_s3_sm120<OutSegT>,
+          cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem);
+      (void)cudaFuncSetAttribute(
+          k_nvfp4_w4a4_gemm_1t_128x256_s3_sm120<OutSegT>,
+          cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      if (e1 == cudaSuccess) {
+        large_1t_ready = 1;
+      } else {
+        (void)cudaGetLastError();
+        large_1t_ready = -1;
       }
-      run_large = (large_1t_ready == 1);
     }
-    if (run_large) {
+    auto run_1t_large = [&]() {
       const int tok_tiles = (M + Nvfp4W4A4SmemLarge1T::kBM - 1) / Nvfp4W4A4SmemLarge1T::kBM;
       const int row_tiles = (N + Nvfp4W4A4SmemLarge1T::kBN - 1) / Nvfp4W4A4SmemLarge1T::kBN;
       k_nvfp4_w4a4_gemm_1t_128x256_s3_sm120<OutSegT>
           <<<static_cast<unsigned>(tok_tiles * row_tiles), 512, sizeof(Nvfp4W4A4SmemLarge1T), stream>>>(
               d_weight_sp, N, K, bufs.a1_codes, bufs.a1_scales,
-              bufs.a_scale2, M, bufs.a_scale_stride, plan.group_m, out_segs, accumulate);
-    } else {
+              bufs.a_scale2, M, bufs.a_scale_stride, plan.gm_large, out_segs, accumulate);
+    };
+    auto run_1t_compact = [&]() {
       const int tok_tiles = (M + Nvfp4W4A4Smem<false>::kBM - 1) / Nvfp4W4A4Smem<false>::kBM;
       const int row_tiles = (N + Nvfp4W4A4Smem<false>::kBN - 1) / Nvfp4W4A4Smem<false>::kBN;
       k_nvfp4_w4a4_gemm_sm120<OutSegT, false><<<static_cast<unsigned>(tok_tiles * row_tiles), 256, 0, stream>>>(
           d_weight_sp, N, K, bufs.a1_codes, bufs.a1_scales, nullptr, nullptr,
-          bufs.a_scale2, M, bufs.a_scale_stride, plan.group_m, out_segs, accumulate);
+          bufs.a_scale2, M, bufs.a_scale_stride, plan.gm_compact, out_segs, accumulate);
+    };
+    if (plan.can_autotune && large_1t_ready == 1 && !accumulate && cached_choice == 0 && stream_not_capturing(stream)) {
+      cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+      if (cudaEventCreate(&ev0) == cudaSuccess && cudaEventCreate(&ev1) == cudaSuccess) {
+        run_1t_compact();
+        (void)cudaEventRecord(ev0, stream);
+        run_1t_compact();
+        (void)cudaEventRecord(ev1, stream);
+        (void)cudaEventSynchronize(ev1);
+        float ms_c = 1e9f;
+        (void)cudaEventElapsedTime(&ms_c, ev0, ev1);
+
+        run_1t_large();
+        (void)cudaEventRecord(ev0, stream);
+        run_1t_large();
+        (void)cudaEventRecord(ev1, stream);
+        (void)cudaEventSynchronize(ev1);
+        float ms_l = 1e9f;
+        (void)cudaEventElapsedTime(&ms_l, ev0, ev1);
+
+        cached_choice = (ms_l < ms_c) ? 1 : 2;
+        if (std::getenv("BXD_W4A4_VERBOSE")) {
+          std::printf("[W4A4-AUTOTUNE] 1T M=%d N=%d K=%d: compact=%.3fms (gm=%d) vs large=%.3fms (gm=%d) -> %s\n",
+                      M, N, K, ms_c, plan.gm_compact, ms_l, plan.gm_large, cached_choice == 1 ? "LARGE" : "COMPACT");
+        }
+        (void)cudaEventDestroy(ev0);
+        (void)cudaEventDestroy(ev1);
+        return true;
+      }
+      if (ev0) (void)cudaEventDestroy(ev0);
+      if (ev1) (void)cudaEventDestroy(ev1);
     }
+    const bool run_large = (large_1t_ready == 1) &&
+                           (plan.can_autotune && cached_choice != 0 ? (cached_choice == 1) : plan.use_large);
+    if (run_large) run_1t_large();
+    else run_1t_compact();
   }
   return true;
 }
