@@ -49,10 +49,10 @@
 | GPU / 프리셋 | 기본 VRAM (`ctx=4K`) | 최대 Full-VRAM 컨텍스트 (`+ DFlash-2`) | 최대 Full-VRAM 컨텍스트 (`Pure AR`, 드래프터 미사용) |
 |---|---:|---:|---:|
 | **RTX 5090 32GB** — 순수 `NVFP4` (`4.50 bpw`) | **`16.05 GiB`** *(+DF2)* / `14.23 GiB` *(AR)* | **`256K`** *(원본 최대 컨텍스트 + 50L 비전 `1.61 GiB` 동시 상주!)* | **`256K`** *(15.90 / 30.67 GiB)* |
-| **16 GB GPU** — `Win16G` (`NVFP4+VTQ`, `3.85 bpw`) | **`13.94 GiB`** *(+DF2 NVFP4)* / `12.11 GiB` *(AR)* | **`4K~6K`** Win (`14.03G` 가드) / **`44K`** Linux (`15.03G`) · DF2 `VTQ_T3` 시 Win **`24K`** | **`256K`** *(13.76 / 14.03 GiB — Win 16GB WDDM에서도 256K 가능!)* |
+| **16 GB GPU** — `Win16G` (`NVFP4+VTQ`, `3.85 bpw`) | **`13.94 GiB`** *(+DF2 NVFP4)* / `12.11 GiB` *(AR)* | **`4K~6K`** Win (`14.03G` 가드) / **`44K`** Linux *(실측 `15.03G`)* · DF2 `VTQ_T3` 시 Win **`20K`** (`13.95 / 14.03G`) | **`256K`** *(13.76 / 14.03 GiB — Win 16GB WDDM에서도 256K 가능!)* |
 | **16 GB GPU (Linux)** — 순수 `NVFP4` (`4.50 bpw`) | `14.23 GiB` *(AR)* | *(Full-VRAM DFlash-2는 `Win16G` 권장)* | **`120K`** *(14.99 / 15.03 GiB)* |
 | **12 GB GPU** — `Win12G` 고품질 (`3.22 bpw`, `VTQ_T3`+`T3P5`) | **`10.06 GiB`** *(AR)* | *(DFlash-2 사용 시 `Win12G-DFlash` 권장)* | **`32K`** *(Win WDDM `10.24 / 10.27G`)* / **`128K`** *(Linux `10.87 / 11.08G`)* |
-| **12 GB GPU** — `Win12G-DFlash` (`2.94 bpw`, `VTQ_T3`/`T2P5`+`T3P5`) | `9.15 GiB` *(AR)* / **`10.57 GiB`** *(+DF2 `VTQ_T3`)* | **`24K`** *(Linux `11.08G` Full-VRAM)* · *(Win 12GB WDDM: 자동 3-Way 하이브리드 ~3~5% 스트리밍)* | **`160K`** *(Win WDDM `10.17 / 10.27G`)* / **`256K`** *(Linux `10.80 / 11.08G`)* |
+| **12 GB GPU** — `Win12G-DFlash` (`2.94 bpw`, `VTQ_T3`/`T2P5`+`T3P5`) | `9.15 GiB` *(AR)* / **`10.57 GiB`** *(+DF2 `VTQ_T3`)* | **`20K`** *(Linux `10.99 / 11.08G` Full-VRAM)* · *(Win 12GB WDDM: 자동 3-Way 하이브리드 ~3~5% 스트리밍)* | **`160K`** *(Win WDDM `10.17 / 10.27G`)* / **`256K`** *(Linux `10.80 / 11.08G`)* |
 
 ---
 

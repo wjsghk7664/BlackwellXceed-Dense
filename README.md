@@ -49,10 +49,10 @@ Consumer 12 GB / 16 GB **`NVFP4+VTQ`** bundles are pre-converted on HuggingFace 
 | GPU / Preset | Base VRAM (`ctx=4K`) | Max Full-VRAM Context (`+ DFlash-2`) | Max Full-VRAM Context (`Pure AR`, no DFlash-2) |
 |---|---:|---:|---:|
 | **RTX 5090 32GB** — Pure `NVFP4` (`4.50 bpw`) | **`16.05 GiB`** *(+DF2)* / `14.23 GiB` *(AR)* | **`256K`** *(Full Native + 50L Vision `1.61 GiB` co-resident!)* | **`256K`** *(15.90 / 30.67 GiB)* |
-| **16 GB GPU** — `Win16G` (`NVFP4+VTQ`, `3.85 bpw`) | **`13.94 GiB`** *(+DF2 NVFP4)* / `12.11 GiB` *(AR)* | **`4K–6K`** Win (`14.03G` guard) / **`44K`** Linux (`15.03G`) · **`24K`** Win w/ DF2 `VTQ_T3` | **`256K`** *(13.76 / 14.03 GiB — fits Win 16GB WDDM!)* |
+| **16 GB GPU** — `Win16G` (`NVFP4+VTQ`, `3.85 bpw`) | **`13.94 GiB`** *(+DF2 NVFP4)* / `12.11 GiB` *(AR)* | **`4K–6K`** Win (`14.03G` guard) / **`44K`** Linux *(live `15.03G`)* · **`20K`** Win w/ DF2 `VTQ_T3` (`13.95 / 14.03G`) | **`256K`** *(13.76 / 14.03 GiB — fits Win 16GB WDDM!)* |
 | **16 GB GPU (Linux)** — Pure `NVFP4` (`4.50 bpw`) | `14.23 GiB` *(AR)* | *(Use `Win16G` for Full-VRAM DFlash-2)* | **`120K`** *(14.99 / 15.03 GiB)* |
 | **12 GB GPU** — `Win12G` High-Q (`3.22 bpw`, `VTQ_T3`+`T3P5`) | **`10.06 GiB`** *(AR)* | *(Use `Win12G-DFlash` for DFlash-2)* | **`32K`** *(Win WDDM `10.24 / 10.27G`)* / **`128K`** *(Linux `10.87 / 11.08G`)* |
-| **12 GB GPU** — `Win12G-DFlash` (`2.94 bpw`, `VTQ_T3`/`T2P5`+`T3P5`) | `9.15 GiB` *(AR)* / **`10.57 GiB`** *(+DF2 `VTQ_T3`)* | **`24K`** *(Linux `11.08G` Full-VRAM)* · *(Win 12GB WDDM: auto 3-Way Hybrid ~3–5% stream)* | **`160K`** *(Win WDDM `10.17 / 10.27G`)* / **`256K`** *(Linux `10.80 / 11.08G`)* |
+| **12 GB GPU** — `Win12G-DFlash` (`2.94 bpw`, `VTQ_T3`/`T2P5`+`T3P5`) | `9.15 GiB` *(AR)* / **`10.57 GiB`** *(+DF2 `VTQ_T3`)* | **`20K`** *(Linux `10.99 / 11.08G` Full-VRAM)* · *(Win 12GB WDDM: auto 3-Way Hybrid ~3–5% stream)* | **`160K`** *(Win WDDM `10.17 / 10.27G`)* / **`256K`** *(Linux `10.80 / 11.08G`)* |
 
 ---
 

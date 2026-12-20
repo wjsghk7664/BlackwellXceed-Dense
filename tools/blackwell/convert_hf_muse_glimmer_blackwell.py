@@ -16,7 +16,7 @@ Consumer Windows WDDM VRAM-Tiered Presets (embed_tokens kept in Host RAM -> 0.00
        * Full-VRAM AR: 32K Win WDDM (10.24 / 10.27 GiB strict guard) / 128K Linux (10.87 / 11.08 GiB)
   4. `--preset win12g-dflash` (2.85 bpw preset / ~2.94 bpw GGUF, ~9.15 GiB AR / ~10.57 GiB +DF2-T3 @4K — RTX 5070 12GB!):
        * embed_tokens: Meta QAT NVFP4 (Host RAM) | lm_head: `VTQ_T3P5` | 52L Attn + 13L Global FFN: `VTQ_T3` | 39L Local FFN: `VTQ_T2P5`
-       * Full-VRAM: 160K Win / 256K Linux (Pure AR), or 24K Linux Full-VRAM (+DFlash-2 VTQ_T3)
+       * Full-VRAM: 160K Win / 256K Linux (Pure AR), or 20K Linux Full-VRAM (+DFlash-2 VTQ_T3, 10.99 / 11.08 GiB)
 
 Copyright 2026 BlackwellXceed-Dense Contributors
 SPDX-License-Identifier: Apache-2.0
