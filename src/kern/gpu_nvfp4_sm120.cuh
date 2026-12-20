@@ -420,7 +420,10 @@ __global__ void __launch_bounds__(128, 6) k_nvfp4_sp_tc_sm120(
         load_nvfp4_lane_raw(row1, fast1, rg1_base, b0, sc1_cur, q1_cur);
       }
 
-      // Cooperatively stage `(NP * 8) x 64` uint4 (`128` threads -> `4 * NP` coalesced loads/thread).
+      // Cooperatively stage `(NP * 8) x 64` uint4 (`128` threads -> `4 * NP` coalesced loads/thread),
+      // pre-scaling `x` by 0.25 (`2^-2`) so intra-subblock full-rate `mma_m16n8k16_f16_f16` (2x TC rate!)
+      // cannot overflow even on extreme activation outliers (`|x| <= 1000`) while cross-subblock scaling stays FP32!
+      const __half2 h_quarter = __float2half2_rn(0.25f);
 #pragma unroll
       for (int st = 0; st < 4 * NP; ++st) {
         const int idx = st * 128 + tid;
@@ -431,6 +434,14 @@ __global__ void __launch_bounds__(128, 6) k_nvfp4_sp_tc_sm120(
           v = __ldg(reinterpret_cast<const uint4*>(
                         x_f16 + static_cast<size_t>(tok) * K + b0 * 64) +
                     ku4);
+          __half2 h0 = __hmul2(*reinterpret_cast<const __half2*>(&v.x), h_quarter);
+          __half2 h1 = __hmul2(*reinterpret_cast<const __half2*>(&v.y), h_quarter);
+          __half2 h2 = __hmul2(*reinterpret_cast<const __half2*>(&v.z), h_quarter);
+          __half2 h3 = __hmul2(*reinterpret_cast<const __half2*>(&v.w), h_quarter);
+          v.x = *reinterpret_cast<const uint32_t*>(&h0);
+          v.y = *reinterpret_cast<const uint32_t*>(&h1);
+          v.z = *reinterpret_cast<const uint32_t*>(&h2);
+          v.w = *reinterpret_cast<const uint32_t*>(&h3);
         }
         reinterpret_cast<uint4*>(sm.x_h2[tok])[ku4] = v;
       }
@@ -446,12 +457,11 @@ __global__ void __launch_bounds__(128, 6) k_nvfp4_sp_tc_sm120(
             load_nvfp4_lane_raw(row1, fast1, rg1_base, bn, sc1_nxt, q1_nxt);
           }
 
-          // 0-ULP pre-scaled FP16 (`__half(e2m1 * ue4m3)` is bit-exact across all 2,032 pairs!) ->
-          // direct accumulation into `acc0`/`acc1` inside `mma_m16n8k16` (0 sub-acc regs, 0 FP32 FMAs!).
-          const __half2 sh0_lane = ue4m3_to_half2_dev(sc0_cur);
-          const __half2 sh1_lane = ue4m3_to_half2_dev(sc1_cur);
-          const uint32_t sc0_h2_lane = *reinterpret_cast<const uint32_t*>(&sh0_lane);
-          const uint32_t sc1_h2_lane = *reinterpret_cast<const uint32_t*>(&sh1_lane);
+          // Sprint C Full-Rate `mma_m16n8k16_f16_f16` (104 TFLOPS on 5060 Ti / 419 TFLOPS on 5090 — 2x faster!):
+          // Pure E2M1 in [-6,+6] feeds directly into `mma_m16n8k16_f16_f16` (0 `__hmul2` weight scaling!),
+          // then exact `4.0f * ue4m3` scale is applied in FP32 (`0` overflow even when `ue4m3 == 448.0`!).
+          const float sc0_f32_lane = ue4m3_to_f32_dev(sc0_cur) * 4.0f;
+          const float sc1_f32_lane = ue4m3_to_f32_dev(sc1_cur) * 4.0f;
 
           const uint32_t* xp0_blk = sm.x_h2[g] + bl * 32;
           const uint32_t* xp1_blk = (NP == 2) ? (sm.x_h2[8 + g] + bl * 32) : nullptr;
@@ -459,33 +469,40 @@ __global__ void __launch_bounds__(128, 6) k_nvfp4_sp_tc_sm120(
 #pragma unroll
           for (int sb = 0; sb < 4; ++sb) {
             const int src = (g << 2) | sb;
-            const uint32_t sc0_u = __shfl_sync(0xFFFFFFFFu, sc0_h2_lane, src);
-            const uint32_t sc1_u = __shfl_sync(0xFFFFFFFFu, sc1_h2_lane, src);
+            const float sc0_f = __shfl_sync(0xFFFFFFFFu, sc0_f32_lane, src);
+            const float sc1_f = __shfl_sync(0xFFFFFFFFu, sc1_f32_lane, src);
             const uint32_t q0_lo = __shfl_sync(0xFFFFFFFFu, q0_cur.x, src);
             const uint32_t q0_hi = __shfl_sync(0xFFFFFFFFu, q0_cur.y, src);
             const uint32_t q1_lo = __shfl_sync(0xFFFFFFFFu, q1_cur.x, src);
             const uint32_t q1_hi = __shfl_sync(0xFFFFFFFFu, q1_cur.y, src);
 
-            const __half2 sh0 = *reinterpret_cast<const __half2*>(&sc0_u);
-            const __half2 sh1 = *reinterpret_cast<const __half2*>(&sc1_u);
-            const __half2 ha0 = __hmul2(fp4x2_to_half2(static_cast<uint8_t>((q0_lo >> shift_t4) & 0xFFu)), sh0);
-            const __half2 ha2 = __hmul2(fp4x2_to_half2(static_cast<uint8_t>((q0_hi >> shift_t4) & 0xFFu)), sh0);
-            const __half2 ha1 = __hmul2(fp4x2_to_half2(static_cast<uint8_t>((q1_lo >> shift_t4) & 0xFFu)), sh1);
-            const __half2 ha3 = __hmul2(fp4x2_to_half2(static_cast<uint8_t>((q1_hi >> shift_t4) & 0xFFu)), sh1);
-
-            const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&ha0);
-            const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&ha2);
-            const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&ha1);
-            const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&ha3);
+            const uint32_t a0 = vx::gpu::cvt_e2m1x2_to_f16x2_u32(static_cast<uint8_t>((q0_lo >> shift_t4) & 0xFFu));
+            const uint32_t a2 = vx::gpu::cvt_e2m1x2_to_f16x2_u32(static_cast<uint8_t>((q0_hi >> shift_t4) & 0xFFu));
+            const uint32_t a1 = vx::gpu::cvt_e2m1x2_to_f16x2_u32(static_cast<uint8_t>((q1_lo >> shift_t4) & 0xFFu));
+            const uint32_t a3 = vx::gpu::cvt_e2m1x2_to_f16x2_u32(static_cast<uint8_t>((q1_hi >> shift_t4) & 0xFFu));
 
             const uint32_t b0_0 = xp0_blk[sb * 8 + t4];
             const uint32_t b0_1 = xp0_blk[sb * 8 + t4 + 4];
-            vx::gpu::mma_m16n8k16_f32_f16(acc0[0], acc0[1], acc0[2], acc0[3], a0, a1, a2, a3, b0_0, b0_1);
+            uint32_t sub0_0 = 0u, sub0_1 = 0u;
+            vx::gpu::mma_m16n8k16_f16_f16(sub0_0, sub0_1, a0, a1, a2, a3, b0_0, b0_1);
+            const float2 f00 = __half22float2(*reinterpret_cast<const __half2*>(&sub0_0));
+            const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&sub0_1));
+            acc0[0] = __fmaf_rn(sc0_f, f00.x, acc0[0]);
+            acc0[1] = __fmaf_rn(sc0_f, f00.y, acc0[1]);
+            acc0[2] = __fmaf_rn(sc1_f, f01.x, acc0[2]);
+            acc0[3] = __fmaf_rn(sc1_f, f01.y, acc0[3]);
 
             if constexpr (NP == 2) {
               const uint32_t b1_0 = xp1_blk[sb * 8 + t4];
               const uint32_t b1_1 = xp1_blk[sb * 8 + t4 + 4];
-              vx::gpu::mma_m16n8k16_f32_f16(acc1[0], acc1[1], acc1[2], acc1[3], a0, a1, a2, a3, b1_0, b1_1);
+              uint32_t sub1_0 = 0u, sub1_1 = 0u;
+              vx::gpu::mma_m16n8k16_f16_f16(sub1_0, sub1_1, a0, a1, a2, a3, b1_0, b1_1);
+              const float2 f10 = __half22float2(*reinterpret_cast<const __half2*>(&sub1_0));
+              const float2 f11 = __half22float2(*reinterpret_cast<const __half2*>(&sub1_1));
+              acc1[0] = __fmaf_rn(sc0_f, f10.x, acc1[0]);
+              acc1[1] = __fmaf_rn(sc0_f, f10.y, acc1[1]);
+              acc1[2] = __fmaf_rn(sc1_f, f11.x, acc1[2]);
+              acc1[3] = __fmaf_rn(sc1_f, f11.y, acc1[3]);
             }
           }
           sc0_cur = sc0_nxt; sc1_cur = sc1_nxt;

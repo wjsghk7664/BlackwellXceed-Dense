@@ -13,6 +13,7 @@
 
 #include "core/error.h"
 #include "core/ggml_types.h"
+#include "kern/arch_policy.cuh"
 #include "kern/gpu_fitq_sm86.cuh"
 #include "kern/gpu_nvfp4_sm120.cuh"
 #include "kern/gpu_vtq_sm70.cuh"
@@ -192,6 +193,222 @@ __global__ void k_vision_qkv_bias_rope_f16(const float* __restrict__ qkv,
   const float v1 = row[2 * D + d1] + bias[2 * D + d1];
   v_out[static_cast<size_t>(t) * D + d0] = __float2half_rn(v0);
   v_out[static_cast<size_t>(t) * D + d1] = __float2half_rn(v1);
+}
+
+// Sprint C: Native `sm_80..sm_120a` Tensor Core (`mma.m16n8k16`) Bidirectional Variable-Length FlashAttention for `head_dim=96`.
+// 4 warps (128 threads) = 64 query tokens / CTA (`16` Q/warp), `kBK = 32`, `13.3 KiB` union SMEM, ZERO SMEM `P` roundtrip!
+__global__ void __launch_bounds__(128, 4) k_vision_flash_attn_d96_tc_sm80(
+    const __half* __restrict__ Q,
+    const __half* __restrict__ K,
+    const __half* __restrict__ V,
+    float* __restrict__ Out,
+    const AttnTile* __restrict__ tiles,
+    int n_tiles,
+    int n_head,
+    float scale) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  constexpr int kBQ = 64;
+  constexpr int kBK = 32;
+  constexpr int kDim = 96;
+  constexpr int kStride = 104;  // 96 + 8 halfs = 208 B (16B aligned, 0 bank conflicts for ldmatrix.x4!)
+  union VisionAttnSmem {
+    __half q[kBQ][kStride];
+    struct {
+      __half k[kBK][kStride];
+      __half v[kBK][kStride];
+    } kv;
+  };
+  __shared__ __align__(16) VisionAttnSmem sm;
+
+  const int tile_idx = static_cast<int>(blockIdx.x);
+  const int h = static_cast<int>(blockIdx.y);
+  if (tile_idx >= n_tiles || h >= n_head) return;
+
+  const AttnTile tl = tiles[tile_idx];
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t4 = lane & 3;
+  const int D = n_head * kDim;
+  const int h_off = h * kDim;
+
+  // 1) Cooperatively load 64 x 96 Q tile (`64 * 12 = 768` uint4 -> 6 uint4/thread) into `sm.q`.
+  for (int e = tid; e < kBQ * 12; e += 128) {
+    const int qr = e / 12;
+    const int d8 = (e - qr * 12) * 8;
+    const int q_idx = tl.q_start + qr;
+    uint4 v = make_uint4(0u, 0u, 0u, 0u);
+    if (q_idx < tl.seg_end) {
+      v = __ldg(reinterpret_cast<const uint4*>(Q + static_cast<size_t>(q_idx) * D + h_off + d8));
+    }
+    *reinterpret_cast<uint4*>(&sm.q[qr][d8]) = v;
+  }
+  __syncthreads();
+
+  // 2) Load this warp's 16 x 96 Q tile into `q_frag[6][4]` via `ldmatrix.x4`.
+  uint32_t q_frag[6][4];
+  const int q_ld_r = warp * 16 + (lane & 7) + (((lane >> 3) & 1) << 3);
+  const int q_ld_c = ((lane >> 4) & 1) * 8;
+#pragma unroll
+  for (int d16 = 0; d16 < 6; ++d16) {
+    vx::gpu::ldmatrix_m8n8_x4_b16(q_frag[d16], &sm.q[q_ld_r][d16 * 16 + q_ld_c]);
+  }
+  __syncthreads();
+
+  float m_i[2] = {-1e30f, -1e30f};
+  float l_i[2] = {0.0f, 0.0f};
+  float o_acc[12][4] = {};
+
+  const int k_ld_r = lane & 7;
+  const int k_ld_c = ((lane >> 3) & 1) * 8;
+  const int v_ld_r = (lane & 7) + (((lane >> 3) & 1) << 3);
+  const int v_ld_c = ((lane >> 4) & 1) * 8;
+
+  for (int k_base = tl.seg_start; k_base < tl.seg_end; k_base += kBK) {
+    const int k_cnt = min(kBK, tl.seg_end - k_base);
+    // Load K and V tiles (`32 * 12 = 384` uint4 each -> 3 uint4/thread).
+    for (int e = tid; e < kBK * 12; e += 128) {
+      const int kk = e / 12;
+      const int d8 = (e - kk * 12) * 8;
+      uint4 kv_k = make_uint4(0u, 0u, 0u, 0u);
+      uint4 kv_v = make_uint4(0u, 0u, 0u, 0u);
+      if (kk < k_cnt) {
+        const size_t g_off = static_cast<size_t>(k_base + kk) * D + h_off + d8;
+        kv_k = __ldg(reinterpret_cast<const uint4*>(K + g_off));
+        kv_v = __ldg(reinterpret_cast<const uint4*>(V + g_off));
+      }
+      *reinterpret_cast<uint4*>(&sm.kv.k[kk][d8]) = kv_k;
+      *reinterpret_cast<uint4*>(&sm.kv.v[kk][d8]) = kv_v;
+    }
+    __syncthreads();
+
+    // 3) QK^T (16 x 32) on FP16 Tensor Cores.
+    float s_acc[4][4] = {};
+#pragma unroll
+    for (int kn = 0; kn < 4; ++kn) {
+#pragma unroll
+      for (int d16 = 0; d16 < 6; ++d16) {
+        uint32_t kf[2];
+        vx::gpu::ldmatrix_m8n8_x2_b16(kf, &sm.kv.k[kn * 8 + k_ld_r][d16 * 16 + k_ld_c]);
+        vx::gpu::mma_m16n8k16_f32_f16(
+            s_acc[kn][0], s_acc[kn][1], s_acc[kn][2], s_acc[kn][3],
+            q_frag[d16][0], q_frag[d16][1], q_frag[d16][2], q_frag[d16][3],
+            kf[0], kf[1]);
+      }
+    }
+
+    // 4) Exact FP32 Online Softmax directly in registers -> pack into `p_frag[2][4]`!
+    float rmax[2] = {-1e30f, -1e30f};
+#pragma unroll
+    for (int kn = 0; kn < 4; ++kn) {
+      const int kc0 = kn * 8 + 2 * t4;
+      const int kc1 = kc0 + 1;
+      s_acc[kn][0] = (kc0 < k_cnt) ? (s_acc[kn][0] * scale) : -1e30f;
+      s_acc[kn][1] = (kc1 < k_cnt) ? (s_acc[kn][1] * scale) : -1e30f;
+      s_acc[kn][2] = (kc0 < k_cnt) ? (s_acc[kn][2] * scale) : -1e30f;
+      s_acc[kn][3] = (kc1 < k_cnt) ? (s_acc[kn][3] * scale) : -1e30f;
+      rmax[0] = fmaxf(rmax[0], fmaxf(s_acc[kn][0], s_acc[kn][1]));
+      rmax[1] = fmaxf(rmax[1], fmaxf(s_acc[kn][2], s_acc[kn][3]));
+    }
+    rmax[0] = fmaxf(rmax[0], __shfl_xor_sync(0xFFFFFFFFu, rmax[0], 1));
+    rmax[0] = fmaxf(rmax[0], __shfl_xor_sync(0xFFFFFFFFu, rmax[0], 2));
+    rmax[1] = fmaxf(rmax[1], __shfl_xor_sync(0xFFFFFFFFu, rmax[1], 1));
+    rmax[1] = fmaxf(rmax[1], __shfl_xor_sync(0xFFFFFFFFu, rmax[1], 2));
+
+    const float m_new0 = fmaxf(m_i[0], rmax[0]);
+    const float m_new1 = fmaxf(m_i[1], rmax[1]);
+    const float alpha0 = (m_i[0] > -1e20f) ? __expf(m_i[0] - m_new0) : 0.0f;
+    const float alpha1 = (m_i[1] > -1e20f) ? __expf(m_i[1] - m_new1) : 0.0f;
+    m_i[0] = m_new0;
+    m_i[1] = m_new1;
+    l_i[0] *= alpha0;
+    l_i[1] *= alpha1;
+#pragma unroll
+    for (int dn = 0; dn < 12; ++dn) {
+      o_acc[dn][0] *= alpha0;
+      o_acc[dn][1] *= alpha0;
+      o_acc[dn][2] *= alpha1;
+      o_acc[dn][3] *= alpha1;
+    }
+
+    uint32_t p_frag[2][4];
+    float l_add0 = 0.0f, l_add1 = 0.0f;
+#pragma unroll
+    for (int ks = 0; ks < 2; ++ks) {
+      const int kn0 = ks * 2;
+      const int kn1 = ks * 2 + 1;
+      const float p00 = (kn0 * 8 + 2 * t4 < k_cnt) ? __expf(s_acc[kn0][0] - m_new0) : 0.0f;
+      const float p01 = (kn0 * 8 + 2 * t4 + 1 < k_cnt) ? __expf(s_acc[kn0][1] - m_new0) : 0.0f;
+      const float p02 = (kn0 * 8 + 2 * t4 < k_cnt) ? __expf(s_acc[kn0][2] - m_new1) : 0.0f;
+      const float p03 = (kn0 * 8 + 2 * t4 + 1 < k_cnt) ? __expf(s_acc[kn0][3] - m_new1) : 0.0f;
+      const float p10 = (kn1 * 8 + 2 * t4 < k_cnt) ? __expf(s_acc[kn1][0] - m_new0) : 0.0f;
+      const float p11 = (kn1 * 8 + 2 * t4 + 1 < k_cnt) ? __expf(s_acc[kn1][1] - m_new0) : 0.0f;
+      const float p12 = (kn1 * 8 + 2 * t4 < k_cnt) ? __expf(s_acc[kn1][2] - m_new1) : 0.0f;
+      const float p13 = (kn1 * 8 + 2 * t4 + 1 < k_cnt) ? __expf(s_acc[kn1][3] - m_new1) : 0.0f;
+      l_add0 += p00 + p01 + p10 + p11;
+      l_add1 += p02 + p03 + p12 + p13;
+      const __half2 h0 = __floats2half2_rn(p00, p01);
+      const __half2 h1 = __floats2half2_rn(p02, p03);
+      const __half2 h2 = __floats2half2_rn(p10, p11);
+      const __half2 h3 = __floats2half2_rn(p12, p13);
+      p_frag[ks][0] = *reinterpret_cast<const uint32_t*>(&h0);
+      p_frag[ks][1] = *reinterpret_cast<const uint32_t*>(&h1);
+      p_frag[ks][2] = *reinterpret_cast<const uint32_t*>(&h2);
+      p_frag[ks][3] = *reinterpret_cast<const uint32_t*>(&h3);
+    }
+    l_add0 += __shfl_xor_sync(0xFFFFFFFFu, l_add0, 1);
+    l_add0 += __shfl_xor_sync(0xFFFFFFFFu, l_add0, 2);
+    l_add1 += __shfl_xor_sync(0xFFFFFFFFu, l_add1, 1);
+    l_add1 += __shfl_xor_sync(0xFFFFFFFFu, l_add1, 2);
+    l_i[0] += l_add0;
+    l_i[1] += l_add1;
+
+    // 5) PV (16 x 96) on FP16 Tensor Cores using `ldmatrix.x4.trans`!
+#pragma unroll
+    for (int ks = 0; ks < 2; ++ks) {
+      const int k_off = ks * 16;
+#pragma unroll
+      for (int dp = 0; dp < 6; ++dp) {
+        uint32_t vf[4];
+        vx::gpu::ldmatrix_m8n8_x4_trans_b16(vf, &sm.kv.v[k_off + v_ld_r][dp * 16 + v_ld_c]);
+        vx::gpu::mma_m16n8k16_f32_f16(
+            o_acc[dp * 2][0], o_acc[dp * 2][1], o_acc[dp * 2][2], o_acc[dp * 2][3],
+            p_frag[ks][0], p_frag[ks][1], p_frag[ks][2], p_frag[ks][3],
+            vf[0], vf[1]);
+        vx::gpu::mma_m16n8k16_f32_f16(
+            o_acc[dp * 2 + 1][0], o_acc[dp * 2 + 1][1], o_acc[dp * 2 + 1][2], o_acc[dp * 2 + 1][3],
+            p_frag[ks][0], p_frag[ks][1], p_frag[ks][2], p_frag[ks][3],
+            vf[2], vf[3]);
+      }
+    }
+    __syncthreads();
+  }
+
+  // 6) Normalize and write FP32 output.
+  const int q0 = tl.q_start + warp * 16 + g;
+  const int q1 = q0 + 8;
+  const float inv_l0 = (l_i[0] > 0.0f) ? (1.0f / l_i[0]) : 0.0f;
+  const float inv_l1 = (l_i[1] > 0.0f) ? (1.0f / l_i[1]) : 0.0f;
+  if (q0 < tl.seg_end) {
+    float* op0 = Out + static_cast<size_t>(q0) * D + h_off;
+#pragma unroll
+    for (int dn = 0; dn < 12; ++dn) {
+      op0[dn * 8 + 2 * t4] = o_acc[dn][0] * inv_l0;
+      op0[dn * 8 + 2 * t4 + 1] = o_acc[dn][1] * inv_l0;
+    }
+  }
+  if (q1 < tl.seg_end) {
+    float* op1 = Out + static_cast<size_t>(q1) * D + h_off;
+#pragma unroll
+    for (int dn = 0; dn < 12; ++dn) {
+      op1[dn * 8 + 2 * t4] = o_acc[dn][2] * inv_l1;
+      op1[dn * 8 + 2 * t4 + 1] = o_acc[dn][3] * inv_l1;
+    }
+  }
+#else
+  (void)Q; (void)K; (void)V; (void)Out; (void)tiles; (void)n_tiles; (void)n_head; (void)scale;
+#endif
 }
 
 // Volta-Optimized Bidirectional Variable-Length FlashAttention for head_dim=96 (O(1) SMEM, exact FP32 softmax).
@@ -946,12 +1163,12 @@ struct VisionEncoder::Impl {
         false, false, false, nullptr, false, nullptr, 0, false, scale2);
   }
 
-  std::vector<AttnTile> build_attn_tiles(const std::vector<int32_t>& cu_seqlens) const {
+  std::vector<AttnTile> build_attn_tiles(const std::vector<int32_t>& cu_seqlens, int q_step = 8) const {
     std::vector<AttnTile> tiles;
     for (size_t s = 0; s + 1 < cu_seqlens.size(); ++s) {
       const int32_t a = cu_seqlens[s];
       const int32_t b = cu_seqlens[s + 1];
-      for (int32_t q = a; q < b; q += 8) {
+      for (int32_t q = a; q < b; q += q_step) {
         tiles.push_back(AttnTile{a, b, q});
       }
     }
@@ -966,8 +1183,10 @@ struct VisionEncoder::Impl {
     const VisionGridGeometry geo = build_muse_vision_geometry(
         prep.grid_h, prep.grid_w, spec.pos_emb_height, spec.patch_size, spec.merge_size,
         spec.head_dim, spec.rope_theta);
-    const auto full_tiles_h = build_attn_tiles(geo.cu_full_seqlens);
-    const auto win_tiles_h = build_attn_tiles(geo.cu_window_seqlens);
+    const bool use_tc_attn_d96 = (spec.head_dim == 96) && (kern::gpu::current_device_cc_major() >= 8);
+    const int attn_q_step = use_tc_attn_d96 ? 64 : 8;
+    const auto full_tiles_h = build_attn_tiles(geo.cu_full_seqlens, attn_q_step);
+    const auto win_tiles_h = build_attn_tiles(geo.cu_window_seqlens, attn_q_step);
     const auto t_pre1 = std::chrono::steady_clock::now();
 
     const int N = prep.num_patches;
@@ -1129,7 +1348,10 @@ struct VisionEncoder::Impl {
       const AttnTile* d_tiles = is_full ? b.d_full_tiles : b.d_win_tiles;
       const int n_tiles = static_cast<int>(is_full ? full_tiles_h.size() : win_tiles_h.size());
       const dim3 g_attn(static_cast<unsigned>(n_tiles), static_cast<unsigned>(spec.n_head));
-      if (spec.head_dim == 96) {
+      if (use_tc_attn_d96) {
+        k_vision_flash_attn_d96_tc_sm80<<<g_attn, 128, 0, compute_stream>>>(
+            b.d_q, b.d_k, b.d_v, b.d_work, d_tiles, n_tiles, spec.n_head, attn_scale);
+      } else if (spec.head_dim == 96) {
         k_vision_flash_attn_d96_f16<<<g_attn, 256, 0, compute_stream>>>(
             b.d_q, b.d_k, b.d_v, b.d_work, d_tiles, n_tiles, spec.n_head, attn_scale);
       } else {

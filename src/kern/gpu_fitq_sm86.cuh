@@ -1230,10 +1230,9 @@ __global__ void __launch_bounds__(256, (NP == 1) ? 3 : 2) k_fitq_sp_tc_sm70(
 }
 
 struct VoltaSplitKScratch {
-  static constexpr int kMaxSplits = 8;
   static constexpr int kMaxToks = 16;
-  static constexpr int kMaxRows = 16384;
-  static constexpr int kMaxTiles = kMaxRows / 32;  // 512 (covers both 64-row FITQ-SP and 32-row VTQ-QP CTAs!)
+  int max_splits = 8;
+  int max_rows = 16384;
   float* d_ws = nullptr;
   unsigned int* d_cnt = nullptr;
 };
@@ -1247,10 +1246,20 @@ inline VoltaSplitKScratch get_volta_splitk_scratch() {
   std::lock_guard<std::mutex> lk(mu);
   auto& sc = per_dev[dev];
   if (!sc.d_ws) {
-    const size_t ws_b = static_cast<size_t>(VoltaSplitKScratch::kMaxSplits) *
+    // High-SM flagship GPUs (e.g. RTX 5090 170 SMs, 32GB) benefit from up to 16 splits & 40K rows (GateUp/Down);
+    // consumer 12GB/16GB GPUs stay at 8 splits x 16K rows (~8 MiB) to preserve every MiB of VRAM!
+    int sms = 0;
+    (void)cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+    size_t free_b = 0, total_b = 0;
+    const bool high_sm_vram = (sms >= 100) && (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) &&
+                              (total_b >= (22ull << 30)) && (free_b >= (512ull << 20));
+    sc.max_splits = high_sm_vram ? 16 : 8;
+    sc.max_rows = high_sm_vram ? 40960 : 16384;
+    const int max_tiles = (sc.max_rows + 31) / 32;
+    const size_t ws_b = static_cast<size_t>(sc.max_splits) *
                         VoltaSplitKScratch::kMaxToks *
-                        VoltaSplitKScratch::kMaxRows * sizeof(float);
-    const size_t cnt_b = static_cast<size_t>(VoltaSplitKScratch::kMaxTiles) * sizeof(unsigned int);
+                        static_cast<size_t>(sc.max_rows) * sizeof(float);
+    const size_t cnt_b = static_cast<size_t>(max_tiles) * sizeof(unsigned int);
     if (cudaMalloc(&sc.d_ws, ws_b) == cudaSuccess && cudaMalloc(&sc.d_cnt, cnt_b) == cudaSuccess) {
       (void)cudaMemset(sc.d_cnt, 0, cnt_b);
     } else {
@@ -2300,10 +2309,10 @@ inline void launch_fitq_sp_tc_sm70_np(cudaStream_t stream, const uint8_t* d_w_sp
   float* d_ws = nullptr;
   unsigned int* d_cnt = nullptr;
   // Batch-invariant Split-K (`S` depends ONLY on `(N, K)`, never on `M` or `NP` -> `M=1` vs `M=16` diff == 0.0f!):
-  if (N <= VoltaSplitKScratch::kMaxRows && M <= VoltaSplitKScratch::kMaxToks && nb_split >= 2 && n_tiles < 2 * sms) {
+  if (M <= VoltaSplitKScratch::kMaxToks && nb_split >= 2 && n_tiles < 2 * sms) {
     const auto sc = get_volta_splitk_scratch();
-    if (sc.d_ws && sc.d_cnt) {
-      S = std::min({VoltaSplitKScratch::kMaxSplits, nb_split, std::max(1, (2 * sms + n_tiles / 2) / std::max(1, n_tiles))});
+    if (sc.d_ws && sc.d_cnt && N <= sc.max_rows) {
+      S = std::min({sc.max_splits, nb_split, std::max(1, (2 * sms + n_tiles / 2) / std::max(1, n_tiles))});
       d_ws = sc.d_ws;
       d_cnt = sc.d_cnt;
     }
@@ -2656,10 +2665,10 @@ inline void launch_vtq_qp_tc_sm70_typed(cudaStream_t stream, const uint8_t* d_w_
   float* d_ws = nullptr;
   unsigned int* d_cnt = nullptr;
   const int target_ctas_tc = (cc_maj >= 8) ? ((K >= 16384) ? (8 * sms) : (6 * sms)) : (2 * sms);
-  if (N <= VoltaSplitKScratch::kMaxRows && nb_split >= 2 && n_tiles_64 < target_ctas_tc) {
+  if (nb_split >= 2 && n_tiles_64 < target_ctas_tc) {
     const auto sc = get_volta_splitk_scratch();
-    if (sc.d_ws && sc.d_cnt) {
-      S = std::min({VoltaSplitKScratch::kMaxSplits, nb_split,
+    if (sc.d_ws && sc.d_cnt && N <= sc.max_rows) {
+      S = std::min({sc.max_splits, nb_split,
                     std::max(1, (target_ctas_tc + n_tiles_64 / 2) / std::max(1, n_tiles_64))});
       d_ws = sc.d_ws;
       d_cnt = sc.d_cnt;
@@ -2677,11 +2686,11 @@ inline void launch_vtq_qp_tc_sm70_typed(cudaStream_t stream, const uint8_t* d_w_
     if (mn == 1) {
       // Dedicated power-cool FP16x2->FP32 `M=1` kernel (`750-790 GB/s`, ZERO 300W Tensor Core throttle!):
       int S1 = S;
-      if (N <= VoltaSplitKScratch::kMaxRows && nb_split >= 2 && n_tiles_32 < 4 * sms) {
+      if (nb_split >= 2 && n_tiles_32 < 4 * sms) {
         const auto sc = get_volta_splitk_scratch();
-        if (sc.d_ws && sc.d_cnt) {
+        if (sc.d_ws && sc.d_cnt && N <= sc.max_rows) {
           const int target_ctas = (K >= 16384) ? (6 * sms) : (4 * sms);
-          S1 = std::min({VoltaSplitKScratch::kMaxSplits, nb_split,
+          S1 = std::min({sc.max_splits, nb_split,
                          std::max(S1, (target_ctas + n_tiles_32 / 2) / std::max(1, n_tiles_32))});
           d_ws = sc.d_ws;
           d_cnt = sc.d_cnt;
@@ -3183,9 +3192,10 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
                                         int M, const OutSeg4& out_segs, bool accumulate,
                                         bool exact_fp32, bool allow_tc,
                                         void* d_w_unpack_scratch, size_t unpack_scratch_bytes,
-                                        bool is_sp, bool prefer_two_term = false) {
+                                        bool is_sp, bool prefer_two_term = false,
+                                        bool pre_quant_nvfp4 = false) {
   if (N <= 0 || M <= 0) return;
-  if (exact_fp32 || !allow_tc || d_x_f16 == nullptr || (K & 63) != 0) {
+  if (exact_fp32 || !allow_tc || (!pre_quant_nvfp4 && d_x_f16 == nullptr) || (K & 63) != 0) {
     const int grid = (N + 7) / 8;
     nvfp4_gpu::k_nvfp4_exact_fp32_gemv<OutSeg4><<<grid, 256, 0, stream>>>(
         d_w, N, K, d_x, ldx, M, out_segs, accumulate, is_sp);
@@ -3198,7 +3208,7 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
     const bool two_term = (w4a4_mode == 3) || (w4a4_mode == 1 && prefer_two_term);
     if (nvfp4_w4a4::launch_nvfp4_w4a4_gemm_sm120(
             stream, d_w, N, K, d_x_f16, d_x, ldx, M, out_segs, accumulate,
-            d_w_unpack_scratch, unpack_scratch_bytes, two_term)) {
+            d_w_unpack_scratch, unpack_scratch_bytes, two_term, pre_quant_nvfp4)) {
       return;
     }
   }
@@ -3219,10 +3229,10 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
     float* d_ws = nullptr;
     unsigned int* d_cnt = nullptr;
     const int target_ctas_tc = (cc_maj >= 8) ? ((K >= 16384) ? (8 * sms) : (6 * sms)) : (2 * sms);
-    if (N <= VoltaSplitKScratch::kMaxRows && nb_split >= 2 && n_tiles_64 < target_ctas_tc) {
+    if (nb_split >= 2 && n_tiles_64 < target_ctas_tc) {
       const auto sc = get_volta_splitk_scratch();
-      if (sc.d_ws && sc.d_cnt) {
-        S = std::min({VoltaSplitKScratch::kMaxSplits, nb_split,
+      if (sc.d_ws && sc.d_cnt && N <= sc.max_rows) {
+        S = std::min({sc.max_splits, nb_split,
                       std::max(1, (target_ctas_tc + n_tiles_64 / 2) / std::max(1, n_tiles_64))});
         d_ws = sc.d_ws;
         d_cnt = sc.d_cnt;
@@ -3238,11 +3248,11 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
       }
       if (mn == 1) {
         int S1 = S;
-        if (N <= VoltaSplitKScratch::kMaxRows && nb_split >= 2 && n_tiles_32 < 4 * sms) {
+        if (nb_split >= 2 && n_tiles_32 < 4 * sms) {
           const auto sc = get_volta_splitk_scratch();
-          if (sc.d_ws && sc.d_cnt) {
+          if (sc.d_ws && sc.d_cnt && N <= sc.max_rows) {
             const int target_ctas = (K >= 16384) ? (6 * sms) : (4 * sms);
-            S1 = std::min({VoltaSplitKScratch::kMaxSplits, nb_split,
+            S1 = std::min({sc.max_splits, nb_split,
                            std::max(S1, (target_ctas + n_tiles_32 / 2) / std::max(1, n_tiles_32))});
             d_ws = sc.d_ws;
             d_cnt = sc.d_cnt;
@@ -3397,12 +3407,13 @@ inline void launch_dense_linear_segs_cuda(cudaStream_t stream, uint32_t type,
                                           bool accumulate = false, bool exact_fp32 = false, bool allow_tc = true,
                                           const __half* d_x_rot_f16 = nullptr, bool force_wmma_fp16 = false,
                                           void* d_w_unpack_scratch = nullptr, size_t unpack_scratch_bytes = 0,
-                                          bool fitq_sp = false, bool prefer_two_term = false) {
+                                          bool fitq_sp = false, bool prefer_two_term = false,
+                                          bool pre_quant_nvfp4 = false) {
   if (N <= 0 || M <= 0) return;
   if (type == static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4)) {
     dispatch_nvfp4_linear_sm120(stream, d_w, N, K, d_x, ldx, d_x_rot_f16, M, out_segs, accumulate,
                                 exact_fp32, allow_tc, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp,
-                                prefer_two_term);
+                                prefer_two_term, pre_quant_nvfp4);
     return;
   }
   if (type == static_cast<uint32_t>(vx::GgmlType::MXFP4) ||

@@ -1087,7 +1087,7 @@ uint64_t estimate_dflash_vram_bytes(const vx::gguf::ModelFiles& mf, int max_cont
     kv_b += static_cast<uint64_t>(cap) * 2ull * s.kv_dim() * sizeof(__half);
   }
   const uint64_t tap_b = static_cast<uint64_t>(engine::kPrefillChunkSize) * s.concat_tap_dim() * sizeof(uint16_t);
-  const uint64_t scratch_b = 56ull * 1024 * 1024;
+  const uint64_t scratch_b = 96ull * 1024 * 1024;
   return weight_b + kv_b + tap_b + scratch_b;
 }
 
@@ -2060,8 +2060,14 @@ void DFlashDrafter::propose_block(int32_t root_token,
     }
     if (entry) {
       if (entry->exec) {
-        AXD_DF_CK(cudaGraphLaunch(entry->exec, impl_->stream));
-        launched_graph = true;
+        if (cudaGraphLaunch(entry->exec, impl_->stream) == cudaSuccess) {
+          launched_graph = true;
+        } else {
+          (void)cudaGraphExecDestroy(entry->exec);
+          entry->exec = nullptr;
+          (void)cudaGetLastError();
+          impl_->cuda_graph_disabled = true;
+        }
       } else if (entry->seen == 0) {
         entry->seen = 1;
         emit_propose_gpu();
@@ -2073,10 +2079,13 @@ void DFlashDrafter::propose_block(int32_t root_token,
           if (cudaStreamEndCapture(impl_->stream, &graph) == cudaSuccess && graph != nullptr) {
             cudaGraphExec_t exec = nullptr;
             if (cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess && exec != nullptr) {
-              entry->exec = exec;
               (void)cudaGraphDestroy(graph);
-              AXD_DF_CK(cudaGraphLaunch(entry->exec, impl_->stream));
-              launched_graph = true;
+              if (cudaGraphLaunch(exec, impl_->stream) == cudaSuccess) {
+                entry->exec = exec;
+                launched_graph = true;
+              } else {
+                (void)cudaGraphExecDestroy(exec);
+              }
             } else {
               (void)cudaGraphDestroy(graph);
             }

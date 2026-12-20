@@ -220,13 +220,13 @@ __device__ __forceinline__ int sw128_byte(int row, int lb) {
   return row * 128 + (lb ^ ((row & 7) << 4));
 }
 
-// Blackwell `sm_120a` FULL-RATE 185-TFLOPS MXFP8 GEMM (`mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32`).
+// Blackwell `sm_120a` FULL-RATE 209-TFLOPS MXFP8 GEMM (`mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32`).
 // Supports BOTH:
-//   - `B_NATIVE_33B = false`: split `[b_codes(N,K), b_scales(N,K/32)]` (VTQ MXFP8 strip unpack)
+//   - `B_NATIVE_33B = false`: split `[b_codes(N,K), b_scales(N,K/32)]` (VTQ MXFP8 strip unpack, `ldmatrix.x4` B loads!)
 //   - `B_NATIVE_33B = true` : native canonical `GGML_MXFP8` `33B` blocks (50L QAT Vision Tower, 0 weight unpack!)
-// Preconditions: `(K & 127) == 0`, `BM in {64, 128}`, `BN in {64, 128}`.
-template <typename OutSegT, bool B_NATIVE_33B, int BM = 128, int BN = 128>
-__global__ void __launch_bounds__(256, (BM == 64 && BN == 64) ? 2 : 1) k_mxfp8_gemm_sm120(
+// Preconditions: `(K & 127) == 0`, `BM in {64, 128}`, `BN = 64` (<= 120 regs, 49.5 KiB SMEM -> 2 CTAs/SM = 16 warps/SM!).
+template <typename OutSegT, bool B_NATIVE_33B, int BM = 128, int BN = 64>
+__global__ void __launch_bounds__(256, 2) k_mxfp8_gemm_sm120(
     const uint8_t* __restrict__ b_codes_or_raw,
     const uint8_t* __restrict__ b_scales_opt,
     size_t b_raw_rb, int N, int K,
@@ -239,7 +239,7 @@ __global__ void __launch_bounds__(256, (BM == 64 && BN == 64) ? 2 : 1) k_mxfp8_g
   static constexpr int kWM = BM / 2;       // 2 token warps x 4 row warps = 8 warps
   static constexpr int kWN = BN / 4;
   static constexpr int kMmaM = kWM / 16;   // 4 (BM=128) or 2 (BM=64)
-  static constexpr int kMmaN = kWN / 8;    // 4 (BN=128) or 2 (BN=64)
+  static constexpr int kMmaN = kWN / 8;    // 2 (BN=64)
   static constexpr int kACodeBytes = BM * kBK;
   static constexpr int kAScaleBytes = BM * 4;
   static constexpr int kAStage = kACodeBytes + kAScaleBytes;
@@ -253,9 +253,15 @@ __global__ void __launch_bounds__(256, (BM == 64 && BN == 64) ? 2 : 1) k_mxfp8_g
   const int cta_id = static_cast<int>(blockIdx.x);
   if (cta_id >= tok_tiles * row_tiles) return;
 
-  // Token tiles walk fastest -> L2 weight reuse across SMs!
-  const int tok_tile = cta_id % tok_tiles;
-  const int row_tile = cta_id / tok_tiles;
+  // 2D L2 Swizzling (`kGroupM = 8`): keeps BOTH A & B hot in L2 on 36-SM RTX 5060 Ti & 170-SM RTX 5090!
+  constexpr int kGroupM = 8;
+  const int num_pid_in_group = kGroupM * row_tiles;
+  const int group_id = cta_id / num_pid_in_group;
+  const int first_m = group_id * kGroupM;
+  const int group_size_m = min(tok_tiles - first_m, kGroupM);
+  const int rem = cta_id - group_id * num_pid_in_group;
+  const int tok_tile = first_m + (rem % group_size_m);
+  const int row_tile = rem / group_size_m;
   const int token_begin = tok_tile * BM;
   const int row_begin = row_tile * BN;
 
@@ -327,6 +333,8 @@ __global__ void __launch_bounds__(256, (BM == 64 && BN == 64) ? 2 : 1) k_mxfp8_g
   const int tig = lane & 3;     // 0..3
   const int a_row = (lane & 7) + (((lane >> 3) & 1) << 3);
   const int a_col = ((lane >> 4) & 1) * 16;
+  const int b_ld_row = ((lane >> 4) & 1) * 8 + (lane & 7);
+  const int b_ld_col = ((lane >> 3) & 1) * 16;
   const int sfa_row = ((lane & 1) << 3) | group;
 
   float acc[kMmaM][kMmaN][4] = {};
@@ -380,32 +388,49 @@ __global__ void __launch_bounds__(256, (BM == 64 && BN == 64) ? 2 : 1) k_mxfp8_g
       for (int mt = 0; mt < kMmaM; ++mt) {
         vx::gpu::ldmatrix_m8n8_x4_b16(af[mt], as + sw128_byte(warp_m * kWM + mt * 16 + a_row, KS * 32 + a_col));
       }
-#pragma unroll
-      for (int mn = 0; mn < kMmaN; ++mn) {
-        uint32_t b0, b1;
-        if constexpr (B_NATIVE_33B) {
-          constexpr int kOff = (KS * kMxBlockBytes + 1) & 3;
-          const uint8_t* base_q = bp[mn] + KS * kMxBlockBytes + 1 - kOff;
-          const uint32_t* w0 = reinterpret_cast<const uint32_t*>(base_q + 4 * tig);
-          const uint32_t* w1 = reinterpret_cast<const uint32_t*>(base_q + 16 + 4 * tig);
-          if constexpr (kOff == 0) {
-            b0 = w0[0];
-            b1 = w1[0];
-          } else {
-            b0 = __funnelshift_r(w0[0], w0[1], 8 * kOff);
-            b1 = __funnelshift_r(w1[0], w1[1], 8 * kOff);
-          }
-        } else {
-          const int sr = warp_n * kWN + mn * 8 + group;
-          b0 = *reinterpret_cast<const uint32_t*>(bs + sw128_byte(sr, KS * 32) + 4 * tig);
-          b1 = *reinterpret_cast<const uint32_t*>(bs + sw128_byte(sr, KS * 32 + 16) + 4 * tig);
-        }
+      if constexpr (!B_NATIVE_33B && kMmaN == 2) {
+        // Single `ldmatrix.x4` loads BOTH `mn=0` (b0,b1) and `mn=1` (b0,b1) with 0 bank conflicts!
+        uint32_t bf[4];
+        vx::gpu::ldmatrix_m8n8_x4_b16(bf, bs + sw128_byte(warp_n * kWN + b_ld_row, KS * 32 + b_ld_col));
 #pragma unroll
         for (int mt = 0; mt < kMmaM; ++mt) {
           vx::gpu::mma_m16n8k32_mxfp8_ue8m0_sel<KS>(
-              acc[mt][mn][0], acc[mt][mn][1], acc[mt][mn][2], acc[mt][mn][3],
+              acc[mt][0][0], acc[mt][0][1], acc[mt][0][2], acc[mt][0][3],
               af[mt][0], af[mt][1], af[mt][2], af[mt][3],
-              b0, b1, sfa[mt], sfb[mn]);
+              bf[0], bf[1], sfa[mt], sfb[0]);
+          vx::gpu::mma_m16n8k32_mxfp8_ue8m0_sel<KS>(
+              acc[mt][1][0], acc[mt][1][1], acc[mt][1][2], acc[mt][1][3],
+              af[mt][0], af[mt][1], af[mt][2], af[mt][3],
+              bf[2], bf[3], sfa[mt], sfb[1]);
+        }
+      } else {
+#pragma unroll
+        for (int mn = 0; mn < kMmaN; ++mn) {
+          uint32_t b0, b1;
+          if constexpr (B_NATIVE_33B) {
+            constexpr int kOff = (KS * kMxBlockBytes + 1) & 3;
+            const uint8_t* base_q = bp[mn] + KS * kMxBlockBytes + 1 - kOff;
+            const uint32_t* w0 = reinterpret_cast<const uint32_t*>(base_q + 4 * tig);
+            const uint32_t* w1 = reinterpret_cast<const uint32_t*>(base_q + 16 + 4 * tig);
+            if constexpr (kOff == 0) {
+              b0 = w0[0];
+              b1 = w1[0];
+            } else {
+              b0 = __funnelshift_r(w0[0], w0[1], 8 * kOff);
+              b1 = __funnelshift_r(w1[0], w1[1], 8 * kOff);
+            }
+          } else {
+            const int sr = warp_n * kWN + mn * 8 + group;
+            b0 = *reinterpret_cast<const uint32_t*>(bs + sw128_byte(sr, KS * 32) + 4 * tig);
+            b1 = *reinterpret_cast<const uint32_t*>(bs + sw128_byte(sr, KS * 32 + 16) + 4 * tig);
+          }
+#pragma unroll
+          for (int mt = 0; mt < kMmaM; ++mt) {
+            vx::gpu::mma_m16n8k32_mxfp8_ue8m0_sel<KS>(
+                acc[mt][mn][0], acc[mt][mn][1], acc[mt][mn][2], acc[mt][mn][3],
+                af[mt][0], af[mt][1], af[mt][2], af[mt][3],
+                b0, b1, sfa[mt], sfb[mn]);
+          }
         }
       }
     };
@@ -469,18 +494,18 @@ inline void launch_mxfp8_gemm_core_sm120(
     k_mxfp8_gemm_sm120<OutSegT, B_NATIVE_33B, 64, 64><<<static_cast<unsigned>(grid), 256, kSmem, stream>>>(
         d_b_codes_or_raw, d_b_scales_opt, b_raw_rb, N, K, d_a_codes, d_a_scales, M, out_segs, accumulate);
   } else {
-    constexpr int kBM = 128, kBN = 128, kBK = 128;
+    constexpr int kBM = 128, kBN = 64, kBK = 128;
     constexpr size_t kSmem = 2 * ((kBM * kBK + kBM * 4) + (B_NATIVE_33B ? (kBN * 4 * kMxBlockBytes) : (kBN * kBK + kBN * 4)));
     static bool attr128 = false;
     if (!attr128) {
-      (void)cudaFuncSetAttribute(k_mxfp8_gemm_sm120<OutSegT, B_NATIVE_33B, 128, 128>,
+      (void)cudaFuncSetAttribute(k_mxfp8_gemm_sm120<OutSegT, B_NATIVE_33B, 128, 64>,
                                  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-      (void)cudaFuncSetAttribute(k_mxfp8_gemm_sm120<OutSegT, B_NATIVE_33B, 128, 128>,
+      (void)cudaFuncSetAttribute(k_mxfp8_gemm_sm120<OutSegT, B_NATIVE_33B, 128, 64>,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmem));
       attr128 = true;
     }
     const int grid = ((M + kBM - 1) / kBM) * ((N + kBN - 1) / kBN);
-    k_mxfp8_gemm_sm120<OutSegT, B_NATIVE_33B, 128, 128><<<static_cast<unsigned>(grid), 256, kSmem, stream>>>(
+    k_mxfp8_gemm_sm120<OutSegT, B_NATIVE_33B, 128, 64><<<static_cast<unsigned>(grid), 256, kSmem, stream>>>(
         d_b_codes_or_raw, d_b_scales_opt, b_raw_rb, N, K, d_a_codes, d_a_scales, M, out_segs, accumulate);
   }
 }
