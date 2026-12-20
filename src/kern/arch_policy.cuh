@@ -196,6 +196,27 @@ __device__ __forceinline__ void cp_async_cg_16B_pred(void* smem_dst, const void*
 #endif
 }
 
+// Asynchronous 16-byte global -> shared copy cached in L1 (sm_80+)
+__device__ __forceinline__ void cp_async_ca_16B(void* smem_dst, const void* gmem_src) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  const uint32_t dst_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(dst_addr), "l"(gmem_src));
+#else
+  *reinterpret_cast<uint4*>(smem_dst) = *reinterpret_cast<const uint4*>(gmem_src);
+#endif
+}
+
+// Predicated 16-byte global -> shared copy cached in L1, zero-filling smem when !pred (sm_80+)
+__device__ __forceinline__ void cp_async_ca_16B_pred(void* smem_dst, const void* gmem_src, bool pred) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  const uint32_t dst_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
+  const int src_sz = pred ? 16 : 0;
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n" :: "r"(dst_addr), "l"(gmem_src), "r"(src_sz));
+#else
+  *reinterpret_cast<uint4*>(smem_dst) = pred ? *reinterpret_cast<const uint4*>(gmem_src) : make_uint4(0u, 0u, 0u, 0u);
+#endif
+}
+
 // Asynchronous 4-byte global -> shared copy cached in L1 (sm_80+)
 __device__ __forceinline__ void cp_async_ca_4B(void* smem_dst, const void* gmem_src) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800

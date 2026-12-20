@@ -484,8 +484,8 @@ inline void launch_qkv_prep_and_cache_write(
       positions, kv_slots, k_cache_raw, v_cache_raw, k_scale_cache, v_scale_cache);
 }
 
-// Fast Specialized `head_dim == 128` Online-Softmax Multi-Warp FlashDecoding (`4.7 KiB` SMEM vs `18.5 KiB`,
-// `o_acc[4]` vs `o_acc[16]`, `__expf` Volta SFU, ZERO integer `%` inside KV loop -> 2-3x faster Decode/Tree Attention!):
+// Fast Specialized `head_dim == 128` Zero-Pre-Barrier Online-Softmax Multi-Warp FlashDecoding (`4.1 KiB` SMEM,
+// `float4` conflict-free SMEM merge, pipelined K+V `__ldg` hiding V latency behind `__dp4a`+shfl+`__expf`, ZERO `%`!):
 template <bool KV_INT8 = false>
 static __global__ void __launch_bounds__(256) k_flash_tree_attention_d128(
     const float* __restrict__ q,
@@ -503,12 +503,9 @@ static __global__ void __launch_bounds__(256) k_flash_tree_attention_d128(
     const __half* __restrict__ v_scale_cache = nullptr,
     const int32_t* __restrict__ prefix_len_ptr = nullptr) {
   constexpr int kWarps = 8;
-  __shared__ float s_q[128];
-  __shared__ int8_t s_q_i8[128];
-  __shared__ float s_q_scale;
   __shared__ float s_max[kWarps];
   __shared__ float s_sum[kWarps];
-  __shared__ float s_out[kWarps][128];
+  __shared__ __align__(16) float s_out[kWarps][128];
 
   const int h = static_cast<int>(blockIdx.x);
   const int m = static_cast<int>(blockIdx.y);
@@ -518,12 +515,10 @@ static __global__ void __launch_bounds__(256) k_flash_tree_attention_d128(
   const int hkv = (h * n_head_kv) / n_head;
 
   const float* q_src = q + (static_cast<size_t>(m) * n_head + h) * 128;
+  const float4 qv = __ldg(reinterpret_cast<const float4*>(q_src) + lane);
   int32_t qp = 0;
-  float q_reg[4];
   float q_attn_scale = attn_scale;
   if constexpr (KV_INT8) {
-    // Zero-barrier pure-register Q quantization (eliminates 2 CTA `__syncthreads()` & SMEM roundtrip per layer!):
-    const float4 qv = __ldg(reinterpret_cast<const float4*>(q_src) + lane);
     float qmax = fmaxf(fmaxf(fabsf(qv.x), fabsf(qv.y)), fmaxf(fabsf(qv.z), fabsf(qv.w)));
     qmax = warp_reduce_max(qmax);
     const float q_sc = (qmax > 1e-12f) ? (qmax * (1.0f / 127.0f)) : 0.0f;
@@ -538,14 +533,6 @@ static __global__ void __launch_bounds__(256) k_flash_tree_attention_d128(
                          ((static_cast<uint32_t>(q2) & 0xFFu) << 16) |
                          ((static_cast<uint32_t>(q3) & 0xFFu) << 24);
     qp = static_cast<int32_t>(qpk);
-    (void)s_q;
-    (void)s_q_i8;
-    (void)s_q_scale;
-  } else {
-    if (tid < 128) s_q[tid] = __ldg(q_src + tid);
-    __syncthreads();
-#pragma unroll
-    for (int u = 0; u < 4; ++u) q_reg[u] = s_q[u * 32 + lane];
   }
 
   const int eff_prefix_len = prefix_len_ptr ? prefix_len_ptr[0] : prefix_len;
@@ -553,6 +540,7 @@ static __global__ void __launch_bounds__(256) k_flash_tree_attention_d128(
   const int min_pos = is_sliding ? max(0, pos_m - sliding_window + 1) : 0;
   const int hist_begin = max(0, min_pos);
   const int hist_end = min(eff_prefix_len, pos_m + 1);
+  const bool has_softcap = (softcap > 0.0f);
 
   float o_acc[4] = {0.f, 0.f, 0.f, 0.f};
   float m_max = -1e30f;
@@ -561,24 +549,27 @@ static __global__ void __launch_bounds__(256) k_flash_tree_attention_d128(
   auto attend_slot = [&](int slot) {
     const size_t head_idx = static_cast<size_t>(slot) * n_head_kv + hkv;
     const size_t elem_off = head_idx * 128;
-    float dot = 0.0f;
     if constexpr (KV_INT8) {
       const int8_t* kh = static_cast<const int8_t*>(k_cache_raw) + elem_off;
       const int8_t* vh = static_cast<const int8_t*>(v_cache_raw) + elem_off;
+      // Issue K, V, and both scales upfront so V latency is hidden behind `__dp4a` + shfl + `__expf`!
       const int32_t kw = __ldg(reinterpret_cast<const int32_t*>(kh) + lane);
+      const __half ks_h = __ldg(&k_scale_cache[head_idx]);
+      const int32_t vw = __ldg(reinterpret_cast<const int32_t*>(vh) + lane);
+      const __half vs_h = __ldg(&v_scale_cache[head_idx]);
+
       int32_t qk_i32 = __dp4a(qp, kw, 0);
 #pragma unroll
       for (int off = 16; off > 0; off >>= 1) qk_i32 += __shfl_xor_sync(0xFFFFFFFFu, qk_i32, off);
-      dot = static_cast<float>(qk_i32) * (__half2float(__ldg(&k_scale_cache[head_idx])) * q_attn_scale);
-      if (softcap > 0.0f) dot = softcap * tanhf(dot / softcap);
+      float dot = static_cast<float>(qk_i32) * (__half2float(ks_h) * q_attn_scale);
+      if (has_softcap) dot = softcap * tanhf(dot / softcap);
 
       const float m_new = fmaxf(m_max, dot);
       const float alpha = __expf(m_max - m_new);
       const float beta = __expf(dot - m_new);
-      const float beta_vs = beta * __half2float(__ldg(&v_scale_cache[head_idx]));
+      const float beta_vs = beta * __half2float(vs_h);
       l_sum = l_sum * alpha + beta;
 
-      const int32_t vw = __ldg(reinterpret_cast<const int32_t*>(vh) + lane);
       const char4 vb = *reinterpret_cast<const char4*>(&vw);
       o_acc[0] = __fmaf_rn(beta_vs, static_cast<float>(vb.x), o_acc[0] * alpha);
       o_acc[1] = __fmaf_rn(beta_vs, static_cast<float>(vb.y), o_acc[1] * alpha);
@@ -588,19 +579,25 @@ static __global__ void __launch_bounds__(256) k_flash_tree_attention_d128(
     } else {
       const __half* kh = static_cast<const __half*>(k_cache_raw) + elem_off;
       const __half* vh = static_cast<const __half*>(v_cache_raw) + elem_off;
-#pragma unroll
-      for (int u = 0; u < 4; ++u) dot = __fmaf_rn(q_reg[u], __half2float(__ldg(kh + u * 32 + lane)), dot);
+      const uint2 kr = __ldg(reinterpret_cast<const uint2*>(kh) + lane);
+      const uint2 vr = __ldg(reinterpret_cast<const uint2*>(vh) + lane);
+      const float2 k01 = __half22float2(*reinterpret_cast<const __half2*>(&kr.x));
+      const float2 k23 = __half22float2(*reinterpret_cast<const __half2*>(&kr.y));
+      float dot = __fmaf_rn(qv.x, k01.x, __fmaf_rn(qv.y, k01.y, __fmaf_rn(qv.z, k23.x, qv.w * k23.y)));
       dot = warp_reduce_sum(dot) * attn_scale;
-      if (softcap > 0.0f) dot = softcap * tanhf(dot / softcap);
+      if (has_softcap) dot = softcap * tanhf(dot / softcap);
 
       const float m_new = fmaxf(m_max, dot);
       const float alpha = __expf(m_max - m_new);
       const float beta = __expf(dot - m_new);
       l_sum = l_sum * alpha + beta;
-#pragma unroll
-      for (int u = 0; u < 4; ++u) {
-        o_acc[u] = __fmaf_rn(beta, __half2float(__ldg(vh + u * 32 + lane)), o_acc[u] * alpha);
-      }
+
+      const float2 v01 = __half22float2(*reinterpret_cast<const __half2*>(&vr.x));
+      const float2 v23 = __half22float2(*reinterpret_cast<const __half2*>(&vr.y));
+      o_acc[0] = __fmaf_rn(beta, v01.x, o_acc[0] * alpha);
+      o_acc[1] = __fmaf_rn(beta, v01.y, o_acc[1] * alpha);
+      o_acc[2] = __fmaf_rn(beta, v23.x, o_acc[2] * alpha);
+      o_acc[3] = __fmaf_rn(beta, v23.y, o_acc[3] * alpha);
       m_max = m_new;
     }
   };
@@ -628,13 +625,7 @@ static __global__ void __launch_bounds__(256) k_flash_tree_attention_d128(
     s_max[warp] = m_max;
     s_sum[warp] = l_sum;
   }
-  if constexpr (KV_INT8) {
-#pragma unroll
-    for (int u = 0; u < 4; ++u) s_out[warp][lane * 4 + u] = o_acc[u];
-  } else {
-#pragma unroll
-    for (int u = 0; u < 4; ++u) s_out[warp][u * 32 + lane] = o_acc[u];
-  }
+  reinterpret_cast<float4*>(s_out[warp])[lane] = make_float4(o_acc[0], o_acc[1], o_acc[2], o_acc[3]);
   __syncthreads();
 
   if (warp == 0) {
@@ -651,15 +642,19 @@ static __global__ void __launch_bounds__(256) k_flash_tree_attention_d128(
       g_sum += s_sum[w] * w_scale[w];
     }
     const float inv_sum = (g_sum > 0.0f) ? (1.0f / g_sum) : 0.0f;
-    float* dst = attn_out + (static_cast<size_t>(m) * n_head + h) * 128;
+    float4 val = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll
-    for (int u = 0; u < 4; ++u) {
-      const int d = u * 32 + lane;
-      float val = 0.0f;
-#pragma unroll
-      for (int w = 0; w < kWarps; ++w) val = __fmaf_rn(s_out[w][d], w_scale[w], val);
-      dst[d] = val * inv_sum;
+    for (int w = 0; w < kWarps; ++w) {
+      const float4 sv = reinterpret_cast<const float4*>(s_out[w])[lane];
+      const float ws = w_scale[w];
+      val.x = __fmaf_rn(sv.x, ws, val.x);
+      val.y = __fmaf_rn(sv.y, ws, val.y);
+      val.z = __fmaf_rn(sv.z, ws, val.z);
+      val.w = __fmaf_rn(sv.w, ws, val.w);
     }
+    float* dst = attn_out + (static_cast<size_t>(m) * n_head + h) * 128;
+    *reinterpret_cast<float4*>(dst + lane * 4) =
+        make_float4(val.x * inv_sum, val.y * inv_sum, val.z * inv_sum, val.w * inv_sum);
   }
 }
 
@@ -2553,18 +2548,6 @@ inline void launch_flash_attention(
           attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
           d_attn_out, d_k_scale, d_v_scale);
     }
-    return;
-  }
-  if (cached_cc >= 8 && head_dim == 128 && M >= 2 && M <= 16 &&
-      d_positions != nullptr && d_kv_slots != nullptr && d_tree_mask != nullptr &&
-      n_head_kv > 0 && (n_head % n_head_kv == 0)) {
-    const int gqa = n_head / n_head_kv;
-    const int total_q = M * gqa;
-    const dim3 tc_grid(static_cast<unsigned>(n_head_kv), static_cast<unsigned>((total_q + 63) / 64));
-    k_flash_tree_gqa_tc_d128_sm80<KV_INT8><<<tc_grid, 128, 0, stream>>>(
-        d_q, d_k_cache, d_v_cache, M, prefix_len, n_head, n_head_kv,
-        attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
-        d_positions, d_kv_slots, d_tree_mask, d_attn_out, d_k_scale, d_v_scale, d_prefix_len_ptr);
     return;
   }
   const dim3 attn_grid(static_cast<unsigned>(n_head), static_cast<unsigned>(M));

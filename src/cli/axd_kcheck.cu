@@ -1258,7 +1258,94 @@ int run_gpu_kcheck(int device) {
         (void)cudaFree(d_w); (void)cudaFree(d_x); (void)cudaFree(d_x16);
         (void)cudaFree(d_y0); (void)cudaFree(d_y1); (void)cudaFree(d_scr);
 
-        const bool ok_w4 = ok_l1 && ok_l2 && (c1_0 > 0.980) && (c1_1 > 0.980) &&
+        // Also verify Large 3-Stage Ring Buffer tiles (`128x256` 1-Term & `128x128` 2-Term) with odd `M` (`137` -> tests
+        // transposed `a_scales` tail zeroing + boundary predication across both `OutSeg4` and `OutSeg2F16`!).
+        bool ok_large = true;
+        double c1_lg = 0.0, c2_lg = 0.0;
+        {
+          const int M_l = 137, N_l = 512, K_l = 384;
+          const size_t rb_l = vx::quant::row_bytes(nv_t, K_l);
+          const float s2_l = 0.0235f;
+          std::vector<uint8_t> w_rl(static_cast<size_t>(N_l) * rb_l);
+          for (int r = 0; r < N_l; ++r) {
+            for (int b = 0; b < K_l / 64; ++b) {
+              uint8_t* blk = w_rl.data() + static_cast<size_t>(r) * rb_l + static_cast<size_t>(b) * 36;
+              for (int sb = 0; sb < 4; ++sb) blk[sb] = static_cast<uint8_t>(0x30u + ((r + b + sb) & 0x1Fu));
+              for (int j = 0; j < 32; ++j) blk[4 + j] = static_cast<uint8_t>(rng() & 0xFFu);
+            }
+          }
+          std::vector<uint8_t> w_spl(w_rl.size());
+          kern::nvfp4_gpu::pack_nvfp4_sp(w_rl.data(), N_l, rb_l, w_spl.data(), K_l / 64);
+          std::vector<float> w_dl(static_cast<size_t>(N_l) * K_l);
+          for (int r = 0; r < N_l; ++r) {
+            vx::quant::dequant_row_scaled(nv_t, w_rl.data() + static_cast<size_t>(r) * rb_l, K_l, s2_l,
+                                          w_dl.data() + static_cast<size_t>(r) * K_l);
+          }
+          std::vector<float> x_l(static_cast<size_t>(M_l) * K_l);
+          for (float& v : x_l) v = nd(rng);
+          std::vector<float> y_rl(static_cast<size_t>(M_l) * N_l, 0.0f);
+          for (int m = 0; m < M_l; ++m) {
+            for (int r = 0; r < N_l; ++r) {
+              double acc = 0.0;
+              for (int k = 0; k < K_l; ++k) acc += static_cast<double>(w_dl[r * K_l + k]) * x_l[m * K_l + k];
+              y_rl[m * N_l + r] = static_cast<float>(acc);
+            }
+          }
+          uint8_t* dw = nullptr;
+          float *dx = nullptr, *dy = nullptr;
+          void* dsc = nullptr;
+          const size_t sb = kern::nvfp4_w4a4::required_act_scratch_bytes(M_l, K_l, true) + 4096;
+          (void)cudaMalloc(&dw, w_spl.size() + 64);
+          (void)cudaMalloc(&dx, x_l.size() * sizeof(float));
+          (void)cudaMalloc(&dy, y_rl.size() * sizeof(float));
+          (void)cudaMalloc(&dsc, sb);
+          (void)cudaMemcpy(dw, w_spl.data(), w_spl.size(), cudaMemcpyHostToDevice);
+          (void)cudaMemcpy(dx, x_l.data(), x_l.size() * sizeof(float), cudaMemcpyHostToDevice);
+          // Poison scratch with 0x7F (E4M3 NaN!) to verify tail zero-padding catches every OOB lane!
+          (void)cudaMemset(dsc, 0x7F, sb);
+
+          kern::gpu::OutSeg4 sg;
+          sg.y[0] = dy; sg.end_row[0] = N_l; sg.ldy[0] = N_l; sg.scale[0] = s2_l; sg.nseg = 1;
+          const auto bufs1 = kern::nvfp4_w4a4::slice_act_scratch(dsc, M_l, K_l, false);
+          kern::nvfp4_w4a4::k_quantize_act_nvfp4_sm120<float, false><<<static_cast<unsigned>(M_l), 256>>>(
+              dx, K_l, M_l, K_l, bufs1.a_scale2, bufs1.a1_codes, bufs1.a1_scales, nullptr, nullptr);
+          (void)cudaFuncSetAttribute(kern::nvfp4_w4a4::k_nvfp4_w4a4_gemm_1t_128x256_s3_sm120<kern::gpu::OutSeg4>,
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                     static_cast<int>(sizeof(kern::nvfp4_w4a4::Nvfp4W4A4SmemLarge1T)));
+          const int tt1 = (M_l + 127) / 128, rt1 = (N_l + 255) / 256;
+          kern::nvfp4_w4a4::k_nvfp4_w4a4_gemm_1t_128x256_s3_sm120<kern::gpu::OutSeg4>
+              <<<static_cast<unsigned>(tt1 * rt1), 512, sizeof(kern::nvfp4_w4a4::Nvfp4W4A4SmemLarge1T)>>>(
+                  dw, N_l, K_l, bufs1.a1_codes, bufs1.a1_scales, bufs1.a_scale2,
+                  M_l, bufs1.a_scale_stride, 2, sg, false);
+          (void)cudaDeviceSynchronize();
+          std::vector<float> hl1(y_rl.size());
+          (void)cudaMemcpy(hl1.data(), dy, hl1.size() * sizeof(float), cudaMemcpyDeviceToHost);
+          c1_lg = cosine_similarity(y_rl, hl1);
+
+          (void)cudaMemset(dsc, 0x7F, sb);
+          const auto bufs2 = kern::nvfp4_w4a4::slice_act_scratch(dsc, M_l, K_l, true);
+          kern::nvfp4_w4a4::k_quantize_act_nvfp4_sm120<float, true><<<static_cast<unsigned>(M_l), 256>>>(
+              dx, K_l, M_l, K_l, bufs2.a_scale2, bufs2.a1_codes, bufs2.a1_scales, bufs2.a2_codes, bufs2.a2_scales);
+          (void)cudaFuncSetAttribute(kern::nvfp4_w4a4::k_nvfp4_w4a4_gemm_2t_128x128_s3_sm120<kern::gpu::OutSeg4>,
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                     static_cast<int>(sizeof(kern::nvfp4_w4a4::Nvfp4W4A4SmemLarge2T)));
+          const int tt2 = (M_l + 127) / 128, rt2 = (N_l + 127) / 128;
+          kern::nvfp4_w4a4::k_nvfp4_w4a4_gemm_2t_128x128_s3_sm120<kern::gpu::OutSeg4>
+              <<<static_cast<unsigned>(tt2 * rt2), 512, sizeof(kern::nvfp4_w4a4::Nvfp4W4A4SmemLarge2T)>>>(
+                  dw, N_l, K_l, bufs2.a1_codes, bufs2.a1_scales, bufs2.a2_codes, bufs2.a2_scales,
+                  bufs2.a_scale2, M_l, bufs2.a_scale_stride, 2, sg, false);
+          (void)cudaDeviceSynchronize();
+          std::vector<float> hl2(y_rl.size());
+          (void)cudaMemcpy(hl2.data(), dy, hl2.size() * sizeof(float), cudaMemcpyDeviceToHost);
+          c2_lg = cosine_similarity(y_rl, hl2);
+
+          (void)cudaFree(dw); (void)cudaFree(dx); (void)cudaFree(dy); (void)cudaFree(dsc);
+          ok_large = (c1_lg > 0.980) && (c2_lg > 0.9985);
+          std::printf(" [%s] NVFP4-SP W4A4 Large Ring (M=%d, N=%d, K=%d): 1T-128x256 cos=%.6f | 2T-128x128 cos=%.6f\n",
+                      ok_large ? "PASS" : "FAIL", M_l, N_l, K_l, c1_lg, c2_lg);
+        }
+
+        const bool ok_w4 = ok_l1 && ok_l2 && ok_large && (c1_0 > 0.980) && (c1_1 > 0.980) &&
                            (c2_0 > 0.9985) && (c2_1 > 0.9985) && (max_acc_err < 1e-4f);
         if (!ok_w4) ++failures;
         std::printf(" [%s] NVFP4-SP W4A4 (M=%d, N=%d, K=%d): 1-Term cos=(%.6f, %.6f) | 2-Term cos=(%.6f, %.6f) | acc_err=%.1e\n",

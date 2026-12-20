@@ -1853,16 +1853,29 @@ void DFlashDrafter::propose_block(int32_t root_token,
           /*k_eq_v=*/false, /*has_v_norm=*/false, lg.is_sliding, ring_or_cap,
           impl_->d_positions, d_slots, lg.d_k_cache, lg.d_v_cache);
 
-      kern::gpu::k_flash_tree_attention<false><<<attn_grid, 256, 0, impl_->stream>>>(
-          impl_->d_q, lg.d_k_cache, lg.d_v_cache,
-          q_len, /*prefix_len=*/0, s.n_head, s.n_head_kv, s.head_dim,
-          attn_scale, /*softcap=*/0.0f,
-          lg.is_sliding, lg.is_sliding ? s.sliding_window : 0, ring_or_cap,
-          impl_->d_positions, d_slots,
-          lg.is_causal ? nullptr : impl_->d_bidir_mask,
-          impl_->d_attn_out,
-          nullptr, nullptr,
-          &impl_->d_step_meta->prefix_len);
+      if (s.head_dim == 128) {
+        kern::gpu::k_flash_tree_attention_d128<false><<<attn_grid, 256, 0, impl_->stream>>>(
+            impl_->d_q, lg.d_k_cache, lg.d_v_cache,
+            q_len, /*prefix_len=*/0, s.n_head, s.n_head_kv,
+            attn_scale, /*softcap=*/0.0f,
+            lg.is_sliding, lg.is_sliding ? s.sliding_window : 0, ring_or_cap,
+            impl_->d_positions, d_slots,
+            lg.is_causal ? nullptr : impl_->d_bidir_mask,
+            impl_->d_attn_out,
+            nullptr, nullptr,
+            &impl_->d_step_meta->prefix_len);
+      } else {
+        kern::gpu::k_flash_tree_attention<false><<<attn_grid, 256, 0, impl_->stream>>>(
+            impl_->d_q, lg.d_k_cache, lg.d_v_cache,
+            q_len, /*prefix_len=*/0, s.n_head, s.n_head_kv, s.head_dim,
+            attn_scale, /*softcap=*/0.0f,
+            lg.is_sliding, lg.is_sliding ? s.sliding_window : 0, ring_or_cap,
+            impl_->d_positions, d_slots,
+            lg.is_causal ? nullptr : impl_->d_bidir_mask,
+            impl_->d_attn_out,
+            nullptr, nullptr,
+            &impl_->d_step_meta->prefix_len);
+      }
       impl_->df_pt1(6);  // Attn
 
       impl_->df_pt0();
