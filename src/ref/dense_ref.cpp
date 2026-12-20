@@ -291,11 +291,11 @@ RawDenseWeights make_synthetic_gemma4_fitq(int n_layer, int n_embd, int n_ff, in
                        n_embd, ls.q_dim(), lw.wo, use_gpu_encoder);
 
     const float ff_std = 1.0f / std::sqrt(static_cast<float>(n_ff));
-    encode_matrix_fitq(eff_ffn_type, rand_vec(static_cast<size_t>(n_ff) * n_embd, emb_std),
+    encode_matrix_fitq(fitq_type, rand_vec(static_cast<size_t>(n_ff) * n_embd, emb_std),
                        n_ff, n_embd, lw.ffn_gate, use_gpu_encoder);
-    encode_matrix_fitq(eff_ffn_type, rand_vec(static_cast<size_t>(n_ff) * n_embd, emb_std),
+    encode_matrix_fitq(fitq_type, rand_vec(static_cast<size_t>(n_ff) * n_embd, emb_std),
                        n_ff, n_embd, lw.ffn_up, use_gpu_encoder);
-    encode_matrix_fitq(eff_ffn_type, rand_vec(static_cast<size_t>(n_embd) * n_ff, ff_std),
+    encode_matrix_fitq(fitq_type, rand_vec(static_cast<size_t>(n_embd) * n_ff, ff_std),
                        n_embd, n_ff, lw.ffn_down, use_gpu_encoder);
 
     const uint64_t ab = lw.wq.owned.size() + lw.wk.owned.size() + lw.wv.owned.size() + lw.wo.owned.size();

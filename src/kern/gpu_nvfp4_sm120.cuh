@@ -22,6 +22,7 @@
 #if defined(__CUDACC__)
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "kern/arch_policy.cuh"
 #endif
 
 #include <algorithm>
@@ -31,7 +32,6 @@
 #include <span>
 #include <utility>
 
-#include "kern/arch_policy.cuh"
 #include "quant/nvfp4.h"
 
 namespace axd::kern::nvfp4_gpu {
