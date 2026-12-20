@@ -61,7 +61,7 @@
 측정 환경: **`1× NVIDIA GeForce RTX 5090 32GB`** (`170 SMs`, `600 W`, 실측 `1,534 GB/s` GDDR7, `T=0.0`, 워밍업 제외 Best-of-3, 표준 `sparkDash` EN + `sparkDash-KO` 세트).
 
 <p align="center">
-  <img src="docs/v0.1.0_rtx5090_ko.png" alt="BlackwellXceed-Dense v0.1.0 RTX 5090 32GB 실측 벤치마크" width="760">
+  <img src="docs/bench_v0.1.0_rtx5090_ko.png" alt="BlackwellXceed-Dense v0.1.0 RTX 5090 32GB 실측 벤치마크" width="760">
 </p>
 
 ### 1. 순수 프리필 (`2K ~ 64K`, 하드웨어 가변형 Auto W4A4)
@@ -100,7 +100,7 @@
 측정 환경: **`1× NVIDIA GeForce RTX 5060 Ti 16GB`** (`36 SMs`, `180 W`, `448 GB/s` GDDR7, `T=0.0`, Best-of-3).
 
 <p align="center">
-  <img src="docs/v0.1.0_rtx5060ti_ko.png" alt="BlackwellXceed-Dense v0.1.0 RTX 5060 Ti 16GB 실측 벤치마크" width="760">
+  <img src="docs/bench_v0.1.0_rtx5060ti_ko.png" alt="BlackwellXceed-Dense v0.1.0 RTX 5060 Ti 16GB 실측 벤치마크" width="760">
 </p>
 
 ### 1. 순수 프리필 (`4K / 16K / 32K`) 및 순수 AR (`M=1`)

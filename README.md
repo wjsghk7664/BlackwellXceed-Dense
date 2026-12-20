@@ -61,7 +61,7 @@ Consumer 12 GB / 16 GB **`NVFP4+VTQ`** bundles are pre-converted on HuggingFace 
 Measured on **`1× NVIDIA GeForce RTX 5090 32GB`** (`170 SMs`, `600 W`, measured `1,534 GB/s` GDDR7, `T=0.0`, Best-of-3 excluding warmup, standard `sparkDash` EN + `sparkDash-KO` suites).
 
 <p align="center">
-  <img src="docs/v0.1.0_rtx5090_en.png" alt="BlackwellXceed-Dense v0.1.0 RTX 5090 32GB Benchmark" width="760">
+  <img src="docs/bench_v0.1.0_rtx5090_en.png" alt="BlackwellXceed-Dense v0.1.0 RTX 5090 32GB Benchmark" width="760">
 </p>
 
 ### 1. Pure Prefill (`2K – 64K`, Hardware-Adaptive Auto W4A4)
@@ -100,7 +100,7 @@ Measured on **`1× NVIDIA GeForce RTX 5090 32GB`** (`170 SMs`, `600 W`, measured
 Measured on **`1× NVIDIA GeForce RTX 5060 Ti 16GB`** (`36 SMs`, `180 W`, `448 GB/s` GDDR7, `T=0.0`, Best-of-3).
 
 <p align="center">
-  <img src="docs/v0.1.0_rtx5060ti_en.png" alt="BlackwellXceed-Dense v0.1.0 RTX 5060 Ti 16GB Benchmark" width="760">
+  <img src="docs/bench_v0.1.0_rtx5060ti_en.png" alt="BlackwellXceed-Dense v0.1.0 RTX 5060 Ti 16GB Benchmark" width="760">
 </p>
 
 ### 1. Pure Prefill (`4K / 16K / 32K`) & Pure AR (`M=1`)
