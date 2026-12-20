@@ -1360,19 +1360,43 @@ struct HybridDenseEngine::Impl {
     if (is_fq && !pre_rotated) {
       quant_fitq_act(d_x_norm, spec.n_embd, M, spec.n_embd, /*force_need_xq=*/false, is_vtq);
     }
-    kern::gpu::OutSeg4 gu_segs;
-    gu_segs.y[0] = d_gate_buf;
-    gu_segs.end_row[0] = rt.n_vram;
-    gu_segs.ldy[0] = rt.n_vram;
-    gu_segs.scale[0] = rt.gate_scale2;
-    gu_segs.y[1] = d_up_buf;
-    gu_segs.end_row[1] = 2 * rt.n_vram;
-    gu_segs.ldy[1] = rt.n_vram;
-    gu_segs.scale[1] = rt.up_scale2;
-    gu_segs.nseg = 2;
-    linear_gpu_segs(rt.ffn_type, rt.d_gate_up_vram, rt.rb_gu, 2 * rt.n_vram, spec.n_embd,
-                    d_x_norm, spec.n_embd, M, gu_segs, false, true, rt.gu_vram_is_sp,
-                    pre_cast_f16, pre_quant_nvfp4);
+    bool gu_two_term = false, dn_two_term = false;
+    const bool use_f16_gu_nvfp4 =
+        (!is_fq) &&
+        can_fuse_nvfp4_w4a4(rt.ffn_type, rt.gu_vram_is_sp, 2 * rt.n_vram, spec.n_embd, M, true, gu_two_term) &&
+        can_fuse_nvfp4_w4a4(rt.ffn_type, rt.down_vram_is_sp, spec.n_embd, rt.n_vram, M, true, dn_two_term);
+    bool gu_wrote_f16 = false;
+    if (use_f16_gu_nvfp4) {
+      kern::nvfp4_w4a4::OutSeg2F16 gu_f16;
+      gu_f16.y[0] = reinterpret_cast<__half*>(d_gate_buf);
+      gu_f16.end_row[0] = rt.n_vram;
+      gu_f16.ldy[0] = rt.n_vram;
+      gu_f16.scale[0] = rt.gate_scale2;
+      gu_f16.y[1] = reinterpret_cast<__half*>(d_up_buf);
+      gu_f16.end_row[1] = 2 * rt.n_vram;
+      gu_f16.ldy[1] = rt.n_vram;
+      gu_f16.scale[1] = rt.up_scale2;
+      gu_f16.nseg = 2;
+      gu_wrote_f16 = kern::nvfp4_w4a4::launch_nvfp4_w4a4_gemm_sm120(
+          compute_stream, rt.d_gate_up_vram, 2 * rt.n_vram, spec.n_embd,
+          pre_cast_f16 ? d_x_rot_f16 : nullptr, d_x_norm, spec.n_embd, M,
+          gu_f16, false, d_w_full_f16, w_full_f16_bytes, gu_two_term, pre_quant_nvfp4);
+    }
+    if (!gu_wrote_f16) {
+      kern::gpu::OutSeg4 gu_segs;
+      gu_segs.y[0] = d_gate_buf;
+      gu_segs.end_row[0] = rt.n_vram;
+      gu_segs.ldy[0] = rt.n_vram;
+      gu_segs.scale[0] = rt.gate_scale2;
+      gu_segs.y[1] = d_up_buf;
+      gu_segs.end_row[1] = 2 * rt.n_vram;
+      gu_segs.ldy[1] = rt.n_vram;
+      gu_segs.scale[1] = rt.up_scale2;
+      gu_segs.nseg = 2;
+      linear_gpu_segs(rt.ffn_type, rt.d_gate_up_vram, rt.rb_gu, 2 * rt.n_vram, spec.n_embd,
+                      d_x_norm, spec.n_embd, M, gu_segs, false, true, rt.gu_vram_is_sp,
+                      pre_cast_f16, pre_quant_nvfp4);
+    }
 
     // Overlap Down strip-0 unpack on unpack_stream behind SwiGLU+Rot on compute_stream!
     maybe_prefetch_vtq_strip0(rt.ffn_type, rt.d_down_vram, spec.n_embd, rt.n_vram,
@@ -1380,7 +1404,6 @@ struct HybridDenseEngine::Impl {
 
     const bool down_f16_cast = vx::quant::nvfp4::is_nvfp4(static_cast<int>(rt.ffn_type)) && rt.down_vram_is_sp &&
                                need_wmma_f16_rot(M) && !cfg.exact_fp32_fitq && cfg.allow_imma && ((rt.n_vram & 63) == 0);
-    bool dn_two_term = false;
     bool down_pre_nvfp4 = false;
     if (is_fq && (rt.n_vram % 128 == 0)) {
       const bool need_xq = !skip_int8_xq_for_sp();
@@ -1391,6 +1414,12 @@ struct HybridDenseEngine::Impl {
           cfg.exact_fp32_fitq ? d_x_sum : nullptr,
           need_wmma_f16_rot(M) ? d_x_rot_f16 : nullptr,
           is_vtq);
+    } else if (gu_wrote_f16 &&
+               kern::nvfp4_w4a4::launch_glu_quant_nvfp4_f16_sm120(
+                   compute_stream, reinterpret_cast<const __half*>(d_gate_buf),
+                   reinterpret_cast<const __half*>(d_up_buf), M, rt.n_vram, spec.act == model::ActKind::GeGLU,
+                   d_w_full_f16, w_full_f16_bytes, dn_two_term)) {
+      down_pre_nvfp4 = true;
     } else if (can_fuse_nvfp4_w4a4(rt.ffn_type, rt.down_vram_is_sp, spec.n_embd, rt.n_vram, M, true, dn_two_term) &&
                kern::nvfp4_w4a4::launch_glu_quant_nvfp4_sm120(
                    compute_stream, d_gate_buf, d_up_buf, M, rt.n_vram, spec.act == model::ActKind::GeGLU,
@@ -1909,20 +1938,37 @@ struct HybridDenseEngine::Impl {
               quant_fitq_act(d_x_norm, spec.n_embd, M, spec.n_embd, false, is_vtq);
             }
             pt0();
-            kern::gpu::OutSeg4 gu_segs;
-            gu_segs.y[0] = d_gate_buf; gu_segs.end_row[0] = rt.n_vram; gu_segs.ldy[0] = rt.n_vram; gu_segs.scale[0] = rt.gate_scale2;
-            gu_segs.y[1] = d_up_buf;   gu_segs.end_row[1] = 2 * rt.n_vram; gu_segs.ldy[1] = rt.n_vram; gu_segs.scale[1] = rt.up_scale2;
-            gu_segs.nseg = 2;
-            linear_gpu_segs(rt.ffn_type, rt.d_gate_up_vram, rt.rb_gu, 2 * rt.n_vram, spec.n_embd,
-                            d_x_norm, spec.n_embd, M, gu_segs, false, true, rt.gu_vram_is_sp,
-                            ffn_pre_cast_f16, ffn_pre_nvfp4);
+            bool gu_p_two_term = false, dn_two_term = false;
+            const bool use_f16_gu_nvfp4 =
+                (!is_fq) &&
+                can_fuse_nvfp4_w4a4(rt.ffn_type, rt.gu_vram_is_sp, 2 * rt.n_vram, spec.n_embd, M, true, gu_p_two_term) &&
+                can_fuse_nvfp4_w4a4(rt.ffn_type, rt.down_vram_is_sp, spec.n_embd, rt.n_vram, M, true, dn_two_term);
+            bool gu_wrote_f16 = false;
+            if (use_f16_gu_nvfp4) {
+              kern::nvfp4_w4a4::OutSeg2F16 gu_f16;
+              gu_f16.y[0] = reinterpret_cast<__half*>(d_gate_buf); gu_f16.end_row[0] = rt.n_vram; gu_f16.ldy[0] = rt.n_vram; gu_f16.scale[0] = rt.gate_scale2;
+              gu_f16.y[1] = reinterpret_cast<__half*>(d_up_buf);   gu_f16.end_row[1] = 2 * rt.n_vram; gu_f16.ldy[1] = rt.n_vram; gu_f16.scale[1] = rt.up_scale2;
+              gu_f16.nseg = 2;
+              gu_wrote_f16 = kern::nvfp4_w4a4::launch_nvfp4_w4a4_gemm_sm120(
+                  compute_stream, rt.d_gate_up_vram, 2 * rt.n_vram, spec.n_embd,
+                  ffn_pre_cast_f16 ? d_x_rot_f16 : nullptr, d_x_norm, spec.n_embd, M,
+                  gu_f16, false, d_w_full_f16, w_full_f16_bytes, gu_p_two_term, ffn_pre_nvfp4);
+            }
+            if (!gu_wrote_f16) {
+              kern::gpu::OutSeg4 gu_segs;
+              gu_segs.y[0] = d_gate_buf; gu_segs.end_row[0] = rt.n_vram; gu_segs.ldy[0] = rt.n_vram; gu_segs.scale[0] = rt.gate_scale2;
+              gu_segs.y[1] = d_up_buf;   gu_segs.end_row[1] = 2 * rt.n_vram; gu_segs.ldy[1] = rt.n_vram; gu_segs.scale[1] = rt.up_scale2;
+              gu_segs.nseg = 2;
+              linear_gpu_segs(rt.ffn_type, rt.d_gate_up_vram, rt.rb_gu, 2 * rt.n_vram, spec.n_embd,
+                              d_x_norm, spec.n_embd, M, gu_segs, false, true, rt.gu_vram_is_sp,
+                              ffn_pre_cast_f16, ffn_pre_nvfp4);
+            }
             pt1(10);  // Gate+Up Linear
             maybe_prefetch_vtq_strip0(rt.ffn_type, rt.d_down_vram, spec.n_embd, rt.n_vram,
                                       spec.n_embd, rt.down_vram_is_sp, is_prefill_chunk, M);
             pt0();
             const bool down_f16_cast = vx::quant::nvfp4::is_nvfp4(static_cast<int>(rt.ffn_type)) && rt.down_vram_is_sp &&
                                        need_wmma_f16_rot(M) && !cfg.exact_fp32_fitq && cfg.allow_imma && ((rt.n_vram & 63) == 0);
-            bool dn_two_term = false;
             bool down_pre_nvfp4 = false;
             if (is_fq && (rt.n_vram % 128 == 0)) {
               const bool need_xq = !skip_int8_xq_for_sp();
@@ -1933,6 +1979,12 @@ struct HybridDenseEngine::Impl {
                   cfg.exact_fp32_fitq ? d_x_sum : nullptr,
                   need_wmma_f16_rot(M) ? d_x_rot_f16 : nullptr,
                   is_vtq);
+            } else if (gu_wrote_f16 &&
+                       kern::nvfp4_w4a4::launch_glu_quant_nvfp4_f16_sm120(
+                           compute_stream, reinterpret_cast<const __half*>(d_gate_buf),
+                           reinterpret_cast<const __half*>(d_up_buf), M, rt.n_vram, spec.act == model::ActKind::GeGLU,
+                           d_w_full_f16, w_full_f16_bytes, dn_two_term)) {
+              down_pre_nvfp4 = true;
             } else if (can_fuse_nvfp4_w4a4(rt.ffn_type, rt.down_vram_is_sp, spec.n_embd, rt.n_vram, M, true, dn_two_term) &&
                        kern::nvfp4_w4a4::launch_glu_quant_nvfp4_sm120(
                            compute_stream, d_gate_buf, d_up_buf, M, rt.n_vram, spec.act == model::ActKind::GeGLU,

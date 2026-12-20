@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "kern/arch_policy.cuh"
 #include "kern/gpu_nvfp4_sm120.cuh"
@@ -282,6 +283,136 @@ __global__ void __launch_bounds__(256, 4) k_glu_quant_nvfp4_sm120(
     quant_4elems_nvfp4_lane<TWO_TERM>(v0, v1, v2, v3, gs, inv_6_gs, lane, blk, col, dst_c1, dst_s1, dst_c2, dst_s2);
   }
 }
+
+// ---- Sprint C2: 1-Pass FP16 SMEM `SwiGLU/GeGLU + QuantizeNVFP4` (4x LESS HBM traffic vs 2-pass FP32!) ----
+// Reads FP16 `gate`/`up` (`uint4` = 8 halfs/load), computes `v = act(g)*u` in FP32, caches `v` in `K * 2B`
+// dynamic SMEM (`48 KiB` for `K=24576` -> 2 CTAs/SM on sm_120's 99 KiB SMEM), and quantizes directly from SMEM!
+template <bool TWO_TERM, bool USE_SMEM>
+__global__ void __launch_bounds__(256, 2) k_glu_quant_nvfp4_f16_sm120(
+    const __half* __restrict__ gate, const __half* __restrict__ up,
+    int M, int K, bool is_geglu,
+    float* __restrict__ a_scale2,
+    uint8_t* __restrict__ a1_codes, uint32_t* __restrict__ a1_scales,
+    uint8_t* __restrict__ a2_codes, uint32_t* __restrict__ a2_scales) {
+  extern __shared__ __align__(16) __half s_v[];
+  __shared__ float s_warp_max[8];
+  const int m = static_cast<int>(blockIdx.x);
+  if (m >= M) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const uint4* g8 = reinterpret_cast<const uint4*>(gate + static_cast<size_t>(m) * K);
+  const uint4* u8 = reinterpret_cast<const uint4*>(up + static_cast<size_t>(m) * K);
+  uint4* s8 = reinterpret_cast<uint4*>(s_v);
+  const int k8 = K >> 3;
+
+  float rmax = 0.0f;
+  for (int i = tid; i < k8; i += 256) {
+    const uint4 gv = __ldg(g8 + i);
+    const uint4 uv = __ldg(u8 + i);
+    const float2 g0 = __half22float2(*reinterpret_cast<const __half2*>(&gv.x));
+    const float2 g1 = __half22float2(*reinterpret_cast<const __half2*>(&gv.y));
+    const float2 g2 = __half22float2(*reinterpret_cast<const __half2*>(&gv.z));
+    const float2 g3 = __half22float2(*reinterpret_cast<const __half2*>(&gv.w));
+    const float2 u0 = __half22float2(*reinterpret_cast<const __half2*>(&uv.x));
+    const float2 u1 = __half22float2(*reinterpret_cast<const __half2*>(&uv.y));
+    const float2 u2 = __half22float2(*reinterpret_cast<const __half2*>(&uv.z));
+    const float2 u3 = __half22float2(*reinterpret_cast<const __half2*>(&uv.w));
+
+    const float v0 = nvfp4_act_eval(g0.x, is_geglu) * u0.x;
+    const float v1 = nvfp4_act_eval(g0.y, is_geglu) * u0.y;
+    const float v2 = nvfp4_act_eval(g1.x, is_geglu) * u1.x;
+    const float v3 = nvfp4_act_eval(g1.y, is_geglu) * u1.y;
+    const float v4 = nvfp4_act_eval(g2.x, is_geglu) * u2.x;
+    const float v5 = nvfp4_act_eval(g2.y, is_geglu) * u2.y;
+    const float v6 = nvfp4_act_eval(g3.x, is_geglu) * u3.x;
+    const float v7 = nvfp4_act_eval(g3.y, is_geglu) * u3.y;
+
+    const float m01 = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+    const float m23 = fmaxf(fmaxf(fabsf(v4), fabsf(v5)), fmaxf(fabsf(v6), fabsf(v7)));
+    rmax = fmaxf(rmax, fmaxf(m01, m23));
+
+    if constexpr (USE_SMEM) {
+      union { uint4 u4; __half2 h2[4]; } sv;
+      sv.h2[0] = __floats2half2_rn(fminf(65504.0f, fmaxf(-65504.0f, v0)), fminf(65504.0f, fmaxf(-65504.0f, v1)));
+      sv.h2[1] = __floats2half2_rn(fminf(65504.0f, fmaxf(-65504.0f, v2)), fminf(65504.0f, fmaxf(-65504.0f, v3)));
+      sv.h2[2] = __floats2half2_rn(fminf(65504.0f, fmaxf(-65504.0f, v4)), fminf(65504.0f, fmaxf(-65504.0f, v5)));
+      sv.h2[3] = __floats2half2_rn(fminf(65504.0f, fmaxf(-65504.0f, v6)), fminf(65504.0f, fmaxf(-65504.0f, v7)));
+      s8[i] = sv.u4;
+    }
+  }
+#pragma unroll
+  for (int mask = 16; mask > 0; mask >>= 1) rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFFFFFu, rmax, mask));
+  if (lane == 0) s_warp_max[warp] = rmax;
+  __syncthreads();
+  if (warp == 0) {
+    float gm = (lane < 8) ? s_warp_max[lane] : 0.0f;
+#pragma unroll
+    for (int mask = 4; mask > 0; mask >>= 1) gm = fmaxf(gm, __shfl_xor_sync(0xFFFFFFFFu, gm, mask));
+    if (lane == 0) {
+      const float gs = (gm > 1e-30f && isfinite(gm)) ? (gm * (1.0f / (6.0f * 256.0f))) : 0.0f;
+      s_warp_max[0] = gs;
+      a_scale2[m] = gs;
+    }
+  }
+  __syncthreads();
+
+  const float gs = s_warp_max[0];
+  const float inv_6_gs = (gs > 0.0f) ? (1.0f / (6.0f * gs)) : 0.0f;
+  const int nb128 = K >> 7;
+  const int nb64 = K >> 6;
+  const int half_k = K >> 1;
+  uint8_t* dst_c1 = a1_codes + static_cast<size_t>(m) * half_k;
+  uint32_t* dst_s1 = a1_scales + static_cast<size_t>(m) * nb64;
+  uint8_t* dst_c2 = TWO_TERM ? (a2_codes + static_cast<size_t>(m) * half_k) : nullptr;
+  uint32_t* dst_s2 = TWO_TERM ? (a2_scales + static_cast<size_t>(m) * nb64) : nullptr;
+
+  const uint2* s4 = reinterpret_cast<const uint2*>(s_v);
+  const uint2* g4 = reinterpret_cast<const uint2*>(gate + static_cast<size_t>(m) * K);
+  const uint2* u4 = reinterpret_cast<const uint2*>(up + static_cast<size_t>(m) * K);
+
+  for (int blk = warp; blk < nb128; blk += 8) {
+    const int col = (blk << 7) + (lane << 2);
+    float v0, v1, v2, v3;
+    if constexpr (USE_SMEM) {
+      const uint2 sv = s4[col >> 2];
+      const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&sv.x));
+      const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&sv.y));
+      v0 = f0.x; v1 = f0.y; v2 = f1.x; v3 = f1.y;
+    } else {
+      const uint2 gv = __ldg(g4 + (col >> 2));
+      const uint2 uv = __ldg(u4 + (col >> 2));
+      const float2 gf0 = __half22float2(*reinterpret_cast<const __half2*>(&gv.x));
+      const float2 gf1 = __half22float2(*reinterpret_cast<const __half2*>(&gv.y));
+      const float2 uf0 = __half22float2(*reinterpret_cast<const __half2*>(&uv.x));
+      const float2 uf1 = __half22float2(*reinterpret_cast<const __half2*>(&uv.y));
+      v0 = nvfp4_act_eval(gf0.x, is_geglu) * uf0.x;
+      v1 = nvfp4_act_eval(gf0.y, is_geglu) * uf0.y;
+      v2 = nvfp4_act_eval(gf1.x, is_geglu) * uf1.x;
+      v3 = nvfp4_act_eval(gf1.y, is_geglu) * uf1.y;
+    }
+    quant_4elems_nvfp4_lane<TWO_TERM>(v0, v1, v2, v3, gs, inv_6_gs, lane, blk, col, dst_c1, dst_s1, dst_c2, dst_s2);
+  }
+}
+
+// Lightweight 2-segment FP16 output descriptor for `Gate+Up` prefill (`2x` less HBM write traffic -> directly feeds `k_glu_quant_nvfp4_f16_sm120`!).
+struct OutSeg2F16 {
+  __half* y[2] = {nullptr, nullptr};
+  int end_row[2] = {0, 0};
+  int ldy[2] = {0, 0};
+  float scale[2] = {1.0f, 1.0f};
+  int nseg = 2;
+
+  __host__ __device__ __forceinline__ __half* ptr(int tok, int g_row) const {
+    if (nseg <= 1 || g_row < end_row[0]) {
+      return y[0] + static_cast<size_t>(tok) * ldy[0] + g_row;
+    }
+    return y[1] + static_cast<size_t>(tok) * ldy[1] + (g_row - end_row[0]);
+  }
+  __host__ __device__ __forceinline__ float scale_at(int g_row) const {
+    return (nseg <= 1 || g_row < end_row[0]) ? scale[0] : scale[1];
+  }
+};
 
 // ---- Sprint C Fused Quantizer 2: `SigmoidAttnGate + QuantizeNVFP4` (1-pass SMEM, 0 HBM roundtrip!) ----
 // Dynamic SMEM: `K * sizeof(float)` (`16 KiB` for `q_dim=4096` -> 6 CTAs/SM!).
@@ -853,7 +984,7 @@ __global__ void __launch_bounds__(256, 2) k_nvfp4_w4a4_gemm_sm120(
   }
   vx::gpu::cp_async_wait<0>();
 
-  // Epilogue: apply exact `a_scale2[t] * out_segs.scale_at(r)` and write directly to `OutSeg4`.
+  // Epilogue: apply exact `a_scale2[t] * out_segs.scale_at(r)` and write vectorized `float2` / `__half2` to `out_segs`.
   const int g = lane >> 2;
   const int t4 = lane & 3;
 #pragma unroll
@@ -866,15 +997,40 @@ __global__ void __launch_bounds__(256, 2) k_nvfp4_w4a4_gemm_sm120(
 #pragma unroll
       for (int mn = 0; mn < kMmaN; ++mn) {
         const int r0 = row_begin + warp_n * kWN + mn * 8 + 2 * t4;
-        if (r0 < N) {
-          const float v0 = acc[mm][mn][2 * h + 0] * (gs * out_segs.scale_at(r0));
-          float* dst0 = out_segs.ptr(t, r0);
-          *dst0 = accumulate ? (*dst0 + v0) : v0;
-        }
-        if (r0 + 1 < N) {
-          const float v1 = acc[mm][mn][2 * h + 1] * (gs * out_segs.scale_at(r0 + 1));
-          float* dst1 = out_segs.ptr(t, r0 + 1);
-          *dst1 = accumulate ? (*dst1 + v1) : v1;
+        if constexpr (std::is_same_v<OutSegT, OutSeg2F16>) {
+          if (r0 + 1 < N) {
+            const float v0 = acc[mm][mn][2 * h + 0] * (gs * out_segs.scale_at(r0));
+            const float v1 = acc[mm][mn][2 * h + 1] * (gs * out_segs.scale_at(r0 + 1));
+            __half* dst0 = out_segs.ptr(t, r0);
+            __half* dst1 = out_segs.ptr(t, r0 + 1);
+            if (!accumulate && (dst1 == dst0 + 1) && ((reinterpret_cast<uintptr_t>(dst0) & 3u) == 0u)) {
+              *reinterpret_cast<__half2*>(dst0) = __floats2half2_rn(v0, v1);
+            } else {
+              *dst0 = __float2half_rn(accumulate ? (__half2float(*dst0) + v0) : v0);
+              *dst1 = __float2half_rn(accumulate ? (__half2float(*dst1) + v1) : v1);
+            }
+          } else if (r0 < N) {
+            const float v0 = acc[mm][mn][2 * h + 0] * (gs * out_segs.scale_at(r0));
+            __half* dst0 = out_segs.ptr(t, r0);
+            *dst0 = __float2half_rn(accumulate ? (__half2float(*dst0) + v0) : v0);
+          }
+        } else {
+          if (r0 + 1 < N) {
+            const float v0 = acc[mm][mn][2 * h + 0] * (gs * out_segs.scale_at(r0));
+            const float v1 = acc[mm][mn][2 * h + 1] * (gs * out_segs.scale_at(r0 + 1));
+            float* dst0 = out_segs.ptr(t, r0);
+            float* dst1 = out_segs.ptr(t, r0 + 1);
+            if (!accumulate && (dst1 == dst0 + 1) && ((reinterpret_cast<uintptr_t>(dst0) & 7u) == 0u)) {
+              *reinterpret_cast<float2*>(dst0) = make_float2(v0, v1);
+            } else {
+              *dst0 = accumulate ? (*dst0 + v0) : v0;
+              *dst1 = accumulate ? (*dst1 + v1) : v1;
+            }
+          } else if (r0 < N) {
+            const float v0 = acc[mm][mn][2 * h + 0] * (gs * out_segs.scale_at(r0));
+            float* dst0 = out_segs.ptr(t, r0);
+            *dst0 = accumulate ? (*dst0 + v0) : v0;
+          }
         }
       }
     }
@@ -899,6 +1055,45 @@ inline bool launch_glu_quant_nvfp4_sm120(
   } else {
     k_glu_quant_nvfp4_sm120<false><<<static_cast<unsigned>(M), 256, 0, stream>>>(
         d_gate, d_up, M, K, is_geglu, bufs.a_scale2, bufs.a1_codes, bufs.a1_scales, nullptr, nullptr);
+  }
+  return true;
+}
+
+inline bool launch_glu_quant_nvfp4_f16_sm120(
+    cudaStream_t stream, const __half* d_gate, const __half* d_up,
+    int M, int K, bool is_geglu, void* d_scratch, size_t scratch_bytes, bool two_term) {
+  if (!d_gate || !d_up || !d_scratch || M <= 0 || K <= 0 || (K & 127) != 0) return false;
+  if (scratch_bytes < required_act_scratch_bytes(M, K, two_term)) return false;
+  const auto bufs = slice_act_scratch(d_scratch, M, K, two_term);
+  const size_t smem_b = static_cast<size_t>(K) * sizeof(__half);
+  bool use_smem = (smem_b <= 65536ull);
+  if (use_smem && smem_b > 48000ull) {
+    const cudaError_t err = two_term
+        ? cudaFuncSetAttribute(k_glu_quant_nvfp4_f16_sm120<true, true>,
+                               cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_b))
+        : cudaFuncSetAttribute(k_glu_quant_nvfp4_f16_sm120<false, true>,
+                               cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_b));
+    if (err != cudaSuccess) {
+      (void)cudaGetLastError();
+      use_smem = false;
+    }
+  }
+  if (two_term) {
+    if (use_smem) {
+      k_glu_quant_nvfp4_f16_sm120<true, true><<<static_cast<unsigned>(M), 256, smem_b, stream>>>(
+          d_gate, d_up, M, K, is_geglu, bufs.a_scale2, bufs.a1_codes, bufs.a1_scales, bufs.a2_codes, bufs.a2_scales);
+    } else {
+      k_glu_quant_nvfp4_f16_sm120<true, false><<<static_cast<unsigned>(M), 256, 0, stream>>>(
+          d_gate, d_up, M, K, is_geglu, bufs.a_scale2, bufs.a1_codes, bufs.a1_scales, bufs.a2_codes, bufs.a2_scales);
+    }
+  } else {
+    if (use_smem) {
+      k_glu_quant_nvfp4_f16_sm120<false, true><<<static_cast<unsigned>(M), 256, smem_b, stream>>>(
+          d_gate, d_up, M, K, is_geglu, bufs.a_scale2, bufs.a1_codes, bufs.a1_scales, nullptr, nullptr);
+    } else {
+      k_glu_quant_nvfp4_f16_sm120<false, false><<<static_cast<unsigned>(M), 256, 0, stream>>>(
+          d_gate, d_up, M, K, is_geglu, bufs.a_scale2, bufs.a1_codes, bufs.a1_scales, nullptr, nullptr);
+    }
   }
   return true;
 }

@@ -1324,10 +1324,18 @@ static __global__ void __launch_bounds__(256, 2) k_flash_prefill_m16n8k16_d128_s
       const float* qp = q + (static_cast<size_t>(q_m) * n_head + q_h) * kD + d8;
       const float4 q0 = __ldg(reinterpret_cast<const float4*>(qp));
       const float4 q1 = __ldg(reinterpret_cast<const float4*>(qp + 4));
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+      // Pre-scale Q by `attn_scale` on Ada/Blackwell so `QK^T` runs at 2x FULL-RATE `mma.m16n8k16.f16.f16`!
+      dst.h2[0] = __floats2half2_rn(q0.x * attn_scale, q0.y * attn_scale);
+      dst.h2[1] = __floats2half2_rn(q0.z * attn_scale, q0.w * attn_scale);
+      dst.h2[2] = __floats2half2_rn(q1.x * attn_scale, q1.y * attn_scale);
+      dst.h2[3] = __floats2half2_rn(q1.z * attn_scale, q1.w * attn_scale);
+#else
       dst.h2[0] = __floats2half2_rn(q0.x, q0.y);
       dst.h2[1] = __floats2half2_rn(q0.z, q0.w);
       dst.h2[2] = __floats2half2_rn(q1.x, q1.y);
       dst.h2[3] = __floats2half2_rn(q1.z, q1.w);
+#endif
     }
     *reinterpret_cast<uint4*>(sm.q + fa80_off128(rq, d8)) = dst.u4;
   }
@@ -1394,7 +1402,36 @@ static __global__ void __launch_bounds__(256, 2) k_flash_prefill_m16n8k16_d128_s
     __syncthreads();
 
     // 2. Q[16][128] * K[32][128]^T -> `s_acc[4][4]` (`4` x `m16n8k16` tiles, `0` bank conflicts).
-    float s_acc[4][4] = {};
+    //    On Ada/Blackwell (`sm_89+`), `mma.m16n8k16.f16.f16` runs at 2x FULL-RATE (`104T` 5060 Ti / `419T` 5090)!
+    float s_acc[4][4];
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+    uint32_t s_h2[4][2] = {};
+#pragma unroll
+    for (int ks = 0; ks < kD / 16; ++ks) {
+      const int kd = ks * 16;
+      uint32_t qa[4];
+      vx::gpu::ldmatrix_m8n8_x4_b16(qa, sm.q + fa80_off128(warp * 16 + a_row_off, kd + a_col_h));
+#pragma unroll
+      for (int nt = 0; nt < 4; ++nt) {
+        uint32_t kb[2];
+        vx::gpu::ldmatrix_m8n8_x2_b16(kb, sm.kv + fa80_off128(nt * 8 + b_row_off, kd + b_col_h));
+        vx::gpu::mma_m16n8k16_f16_f16(
+            s_h2[nt][0], s_h2[nt][1],
+            qa[0], qa[1], qa[2], qa[3], kb[0], kb[1]);
+      }
+    }
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+      const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&s_h2[nt][0]));
+      const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&s_h2[nt][1]));
+      s_acc[nt][0] = f0.x; s_acc[nt][1] = f0.y;
+      s_acc[nt][2] = f1.x; s_acc[nt][3] = f1.y;
+    }
+#else
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+      s_acc[nt][0] = 0.0f; s_acc[nt][1] = 0.0f; s_acc[nt][2] = 0.0f; s_acc[nt][3] = 0.0f;
+    }
 #pragma unroll
     for (int ks = 0; ks < kD / 16; ++ks) {
       const int kd = ks * 16;
@@ -1409,6 +1446,7 @@ static __global__ void __launch_bounds__(256, 2) k_flash_prefill_m16n8k16_d128_s
             qa[0], qa[1], qa[2], qa[3], kb[0], kb[1]);
       }
     }
+#endif
     __syncthreads();
 
     // 3. Load V[32][128] into `sm.kv` immediately (overlapped with online softmax below before next sync!).
@@ -1435,11 +1473,18 @@ static __global__ void __launch_bounds__(256, 2) k_flash_prefill_m16n8k16_d128_s
     // 4. Pure-Register Online Softmax + Direct Register `pa[2][4]` Packing (ZERO `sm.p` SMEM round-trip!).
     const bool all_in_win = no_softcap && (t0 >= cta_full_min_t) && (t0 + kBK <= first_pos) && all_valid_warp;
     float lm0 = -1e30f, lm1 = -1e30f;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+    constexpr float kPostScale = 1.0f;  // `attn_scale` already baked into `sm.q`!
+#else
+    const float kPostScale = attn_scale;
+#endif
     if (all_in_win) {
 #pragma unroll
       for (int nt = 0; nt < 4; ++nt) {
-        s_acc[nt][0] *= attn_scale; s_acc[nt][1] *= attn_scale;
-        s_acc[nt][2] *= attn_scale; s_acc[nt][3] *= attn_scale;
+        if (kPostScale != 1.0f) {
+          s_acc[nt][0] *= kPostScale; s_acc[nt][1] *= kPostScale;
+          s_acc[nt][2] *= kPostScale; s_acc[nt][3] *= kPostScale;
+        }
         lm0 = fmaxf(lm0, fmaxf(s_acc[nt][0], s_acc[nt][1]));
         lm1 = fmaxf(lm1, fmaxf(s_acc[nt][2], s_acc[nt][3]));
       }
@@ -1450,7 +1495,7 @@ static __global__ void __launch_bounds__(256, 2) k_flash_prefill_m16n8k16_d128_s
         for (int e = 0; e < 2; ++e) {
           const int t = t0 + nt * 8 + 2 * t4 + e;
           if (vq0 && t < cta_t_end && t >= mp0 && t <= pq0) {
-            float v = s_acc[nt][e] * attn_scale;
+            float v = (kPostScale != 1.0f) ? (s_acc[nt][e] * kPostScale) : s_acc[nt][e];
             if (!no_softcap) v = softcap * tanhf(v / softcap);
             s_acc[nt][e] = v;
             lm0 = fmaxf(lm0, v);
@@ -1458,7 +1503,7 @@ static __global__ void __launch_bounds__(256, 2) k_flash_prefill_m16n8k16_d128_s
             s_acc[nt][e] = -1e30f;
           }
           if (vq1 && t < cta_t_end && t >= mp1 && t <= pq1) {
-            float v = s_acc[nt][2 + e] * attn_scale;
+            float v = (kPostScale != 1.0f) ? (s_acc[nt][2 + e] * kPostScale) : s_acc[nt][2 + e];
             if (!no_softcap) v = softcap * tanhf(v / softcap);
             s_acc[nt][2 + e] = v;
             lm1 = fmaxf(lm1, v);
@@ -1527,6 +1572,31 @@ static __global__ void __launch_bounds__(256, 2) k_flash_prefill_m16n8k16_d128_s
     __syncthreads();  // Wait for `sm.kv` V tile load to finish!
 
     // 5. P[16][32] * V[32][128] -> `o_acc[16][4]` via `ldmatrix.x4.trans` (`0` bank conflicts, `0` SMEM for P!).
+    //    On Ada/Blackwell (`sm_89+`), accumulate each `kBK=32` tile at 2x FULL-RATE `mma.m16n8k16.f16.f16`,
+    //    then promote directly into FP32 `o_acc` (0 overflow since P in [0,1], 0 long-context FP16 drift!).
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+#pragma unroll
+    for (int dg = 0; dg < 8; ++dg) {
+      uint32_t ot0_0 = 0u, ot0_1 = 0u, ot1_0 = 0u, ot1_1 = 0u;
+#pragma unroll
+      for (int k16 = 0; k16 < 2; ++k16) {
+        uint32_t vb[4];
+        vx::gpu::ldmatrix_m8n8_x4_trans_b16(vb, sm.kv + fa80_off128(k16 * 16 + a_row_off, dg * 16 + a_col_h));
+        vx::gpu::mma_m16n8k16_f16_f16(
+            ot0_0, ot0_1, pa[k16][0], pa[k16][1], pa[k16][2], pa[k16][3], vb[0], vb[1]);
+        vx::gpu::mma_m16n8k16_f16_f16(
+            ot1_0, ot1_1, pa[k16][0], pa[k16][1], pa[k16][2], pa[k16][3], vb[2], vb[3]);
+      }
+      const float2 f00 = __half22float2(*reinterpret_cast<const __half2*>(&ot0_0));
+      const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&ot0_1));
+      const float2 f10 = __half22float2(*reinterpret_cast<const __half2*>(&ot1_0));
+      const float2 f11 = __half22float2(*reinterpret_cast<const __half2*>(&ot1_1));
+      o_acc[dg * 2 + 0][0] += f00.x; o_acc[dg * 2 + 0][1] += f00.y;
+      o_acc[dg * 2 + 0][2] += f01.x; o_acc[dg * 2 + 0][3] += f01.y;
+      o_acc[dg * 2 + 1][0] += f10.x; o_acc[dg * 2 + 1][1] += f10.y;
+      o_acc[dg * 2 + 1][2] += f11.x; o_acc[dg * 2 + 1][3] += f11.y;
+    }
+#else
 #pragma unroll
     for (int k16 = 0; k16 < 2; ++k16) {
 #pragma unroll
@@ -1541,6 +1611,7 @@ static __global__ void __launch_bounds__(256, 2) k_flash_prefill_m16n8k16_d128_s
             pa[k16][0], pa[k16][1], pa[k16][2], pa[k16][3], vb[2], vb[3]);
       }
     }
+#endif
     __syncthreads();
   }
 
