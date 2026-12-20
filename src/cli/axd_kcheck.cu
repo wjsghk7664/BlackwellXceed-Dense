@@ -119,17 +119,25 @@ int run_gpu_kcheck(int device) {
     double sqnr = 0.0;
     const int rc = fitq128_encode_f32(device, static_cast<int>(tp), w_f32.data(), (N * K) / 128, w_q.data(), &sqnr);
 
-    // Golden reference dequantized matmul
+    // Golden reference dequantized matmul (+ CPU SQNR cross-check!)
     std::vector<float> y_ref(static_cast<size_t>(M) * N, 0.0f);
     std::vector<float> row_deq(static_cast<size_t>(K));
+    double cpu_err2 = 0.0, cpu_sig2 = 0.0;
     for (int r = 0; r < N; ++r) {
       vx::quant::dequant_row(tp, w_q.data() + static_cast<size_t>(r) * rb, K, row_deq.data());
+      for (int k = 0; k < K; ++k) {
+        const double wv = w_f32[static_cast<size_t>(r) * K + k];
+        const double dv = row_deq[k] - wv;
+        cpu_err2 += dv * dv;
+        cpu_sig2 += wv * wv;
+      }
       for (int m = 0; m < M; ++m) {
         double acc = 0.0;
         for (int k = 0; k < K; ++k) acc += static_cast<double>(row_deq[k]) * x_f32[static_cast<size_t>(m) * K + k];
         y_ref[static_cast<size_t>(m) * N + r] = static_cast<float>(acc);
       }
     }
+    const double cpu_sqnr = (cpu_err2 > 1e-30) ? (10.0 * std::log10(cpu_sig2 / cpu_err2)) : 99.0;
 
     // CPU AVX2 M=16 batched vs M=1 row-by-row strict bit invariance (BOTH Exact FP32 FMA & Fast vpmaddubsw INT8!)
     std::vector<float> y_avx_m16(static_cast<size_t>(M) * N, 0.0f);
@@ -228,7 +236,12 @@ int run_gpu_kcheck(int device) {
                     (cos_wmma > 0.999995) &&
                     (cos_sp > 0.999995) &&
                     (max_sp_invar_diff == 0.0f);
-    if (!ok) ++failures;
+    if (!ok) {
+      ++failures;
+      const uint16_t d0 = static_cast<uint16_t>(w_q[0]) | (static_cast<uint16_t>(w_q[1]) << 8);
+      std::printf("   [DIAG] cpu_SQNR=%.2f dB, blk0_d_bits=0x%04x, w_f32[0]=%.4f, deq[0]=%.4f\n",
+                  cpu_sqnr, static_cast<unsigned>(d0), w_f32[0], row_deq[0]);
+    }
     std::printf(" [%s] %-10s SQNR=%5.2f dB | FITQ-SP-m8n8k4 cos=%.7f (err=%.1e, M1/M16_diff=%.1e) | TC cos=%.7f\n",
                 ok ? "PASS" : "FAIL", std::string(vx::ggml_type_name(tp)).c_str(),
                 sqnr, cos_sp, max_sp_vs_ref_diff, max_sp_invar_diff, cos_tc);
@@ -1034,6 +1047,48 @@ int run_gpu_kcheck(int device) {
                   ok_mx ? "PASS" : "FAIL", std::string(vx::ggml_type_name(mxt)).c_str(), c1, c32);
     }
 
+    // 5b2) Direct GGML_F16 cuBLAS Tensor Core path (used by DFlash-2 conv_proj & selector_hidden!)
+    {
+      const uint32_t f16_t = static_cast<uint32_t>(vx::GgmlType::F16);
+      const size_t rb = static_cast<size_t>(K) * sizeof(__half);
+      const int M_f16 = 16;
+      std::vector<__half> w_f16(static_cast<size_t>(N_al) * K);
+      for (auto& h : w_f16) h = __float2half_rn(nd(rng));
+      std::vector<float> x_h(static_cast<size_t>(M_f16) * K);
+      for (float& v : x_h) v = nd(rng);
+      std::vector<float> y_ref(static_cast<size_t>(M_f16) * N_al, 0.0f);
+      for (int m = 0; m < M_f16; ++m) {
+        for (int r = 0; r < N_al; ++r) {
+          double acc = 0.0;
+          for (int k = 0; k < K; ++k) {
+            acc += static_cast<double>(__half2float(w_f16[static_cast<size_t>(r) * K + k])) * x_h[static_cast<size_t>(m) * K + k];
+          }
+          y_ref[static_cast<size_t>(m) * N_al + r] = static_cast<float>(acc);
+        }
+      }
+      uint8_t* d_w = nullptr;
+      float *d_x = nullptr, *d_y16 = nullptr;
+      __half* d_x16 = nullptr;
+      (void)cudaMalloc(&d_w, w_f16.size() * sizeof(__half));
+      (void)cudaMalloc(&d_x, x_h.size() * sizeof(float));
+      (void)cudaMalloc(&d_x16, x_h.size() * sizeof(__half));
+      (void)cudaMalloc(&d_y16, y_ref.size() * sizeof(float));
+      (void)cudaMemcpy(d_w, w_f16.data(), w_f16.size() * sizeof(__half), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(d_x, x_h.data(), x_h.size() * sizeof(float), cudaMemcpyHostToDevice);
+      kern::nvfp4_gpu::launch_cast_f32_to_f16_rows(nullptr, d_x, K, M_f16, K, d_x16);
+      kern::gpu::launch_dense_linear_cuda(nullptr, f16_t, d_w, rb, N_al, K, d_x, K, nullptr, nullptr, nullptr,
+                                          M_f16, d_y16, N_al, false, false, true, d_x16, false, nullptr, 0, false, 1.0f);
+      (void)cudaDeviceSynchronize();
+      std::vector<float> h_y16(y_ref.size());
+      (void)cudaMemcpy(h_y16.data(), d_y16, h_y16.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      (void)cudaFree(d_w); (void)cudaFree(d_x); (void)cudaFree(d_x16); (void)cudaFree(d_y16);
+      const double c16 = cosine_similarity(y_ref, h_y16);
+      const bool ok_f16 = (c16 > 0.99999);
+      if (!ok_f16) ++failures;
+      std::printf(" [%s] F16-Direct cuBLAS TC (M=%d, N=%d, K=%d): cos=%.7f\n",
+                  ok_f16 ? "PASS" : "FAIL", M_f16, N_al, K, c16);
+    }
+
     // 5c) End-to-End Muse-Glimmer: Pure NVFP4 + Windows 16GB Mixed (NVFP4 Attn/Head + VTQ_T3P5 FFN)
     struct BlackwellMuseCase { const char* label; uint32_t attn_t; uint32_t ffn_t; };
     const BlackwellMuseCase bm_cases[2] = {
@@ -1042,7 +1097,7 @@ int run_gpu_kcheck(int device) {
     };
     for (const auto& mc : bm_cases) {
       auto muse_bw = ref::make_synthetic_muse_glimmer_fitq(
-          /*n_layer=*/4, /*n_embd=*/256, /*n_ff=*/512, /*n_vocab=*/256,
+          /*n_layer=*/4, /*n_embd=*/512, /*n_ff=*/1536, /*n_vocab=*/256,
           mc.attn_t, /*swa_window=*/8, /*use_gpu_encoder=*/true, mc.ffn_t);
       auto bw_hw = plan::make_preset_card("rtx5060ti-16g-win");
       plan::PlanOptions bpo;
@@ -1095,8 +1150,9 @@ int run_gpu_kcheck(int device) {
       const bool ok_bm = (max_b_kl < 1.5e-3) && (b_greedy_ok >= static_cast<int>(b_toks.size()) - 1) &&
                          (b_pf_kl < 2e-4) && (b_pf_top == b_ref_last) && (b_spec_mm == 0);
       if (!ok_bm) ++failures;
-      std::printf(" [%s] Muse-Glimmer %s: gold_KL=%.2e, pf_KL=%.2e, spec_mm=%d/%zu\n",
-                  ok_bm ? "PASS" : "FAIL", mc.label, max_b_kl, b_pf_kl, b_spec_mm, bw_ar.size());
+      std::printf(" [%s] Muse-Glimmer %s: gold_KL=%.2e (greedy=%d/%zu), pf_KL=%.2e (top=%d/%d), spec_mm=%d/%zu\n",
+                  ok_bm ? "PASS" : "FAIL", mc.label, max_b_kl, b_greedy_ok, b_toks.size(),
+                  b_pf_kl, b_pf_top, b_ref_last, b_spec_mm, bw_ar.size());
     }
   }
 

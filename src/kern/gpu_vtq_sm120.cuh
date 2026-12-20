@@ -42,14 +42,19 @@ template <int NP>
 struct alignas(16) VtqSm120Smem {
   static constexpr int kChunkBlks = 4;                         // 4 * 128 = 512 cols per barrier
   static constexpr int kTokStrideU32 = kChunkBlks * 64 + 4;    // 260 uint32 (16B aligned, 260 % 32 == 4 -> 0 bank conflicts!)
+  static constexpr int kRowStrideW = 12;                       // 12 % 32 = 12 -> 8 rows hit all 8 multiples of 4 (0 conflicts!)
+  static constexpr int kQStrideW = 16 * kRowStrideW + 1;       // 193 % 32 = 1 -> 4 q slices hit offsets +0..+3 (0 conflicts!)
   vx::quant::vtq::VtqSmemCb cb;
   uint32_t x_h2[NP * 8][kTokStrideU32];                        // 8.3 KiB (NP=1) or 16.6 KiB (NP=2)
+  uint32_t w_u32[4][4 * kQStrideW];                            // 12.1 KiB zero-conflict decoded weight handoff (0 SHFL!)
   int is_last_split;
 };
 
 // Native `sm_80..sm_120a` `mma.sync.aligned.m16n8k16` Quadpair `VTQ 1.0` Tensor Core kernel (`M = 2..16`).
 //   - 4 warps (128 threads) per CTA -> 64 output rows per CTA (`16` rows / warp = two 8-row Quadpair super-tiles).
-//   - Zero weight SMEM, 0-bank-conflict SMEM-X staging, exact `M=2..8` vs `M=16` invariance under identical Split-K `S`.
+//   - 2-deep register software pipeline (`r_cur`/`r_nxt`) overlapped with SMEM-X staging & MMA compute.
+//   - Zero-bank-conflict SMEM weight handoff eliminates all 64 `__shfl_sync` instructions & halves live weight regs!
+//   - Exact `M=2..8` vs `M=16` invariance under identical Split-K `S`.
 template <int VTYPE, typename OutSegT, int NP, bool SPLIT_K = true, bool ALIGNED = true>
 __global__ void __launch_bounds__(128, 4) k_vtq_qp_tc_sm120(
     const uint8_t* __restrict__ weight_qp, int N, int K,
@@ -61,6 +66,8 @@ __global__ void __launch_bounds__(128, 4) k_vtq_qp_tc_sm120(
   static constexpr int BB = Traits<VTYPE>::kBlockBytes;
   static constexpr int TB = Traits<VTYPE>::kTileBytes;
   static constexpr int kChunkBlks = VtqSm120Smem<NP>::kChunkBlks;
+  static constexpr int kRowStrideW = VtqSm120Smem<NP>::kRowStrideW;
+  static constexpr int kQStrideW = VtqSm120Smem<NP>::kQStrideW;
   __shared__ VtqSm120Smem<NP> sm;
 
   const int tid = static_cast<int>(threadIdx.x);
@@ -70,6 +77,7 @@ __global__ void __launch_bounds__(128, 4) k_vtq_qp_tc_sm120(
   const int j_lane = lane_row(lane);
   const int g = lane >> 2;   // 0..7 (MMA row within 8-row tile, and token within 8-token pass)
   const int t4 = lane & 3;   // 0..3 (MMA col pair)
+  const int half_w = (t4 >> 1) & 1;
   const uint32_t byte_sel = (t4 & 1) ? 0x5352u : 0x5150u;
 
   init_vtq_smem_cb(sm.cb, tid);
@@ -103,11 +111,10 @@ __global__ void __launch_bounds__(128, 4) k_vtq_qp_tc_sm120(
                                    : nullptr;
     (void)tail_base;
 
-    auto load_tile_block = [&](int r_base, bool is_fast, const uint8_t* rg_base, int b,
-                               float& d_out, uint32_t (&mw)[8]) {
+    auto decode_and_store_tile = [&](int r_base, int r_slot_off, bool is_fast, const VtqQpRaw<VTYPE>& raw, int b,
+                                     float& d_out) {
+      uint32_t mw[8];
       if (is_fast) {
-        VtqQpRaw<VTYPE> raw;
-        vtq_qp_load_raw<VTYPE>(rg_base + static_cast<size_t>(b) * TB, lane, j_lane, raw);
         vtq_qp_decode_raw_cb<VTYPE>(raw, sm.cb, d_out, mw);
       } else if constexpr (!ALIGNED) {
         const int g_row = r_base + j_lane;
@@ -125,13 +132,23 @@ __global__ void __launch_bounds__(128, 4) k_vtq_qp_tc_sm120(
 #pragma unroll
         for (int z = 0; z < 8; ++z) mw[z] = 0x80808080u;
       }
+      uint32_t* dst = &sm.w_u32[warp][q_lane * kQStrideW + (r_slot_off + j_lane) * kRowStrideW];
+#pragma unroll
+      for (int z = 0; z < 8; ++z) dst[z] = mw[z];
     };
 
     const int src_d = make_lane(g, 0);
+    const int rd_off0 = g * kRowStrideW + half_w;
+    const int rd_off1 = (8 + g) * kRowStrideW + half_w;
 
     for (int b0 = b_start; b0 < b_end; b0 += kChunkBlks) {
       const int chunk_blks = min(kChunkBlks, b_end - b0);
       const int valid_u4 = chunk_blks * 16;
+
+      // Overlap first weight block's GDDR7 fetch BEHIND cooperative SMEM-X staging + __syncthreads()!
+      VtqQpRaw<VTYPE> r0_cur{}, r1_cur{};
+      if (fast0) vtq_qp_load_raw<VTYPE>(rg0_base + static_cast<size_t>(b0) * TB, lane, j_lane, r0_cur);
+      if (fast1) vtq_qp_load_raw<VTYPE>(rg1_base + static_cast<size_t>(b0) * TB, lane, j_lane, r1_cur);
 
       // Cooperatively stage `(NP * 8) x 64` uint4 (`128` threads -> `4 * NP` loads/thread, 16B aligned).
 #pragma unroll
@@ -152,10 +169,16 @@ __global__ void __launch_bounds__(128, 4) k_vtq_qp_tc_sm120(
       if (row0 < N) {
         for (int bl = 0; bl < chunk_blks; ++bl) {
           const int b = b0 + bl;
+          VtqQpRaw<VTYPE> r0_nxt{}, r1_nxt{};
+          if (bl + 1 < chunk_blks) {
+            if (fast0) vtq_qp_load_raw<VTYPE>(rg0_base + static_cast<size_t>(b + 1) * TB, lane, j_lane, r0_nxt);
+            if (fast1) vtq_qp_load_raw<VTYPE>(rg1_base + static_cast<size_t>(b + 1) * TB, lane, j_lane, r1_nxt);
+          }
+
           float d0_lane = 0.0f, d1_lane = 0.0f;
-          uint32_t mw0[8], mw1[8];
-          load_tile_block(row0, fast0, rg0_base, b, d0_lane, mw0);
-          load_tile_block(row1, fast1, rg1_base, b, d1_lane, mw1);
+          decode_and_store_tile(row0, 0, fast0, r0_cur, b, d0_lane);
+          decode_and_store_tile(row1, 8, fast1, r1_cur, b, d1_lane);
+          __syncwarp();
 
           const float d0_row = __shfl_sync(0xFFFFFFFFu, d0_lane, src_d);
           const float d1_row = __shfl_sync(0xFFFFFFFFu, d1_lane, src_d);
@@ -168,27 +191,18 @@ __global__ void __launch_bounds__(128, 4) k_vtq_qp_tc_sm120(
 
 #pragma unroll
           for (int q = 0; q < 4; ++q) {
-            const int src_q = make_lane(g, q);
+            const uint32_t* wp0 = &sm.w_u32[warp][q * kQStrideW + rd_off0];
+            const uint32_t* wp1 = &sm.w_u32[warp][q * kQStrideW + rd_off1];
             const uint32_t* xp0_q = xp0_blk + q * 16;
             const uint32_t* xp1_q = (NP == 2) ? (xp1_blk + q * 16) : nullptr;
 
 #pragma unroll
             for (int sub16 = 0; sub16 < 2; ++sub16) {
               const int base = sub16 * 4;
-              const uint32_t u0 = __shfl_sync(0xFFFFFFFFu, mw0[base + 0], src_q);
-              const uint32_t u1 = __shfl_sync(0xFFFFFFFFu, mw0[base + 1], src_q);
-              const uint32_t u2 = __shfl_sync(0xFFFFFFFFu, mw0[base + 2], src_q);
-              const uint32_t u3 = __shfl_sync(0xFFFFFFFFu, mw0[base + 3], src_q);
-
-              const uint32_t v0 = __shfl_sync(0xFFFFFFFFu, mw1[base + 0], src_q);
-              const uint32_t v1 = __shfl_sync(0xFFFFFFFFu, mw1[base + 1], src_q);
-              const uint32_t v2 = __shfl_sync(0xFFFFFFFFu, mw1[base + 2], src_q);
-              const uint32_t v3 = __shfl_sync(0xFFFFFFFFu, mw1[base + 3], src_q);
-
-              const uint32_t w0_lo = (t4 & 2) ? u1 : u0;
-              const uint32_t w0_hi = (t4 & 2) ? u3 : u2;
-              const uint32_t w1_lo = (t4 & 2) ? v1 : v0;
-              const uint32_t w1_hi = (t4 & 2) ? v3 : v2;
+              const uint32_t w0_lo = wp0[base];
+              const uint32_t w0_hi = wp0[base + 2];
+              const uint32_t w1_lo = wp1[base];
+              const uint32_t w1_hi = wp1[base + 2];
 
               const uint32_t a0 = vtq_byte2_to_half2_0x6000(w0_lo, byte_sel);
               const uint32_t a2 = vtq_byte2_to_half2_0x6000(w0_hi, byte_sel);
@@ -217,6 +231,8 @@ __global__ void __launch_bounds__(128, 4) k_vtq_qp_tc_sm120(
             acc1[2] = __fmaf_rn(d1_row, sub1[2], acc1[2]);
             acc1[3] = __fmaf_rn(d1_row, sub1[3], acc1[3]);
           }
+          r0_cur = r0_nxt;
+          r1_cur = r1_nxt;
         }
       }
       __syncthreads();

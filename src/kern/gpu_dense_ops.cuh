@@ -48,12 +48,18 @@ __device__ __forceinline__ float dev_gelu_tanh(float x) {
   return 0.5f * x * (1.0f + tanhf(inner));
 }
 
-// ---- 1. RMSNorm (`M` rows x `D` cols, with optional zero-copy mapped host mirror `y_mapped`) ----
+__device__ __forceinline__ __half clamp_to_f16(float v) {
+  v = isfinite(v) ? fminf(65504.0f, fmaxf(-65504.0f, v)) : 0.0f;
+  return __float2half_rn(v);
+}
+
+// ---- 1. RMSNorm (`M` rows x `D` cols, with optional zero-copy mapped host mirror `y_mapped` & fused FP16 cast `y_f16`) ----
 static __global__ void __launch_bounds__(256) k_rmsnorm_rows(
     const float* __restrict__ x, int ldx,
     const float* __restrict__ w, int D, float eps, bool add_unit_offset,
     float* __restrict__ y, int ldy,
-    float* __restrict__ y_mapped = nullptr, int ldm = 0) {
+    float* __restrict__ y_mapped = nullptr, int ldm = 0,
+    __half* __restrict__ y_f16 = nullptr) {
   __shared__ float warp_sums[8];
   const int m = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
@@ -61,13 +67,24 @@ static __global__ void __launch_bounds__(256) k_rmsnorm_rows(
   const int lane = tid & 31;
 
   const float* xm = x + static_cast<size_t>(m) * ldx;
-  float* ym = y + static_cast<size_t>(m) * ldy;
+  float* ym = y ? (y + static_cast<size_t>(m) * ldy) : nullptr;
   float* mm = y_mapped ? (y_mapped + static_cast<size_t>(m) * ldm) : nullptr;
+  __half* yf = y_f16 ? (y_f16 + static_cast<size_t>(m) * D) : nullptr;
 
   float sq = 0.0f;
-  for (int i = tid; i < D; i += 256) {
-    const float v = xm[i];
-    sq += v * v;
+  const bool vec4 = (((D & 3) == 0) && ((ldx & 3) == 0));
+  if (vec4) {
+    const int D4 = D >> 2;
+    const float4* x4 = reinterpret_cast<const float4*>(xm);
+    for (int i = tid; i < D4; i += 256) {
+      const float4 v4 = __ldg(x4 + i);
+      sq += v4.x * v4.x + v4.y * v4.y + v4.z * v4.z + v4.w * v4.w;
+    }
+  } else {
+    for (int i = tid; i < D; i += 256) {
+      const float v = xm[i];
+      sq += v * v;
+    }
   }
   sq = warp_reduce_sum(sq);
   if (lane == 0) warp_sums[warp] = sq;
@@ -81,15 +98,48 @@ static __global__ void __launch_bounds__(256) k_rmsnorm_rows(
   __syncthreads();
 
   const float inv_rms = warp_sums[0];
-  for (int i = tid; i < D; i += 256) {
-    float scale = inv_rms;
-    if (w) {
-      const float wi = w[i];
-      scale *= (add_unit_offset ? (1.0f + wi) : wi);
+  if (vec4 && (!ym || ((ldy & 3) == 0)) && (!mm || ((ldm & 3) == 0))) {
+    const int D4 = D >> 2;
+    const float4* x4 = reinterpret_cast<const float4*>(xm);
+    const float4* w4 = w ? reinterpret_cast<const float4*>(w) : nullptr;
+    float4* y4 = ym ? reinterpret_cast<float4*>(ym) : nullptr;
+    float4* m4 = mm ? reinterpret_cast<float4*>(mm) : nullptr;
+    uint2* yf4 = yf ? reinterpret_cast<uint2*>(yf) : nullptr;
+    for (int i = tid; i < D4; i += 256) {
+      const float4 xv = __ldg(x4 + i);
+      float4 ov;
+      if (w4) {
+        const float4 wv = __ldg(w4 + i);
+        ov.x = xv.x * (inv_rms * (add_unit_offset ? (1.0f + wv.x) : wv.x));
+        ov.y = xv.y * (inv_rms * (add_unit_offset ? (1.0f + wv.y) : wv.y));
+        ov.z = xv.z * (inv_rms * (add_unit_offset ? (1.0f + wv.z) : wv.z));
+        ov.w = xv.w * (inv_rms * (add_unit_offset ? (1.0f + wv.w) : wv.w));
+      } else {
+        ov.x = xv.x * inv_rms;
+        ov.y = xv.y * inv_rms;
+        ov.z = xv.z * inv_rms;
+        ov.w = xv.w * inv_rms;
+      }
+      if (y4) y4[i] = ov;
+      if (m4) m4[i] = ov;
+      if (yf4) {
+        const __half2 h0 = __halves2half2(clamp_to_f16(ov.x), clamp_to_f16(ov.y));
+        const __half2 h1 = __halves2half2(clamp_to_f16(ov.z), clamp_to_f16(ov.w));
+        yf4[i] = make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+      }
     }
-    const float out_v = xm[i] * scale;
-    ym[i] = out_v;
-    if (mm) mm[i] = out_v;
+  } else {
+    for (int i = tid; i < D; i += 256) {
+      float scale = inv_rms;
+      if (w) {
+        const float wi = w[i];
+        scale *= (add_unit_offset ? (1.0f + wi) : wi);
+      }
+      const float out_v = xm[i] * scale;
+      if (ym) ym[i] = out_v;
+      if (mm) mm[i] = out_v;
+      if (yf) yf[i] = clamp_to_f16(out_v);
+    }
   }
 }
 
@@ -1597,17 +1647,20 @@ static __global__ void __launch_bounds__(256) k_commit_kv_slot(
   }
 }
 
-// ---- 5. Fused GeGLU / SwiGLU (`h[M, N_ff] = act(gate) * up`) + Gate-Only Router (`g_act[M, N_cpu] = act(gate)`) ----
+// ---- 5. Fused GeGLU / SwiGLU (`h[M, N_ff] = act(gate) * up`, + optional fused FP16 output `out_f16`) ----
 static __global__ void __launch_bounds__(256) k_glu_activate(
     const float* gate,
     const float* __restrict__ up,
     int total_elems, bool is_geglu,
-    float* out) {
+    float* out,
+    __half* __restrict__ out_f16 = nullptr) {
   const int idx = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
   if (idx < total_elems) {
     const float g = gate[idx];
     const float u = up[idx];
-    out[idx] = (is_geglu ? dev_gelu_tanh(g) : dev_silu(g)) * u;
+    const float v = (is_geglu ? dev_gelu_tanh(g) : dev_silu(g)) * u;
+    if (out) out[idx] = v;
+    if (out_f16) out_f16[idx] = clamp_to_f16(v);
   }
 }
 
@@ -1622,15 +1675,18 @@ static __global__ void __launch_bounds__(256) k_gate_only_activate(
   }
 }
 
-// Multiplicative Sigmoid Attention Output Gate (`attn_out *= sigmoid(gate_proj(x_norm))`, Muse Glimmer 1.5!)
+// Multiplicative Sigmoid Attention Output Gate (`attn_out *= sigmoid(gate_proj(x_norm))`, + optional fused FP16 output!)
 static __global__ void __launch_bounds__(256) k_sigmoid_gate_mul_inplace(
     float* __restrict__ attn_out,
     const float* __restrict__ gate,
-    int total_elems) {
+    int total_elems,
+    __half* __restrict__ out_f16 = nullptr) {
   const int idx = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
   if (idx < total_elems) {
     const float g = gate[idx];
-    attn_out[idx] *= (1.0f / (1.0f + expf(-g)));
+    const float v = attn_out[idx] * (1.0f / (1.0f + expf(-g)));
+    attn_out[idx] = v;
+    if (out_f16) out_f16[idx] = clamp_to_f16(v);
   }
 }
 

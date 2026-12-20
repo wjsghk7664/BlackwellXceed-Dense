@@ -90,26 +90,27 @@ inline void pack_nvfp4_sp(const uint8_t* src, int nrows, size_t src_rb, uint8_t*
 
 #if defined(__CUDACC__)
 
-// Bit-exact device `UE4M3` -> FP32 scale (1-cycle `cvt.rn.f16x2.e4m3x2` on `sm_89+/sm_120a`, bit-exact fallback otherwise).
+// Branch-free bit-exact device `UE4M3` -> FP32 scale (`sm_89+/sm_120a` HW `cvt.rn.f16x2.e4m3x2` + `max.f16x2 0`).
 __device__ __forceinline__ float ue4m3_to_f32_dev(uint8_t b) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+  const uint32_t u = vx::gpu::cvt_ue4m3x2_to_f16x2_u32(static_cast<uint16_t>(b));
+  return __low2float(*reinterpret_cast<const __half2*>(&u));
+#else
   const uint8_t u = b & 0x7Fu;
   if (u == 0x7Fu) return 0.0f;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
-  const __half2 h2 = vx::quant::nvfp4::e4m3x2_to_half2_dev(static_cast<uint16_t>(u));
-  return __low2float(h2);
-#else
   return vx::quant::nvfp4::ue4m3_to_f32(u);
 #endif
 }
 
-// Bit-exact device `UE4M3` -> `__half2` duplicated scale `(d, d)` on `sm_89+/sm_120a`.
+// Branch-free bit-exact device `UE4M3` -> `__half2` duplicated scale `(d, d)` on `sm_89+/sm_120a`.
 __device__ __forceinline__ __half2 ue4m3_to_half2_dev(uint8_t b) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+  const uint16_t dup = static_cast<uint16_t>(b) | (static_cast<uint16_t>(b) << 8);
+  const uint32_t u = vx::gpu::cvt_ue4m3x2_to_f16x2_u32(dup);
+  return *reinterpret_cast<const __half2*>(&u);
+#else
   const uint8_t u = b & 0x7Fu;
   if (u == 0x7Fu) return __float2half2_rn(0.0f);
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
-  const uint16_t dup = static_cast<uint16_t>(u) | (static_cast<uint16_t>(u) << 8);
-  return vx::quant::nvfp4::e4m3x2_to_half2_dev(dup);
-#else
   return __float2half2_rn(vx::quant::nvfp4::ue4m3_to_f32(u));
 #endif
 }
@@ -212,21 +213,30 @@ __global__ void __launch_bounds__(128, 6) k_nvfp4_sp_m1_sm120(
     const uint4* x_u4_base = reinterpret_cast<const uint4*>(x_f16);
     if (fast_sp) {
       const uint8_t* rg_base = weight_sp + static_cast<size_t>(row0 >> 3) * nb * kNvfp4TileBytes;
+      // 2-deep register software pipeline with streaming `L1::no_allocate` weight loads (zero L1 activation eviction!):
+      const uint8_t* tp0 = rg_base + static_cast<size_t>(b_start) * kNvfp4TileBytes;
+      uint8_t sc_cur = vx::gpu::ld_nc_noalloc_u8(tp0 + lane);
+      uint2 q2_cur = vx::gpu::ld_nc_noalloc_u2(reinterpret_cast<const uint2*>(tp0 + 32) + lane);
       for (int b = b_start; b < b_end; ++b) {
-        const uint8_t* tp = rg_base + static_cast<size_t>(b) * kNvfp4TileBytes;
-        const float sc = ue4m3_to_f32_dev(__ldg(tp + lane));
-        const uint2 q2 = __ldg(reinterpret_cast<const uint2*>(tp + 32) + lane);
+        uint8_t sc_nxt = 0u;
+        uint2 q2_nxt = make_uint2(0u, 0u);
+        if (b + 1 < b_end) {
+          const uint8_t* tp_n = rg_base + static_cast<size_t>(b + 1) * kNvfp4TileBytes;
+          sc_nxt = vx::gpu::ld_nc_noalloc_u8(tp_n + lane);
+          q2_nxt = vx::gpu::ld_nc_noalloc_u2(reinterpret_cast<const uint2*>(tp_n + 32) + lane);
+        }
+        const float sc = ue4m3_to_f32_dev(sc_cur);
         const uint4 x0 = __ldg(x_u4_base + static_cast<size_t>(b) * 8 + sb * 2 + 0);
         const uint4 x1 = __ldg(x_u4_base + static_cast<size_t>(b) * 8 + sb * 2 + 1);
 
-        const __half2 w0 = fp4x2_to_half2(static_cast<uint8_t>(q2.x & 0xFFu));
-        const __half2 w1 = fp4x2_to_half2(static_cast<uint8_t>((q2.x >> 8) & 0xFFu));
-        const __half2 w2 = fp4x2_to_half2(static_cast<uint8_t>((q2.x >> 16) & 0xFFu));
-        const __half2 w3 = fp4x2_to_half2(static_cast<uint8_t>(q2.x >> 24));
-        const __half2 w4 = fp4x2_to_half2(static_cast<uint8_t>(q2.y & 0xFFu));
-        const __half2 w5 = fp4x2_to_half2(static_cast<uint8_t>((q2.y >> 8) & 0xFFu));
-        const __half2 w6 = fp4x2_to_half2(static_cast<uint8_t>((q2.y >> 16) & 0xFFu));
-        const __half2 w7 = fp4x2_to_half2(static_cast<uint8_t>(q2.y >> 24));
+        const __half2 w0 = fp4x2_to_half2(static_cast<uint8_t>(q2_cur.x & 0xFFu));
+        const __half2 w1 = fp4x2_to_half2(static_cast<uint8_t>((q2_cur.x >> 8) & 0xFFu));
+        const __half2 w2 = fp4x2_to_half2(static_cast<uint8_t>((q2_cur.x >> 16) & 0xFFu));
+        const __half2 w3 = fp4x2_to_half2(static_cast<uint8_t>(q2_cur.x >> 24));
+        const __half2 w4 = fp4x2_to_half2(static_cast<uint8_t>(q2_cur.y & 0xFFu));
+        const __half2 w5 = fp4x2_to_half2(static_cast<uint8_t>((q2_cur.y >> 8) & 0xFFu));
+        const __half2 w6 = fp4x2_to_half2(static_cast<uint8_t>((q2_cur.y >> 16) & 0xFFu));
+        const __half2 w7 = fp4x2_to_half2(static_cast<uint8_t>(q2_cur.y >> 24));
 
         __half2 h0 = __hmul2(w0, *reinterpret_cast<const __half2*>(&x0.x));
         __half2 h1 = __hmul2(w1, *reinterpret_cast<const __half2*>(&x0.y));
@@ -240,6 +250,8 @@ __global__ void __launch_bounds__(128, 6) k_nvfp4_sp_m1_sm120(
         const float2 f0 = __half22float2(h0);
         const float2 f1 = __half22float2(h1);
         acc = __fmaf_rn(sc, (f0.x + f0.y) + (f1.x + f1.y), acc);
+        sc_cur = sc_nxt;
+        q2_cur = q2_nxt;
       }
     } else if constexpr (!ALIGNED) {
       if (g_row < N) {
@@ -326,7 +338,7 @@ struct alignas(16) Nvfp4TcSmem {
 };
 
 template <typename OutSegT, int NP, bool SPLIT_K = true, bool ALIGNED = true>
-__global__ void __launch_bounds__(128, 4) k_nvfp4_sp_tc_sm120(
+__global__ void __launch_bounds__(128, 6) k_nvfp4_sp_tc_sm120(
     const uint8_t* __restrict__ weight_sp, int N, int K,
     const __half* __restrict__ x_f16, int M,
     OutSegT out_segs, bool accumulate,
@@ -368,28 +380,28 @@ __global__ void __launch_bounds__(128, 4) k_nvfp4_sp_tc_sm120(
                                    : nullptr;
     (void)tail_base;
 
-    auto load_nvfp4_lane = [&](int r_base, bool is_fast, const uint8_t* rg_base, int b,
-                               float& sc_out, uint2& q2_out) {
+    auto load_nvfp4_lane_raw = [&](int r_base, bool is_fast, const uint8_t* rg_base, int b,
+                                   uint8_t& sc_u8_out, uint2& q2_out) {
       if (is_fast) {
         const uint8_t* tp = rg_base + static_cast<size_t>(b) * kNvfp4TileBytes;
-        sc_out = ue4m3_to_f32_dev(__ldg(tp + lane));
-        q2_out = __ldg(reinterpret_cast<const uint2*>(tp + 32) + lane);
+        sc_u8_out = vx::gpu::ld_nc_noalloc_u8(tp + lane);
+        q2_out = vx::gpu::ld_nc_noalloc_u2(reinterpret_cast<const uint2*>(tp + 32) + lane);
       } else if constexpr (!ALIGNED) {
         const int g_row = r_base + g;
         if (g_row < N) {
           const uint8_t* blk = tail_base + (static_cast<size_t>(g_row - full_rows) * nb + b) * kNvfp4BlockBytes;
-          sc_out = ue4m3_to_f32_dev(__ldg(blk + t4));
+          sc_u8_out = vx::gpu::ld_nc_noalloc_u8(blk + t4);
           const uint8_t* p = blk + 4 + t4 * 8;
           q2_out.x = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
                      (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
           q2_out.y = static_cast<uint32_t>(p[4]) | (static_cast<uint32_t>(p[5]) << 8) |
                      (static_cast<uint32_t>(p[6]) << 16) | (static_cast<uint32_t>(p[7]) << 24);
         } else {
-          sc_out = 0.0f;
+          sc_u8_out = 0u;
           q2_out = make_uint2(0u, 0u);
         }
       } else {
-        sc_out = 0.0f;
+        sc_u8_out = 0u;
         q2_out = make_uint2(0u, 0u);
       }
     };
@@ -399,6 +411,14 @@ __global__ void __launch_bounds__(128, 4) k_nvfp4_sp_tc_sm120(
     for (int b0 = b_start; b0 < b_end; b0 += kChunkBlks) {
       const int chunk_blks = min(kChunkBlks, b_end - b0);
       const int valid_u4 = chunk_blks * 8;
+
+      // Overlap first weight block's GDDR7 fetch BEHIND cooperative SMEM-X staging + __syncthreads()!
+      uint8_t sc0_cur = 0u, sc1_cur = 0u;
+      uint2 q0_cur = make_uint2(0u, 0u), q1_cur = make_uint2(0u, 0u);
+      if (row0 < N) {
+        load_nvfp4_lane_raw(row0, fast0, rg0_base, b0, sc0_cur, q0_cur);
+        load_nvfp4_lane_raw(row1, fast1, rg1_base, b0, sc1_cur, q1_cur);
+      }
 
       // Cooperatively stage `(NP * 8) x 64` uint4 (`128` threads -> `4 * NP` coalesced loads/thread).
 #pragma unroll
@@ -418,11 +438,20 @@ __global__ void __launch_bounds__(128, 4) k_nvfp4_sp_tc_sm120(
 
       if (row0 < N) {
         for (int bl = 0; bl < chunk_blks; ++bl) {
-          const int b = b0 + bl;
-          float sc0_lane = 0.0f, sc1_lane = 0.0f;
-          uint2 q0_lane = make_uint2(0u, 0u), q1_lane = make_uint2(0u, 0u);
-          load_nvfp4_lane(row0, fast0, rg0_base, b, sc0_lane, q0_lane);
-          load_nvfp4_lane(row1, fast1, rg1_base, b, sc1_lane, q1_lane);
+          uint8_t sc0_nxt = 0u, sc1_nxt = 0u;
+          uint2 q0_nxt = make_uint2(0u, 0u), q1_nxt = make_uint2(0u, 0u);
+          if (bl + 1 < chunk_blks) {
+            const int bn = b0 + bl + 1;
+            load_nvfp4_lane_raw(row0, fast0, rg0_base, bn, sc0_nxt, q0_nxt);
+            load_nvfp4_lane_raw(row1, fast1, rg1_base, bn, sc1_nxt, q1_nxt);
+          }
+
+          // 0-ULP pre-scaled FP16 (`__half(e2m1 * ue4m3)` is bit-exact across all 2,032 pairs!) ->
+          // direct accumulation into `acc0`/`acc1` inside `mma_m16n8k16` (0 sub-acc regs, 0 FP32 FMAs!).
+          const __half2 sh0_lane = ue4m3_to_half2_dev(sc0_cur);
+          const __half2 sh1_lane = ue4m3_to_half2_dev(sc1_cur);
+          const uint32_t sc0_h2_lane = *reinterpret_cast<const uint32_t*>(&sh0_lane);
+          const uint32_t sc1_h2_lane = *reinterpret_cast<const uint32_t*>(&sh1_lane);
 
           const uint32_t* xp0_blk = sm.x_h2[g] + bl * 32;
           const uint32_t* xp1_blk = (NP == 2) ? (sm.x_h2[8 + g] + bl * 32) : nullptr;
@@ -430,39 +459,37 @@ __global__ void __launch_bounds__(128, 4) k_nvfp4_sp_tc_sm120(
 #pragma unroll
           for (int sb = 0; sb < 4; ++sb) {
             const int src = (g << 2) | sb;
-            const float sc0_sb = __shfl_sync(0xFFFFFFFFu, sc0_lane, src);
-            const float sc1_sb = __shfl_sync(0xFFFFFFFFu, sc1_lane, src);
-            const uint32_t q0_lo = __shfl_sync(0xFFFFFFFFu, q0_lane.x, src);
-            const uint32_t q0_hi = __shfl_sync(0xFFFFFFFFu, q0_lane.y, src);
-            const uint32_t q1_lo = __shfl_sync(0xFFFFFFFFu, q1_lane.x, src);
-            const uint32_t q1_hi = __shfl_sync(0xFFFFFFFFu, q1_lane.y, src);
+            const uint32_t sc0_u = __shfl_sync(0xFFFFFFFFu, sc0_h2_lane, src);
+            const uint32_t sc1_u = __shfl_sync(0xFFFFFFFFu, sc1_h2_lane, src);
+            const uint32_t q0_lo = __shfl_sync(0xFFFFFFFFu, q0_cur.x, src);
+            const uint32_t q0_hi = __shfl_sync(0xFFFFFFFFu, q0_cur.y, src);
+            const uint32_t q1_lo = __shfl_sync(0xFFFFFFFFu, q1_cur.x, src);
+            const uint32_t q1_hi = __shfl_sync(0xFFFFFFFFu, q1_cur.y, src);
 
-            const uint32_t a0 = vx::gpu::cvt_e2m1x2_to_f16x2_u32(static_cast<uint8_t>((q0_lo >> shift_t4) & 0xFFu));
-            const uint32_t a2 = vx::gpu::cvt_e2m1x2_to_f16x2_u32(static_cast<uint8_t>((q0_hi >> shift_t4) & 0xFFu));
-            const uint32_t a1 = vx::gpu::cvt_e2m1x2_to_f16x2_u32(static_cast<uint8_t>((q1_lo >> shift_t4) & 0xFFu));
-            const uint32_t a3 = vx::gpu::cvt_e2m1x2_to_f16x2_u32(static_cast<uint8_t>((q1_hi >> shift_t4) & 0xFFu));
+            const __half2 sh0 = *reinterpret_cast<const __half2*>(&sc0_u);
+            const __half2 sh1 = *reinterpret_cast<const __half2*>(&sc1_u);
+            const __half2 ha0 = __hmul2(fp4x2_to_half2(static_cast<uint8_t>((q0_lo >> shift_t4) & 0xFFu)), sh0);
+            const __half2 ha2 = __hmul2(fp4x2_to_half2(static_cast<uint8_t>((q0_hi >> shift_t4) & 0xFFu)), sh0);
+            const __half2 ha1 = __hmul2(fp4x2_to_half2(static_cast<uint8_t>((q1_lo >> shift_t4) & 0xFFu)), sh1);
+            const __half2 ha3 = __hmul2(fp4x2_to_half2(static_cast<uint8_t>((q1_hi >> shift_t4) & 0xFFu)), sh1);
 
-            {
-              float sub0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-              const uint32_t b0_0 = xp0_blk[sb * 8 + t4];
-              const uint32_t b0_1 = xp0_blk[sb * 8 + t4 + 4];
-              vx::gpu::mma_m16n8k16_f32_f16(sub0[0], sub0[1], sub0[2], sub0[3], a0, a1, a2, a3, b0_0, b0_1);
-              acc0[0] = __fmaf_rn(sc0_sb, sub0[0], acc0[0]);
-              acc0[1] = __fmaf_rn(sc0_sb, sub0[1], acc0[1]);
-              acc0[2] = __fmaf_rn(sc1_sb, sub0[2], acc0[2]);
-              acc0[3] = __fmaf_rn(sc1_sb, sub0[3], acc0[3]);
-            }
+            const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&ha0);
+            const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&ha2);
+            const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&ha1);
+            const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&ha3);
+
+            const uint32_t b0_0 = xp0_blk[sb * 8 + t4];
+            const uint32_t b0_1 = xp0_blk[sb * 8 + t4 + 4];
+            vx::gpu::mma_m16n8k16_f32_f16(acc0[0], acc0[1], acc0[2], acc0[3], a0, a1, a2, a3, b0_0, b0_1);
+
             if constexpr (NP == 2) {
-              float sub1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
               const uint32_t b1_0 = xp1_blk[sb * 8 + t4];
               const uint32_t b1_1 = xp1_blk[sb * 8 + t4 + 4];
-              vx::gpu::mma_m16n8k16_f32_f16(sub1[0], sub1[1], sub1[2], sub1[3], a0, a1, a2, a3, b1_0, b1_1);
-              acc1[0] = __fmaf_rn(sc0_sb, sub1[0], acc1[0]);
-              acc1[1] = __fmaf_rn(sc0_sb, sub1[1], acc1[1]);
-              acc1[2] = __fmaf_rn(sc1_sb, sub1[2], acc1[2]);
-              acc1[3] = __fmaf_rn(sc1_sb, sub1[3], acc1[3]);
+              vx::gpu::mma_m16n8k16_f32_f16(acc1[0], acc1[1], acc1[2], acc1[3], a0, a1, a2, a3, b1_0, b1_1);
             }
           }
+          sc0_cur = sc0_nxt; sc1_cur = sc1_nxt;
+          q0_cur = q0_nxt;   q1_cur = q1_nxt;
         }
       }
       __syncthreads();
@@ -571,8 +598,8 @@ static __global__ void __launch_bounds__(256, 4) k_unpack_nvfp4_strip_f16_sm120(
     uint2 q2;
     if (fast_sp) {
       const uint8_t* tp = weight + (static_cast<size_t>(base_rg + rg_loc) * nb + b) * kNvfp4TileBytes;
-      sc_h2 = ue4m3_to_half2_dev(__ldg(tp + lane));
-      q2 = __ldg(reinterpret_cast<const uint2*>(tp + 32) + lane);
+      sc_h2 = ue4m3_to_half2_dev(vx::gpu::ld_nc_noalloc_u8(tp + lane));
+      q2 = vx::gpu::ld_nc_noalloc_u2(reinterpret_cast<const uint2*>(tp + 32) + lane);
     } else {
       const int g_row = row_offset + r_out;
       if (is_sp && g_row < full_rows) {
@@ -580,14 +607,14 @@ static __global__ void __launch_bounds__(256, 4) k_unpack_nvfp4_strip_f16_sm120(
         const int rj = g_row & 7;
         const int sl = (rj << 2) | sb;
         const uint8_t* tp = weight + (static_cast<size_t>(mt) * nb + b) * kNvfp4TileBytes;
-        sc_h2 = ue4m3_to_half2_dev(__ldg(tp + sl));
-        q2 = __ldg(reinterpret_cast<const uint2*>(tp + 32) + sl);
+        sc_h2 = ue4m3_to_half2_dev(vx::gpu::ld_nc_noalloc_u8(tp + sl));
+        q2 = vx::gpu::ld_nc_noalloc_u2(reinterpret_cast<const uint2*>(tp + 32) + sl);
       } else {
         const uint8_t* blk = is_sp
             ? (weight + static_cast<size_t>(full_rows >> 3) * nb * kNvfp4TileBytes +
                (static_cast<size_t>(g_row - full_rows) * nb + b) * kNvfp4BlockBytes)
             : (weight + (static_cast<size_t>(g_row) * nb + b) * kNvfp4BlockBytes);
-        sc_h2 = ue4m3_to_half2_dev(__ldg(blk + sb));
+        sc_h2 = ue4m3_to_half2_dev(vx::gpu::ld_nc_noalloc_u8(blk + sb));
         const uint8_t* p = blk + 4 + sb * 8;
         q2.x = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
                (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);

@@ -1133,10 +1133,10 @@ void unpack_fitq_rows_typed_avx2(const uint8_t* src, size_t src_rb, int nrows, i
 void generic_linear_range_scalar(uint32_t type, const uint8_t* weight, size_t rb,
                                  int r0, int r1, int y_row_offset, int ncols,
                                  const float* x, int ldx, int M,
-                                 float* y, int ldy, bool accumulate) {
+                                 float* y, int ldy, bool accumulate, float scale2 = 1.0f) {
   std::vector<float> w_row(static_cast<size_t>(ncols));
   for (int i = r0; i < r1; ++i) {
-    vx::quant::dequant_row(type, weight + static_cast<size_t>(i) * rb, ncols, w_row.data());
+    vx::quant::dequant_row_scaled(type, weight + static_cast<size_t>(i) * rb, ncols, scale2, w_row.data());
     const int out_col = y_row_offset + i;
     for (int r = 0; r < M; ++r) {
       const float* xr = x + static_cast<size_t>(r) * ldx;
@@ -1593,9 +1593,11 @@ void CpuFfnPool::run_phase1_worker(int tid) {
   std::vector<float> wu(static_cast<size_t>(job_slice_.n_embd));
   for (int i = local_r0; i < local_r1; ++i) {
     if (!job_slice_.gate_act_in && gate_ptr) {
-      vx::quant::dequant_row(job_slice_.type, gate_ptr + static_cast<size_t>(i) * job_slice_.rb_gu, job_slice_.n_embd, wg.data());
+      vx::quant::dequant_row_scaled(job_slice_.type, gate_ptr + static_cast<size_t>(i) * job_slice_.rb_gu,
+                                    job_slice_.n_embd, job_slice_.gate_scale2, wg.data());
     }
-    vx::quant::dequant_row(job_slice_.type, up_ptr + static_cast<size_t>(i) * job_slice_.rb_gu, job_slice_.n_embd, wu.data());
+    vx::quant::dequant_row_scaled(job_slice_.type, up_ptr + static_cast<size_t>(i) * job_slice_.rb_gu,
+                                  job_slice_.n_embd, job_slice_.up_scale2, wu.data());
     const int g_idx = global_off + i;
     for (int r = 0; r < job_M_; ++r) {
       const float* xr = job_x_ + static_cast<size_t>(r) * job_ldx_;
@@ -1679,7 +1681,7 @@ void CpuFfnPool::run_phase2_worker(int tid) {
 #endif
   generic_linear_range_scalar(job_slice_.type, down_ptr, job_slice_.rb_down,
                               local_r0, local_r1, y_off, job_slice_.n_cpu, h_mid_.data(), job_slice_.n_cpu,
-                              job_M_, job_y_, job_ldy_, false);
+                              job_M_, job_y_, job_ldy_, false, job_slice_.down_scale2);
 }
 
 void CpuFfnPool::run_sparse_geglu_worker(int tid) {

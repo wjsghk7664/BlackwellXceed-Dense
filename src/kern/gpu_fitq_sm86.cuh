@@ -2645,6 +2645,7 @@ inline void launch_vtq_qp_tc_sm70_typed(cudaStream_t stream, const uint8_t* d_w_
   // Target `2 * sms` (`160` CTAs on `n_tiles_64` -> `S = 2` on `N=6656` wo/down = `208` m16 / `416` m8 CTAs = 0.87 waves,
   // `S = 1` on `N=8704` QKV+Gate -> zero 1.13-wave tail & zero Split-K reduction overhead!).
   const int sms = current_device_sms();
+  const int cc_maj = current_device_cc_major();
   const int n_tiles_64 = (N + 63) / 64;
   const int n_tiles_32 = (N + 31) / 32;
   const int nb = K >> 7;
@@ -2652,12 +2653,12 @@ inline void launch_vtq_qp_tc_sm70_typed(cudaStream_t stream, const uint8_t* d_w_
   int S = 1;
   float* d_ws = nullptr;
   unsigned int* d_cnt = nullptr;
-  if (N <= VoltaSplitKScratch::kMaxRows && nb_split >= 2 && n_tiles_64 < 2 * sms) {
+  const int target_ctas_tc = (cc_maj >= 8) ? ((K >= 16384) ? (8 * sms) : (6 * sms)) : (2 * sms);
+  if (N <= VoltaSplitKScratch::kMaxRows && nb_split >= 2 && n_tiles_64 < target_ctas_tc) {
     const auto sc = get_volta_splitk_scratch();
     if (sc.d_ws && sc.d_cnt) {
-      const int target_ctas = (nb >= 32) ? (2 * sms) : (2 * sms);
       S = std::min({VoltaSplitKScratch::kMaxSplits, nb_split,
-                    std::max(1, (target_ctas + n_tiles_64 / 2) / std::max(1, n_tiles_64))});
+                    std::max(1, (target_ctas_tc + n_tiles_64 / 2) / std::max(1, n_tiles_64))});
       d_ws = sc.d_ws;
       d_cnt = sc.d_cnt;
     }
@@ -3168,11 +3169,12 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
     int S = 1;
     float* d_ws = nullptr;
     unsigned int* d_cnt = nullptr;
-    if (N <= VoltaSplitKScratch::kMaxRows && nb_split >= 2 && n_tiles_64 < 2 * sms) {
+    const int target_ctas_tc = (cc_maj >= 8) ? ((K >= 16384) ? (8 * sms) : (6 * sms)) : (2 * sms);
+    if (N <= VoltaSplitKScratch::kMaxRows && nb_split >= 2 && n_tiles_64 < target_ctas_tc) {
       const auto sc = get_volta_splitk_scratch();
       if (sc.d_ws && sc.d_cnt) {
         S = std::min({VoltaSplitKScratch::kMaxSplits, nb_split,
-                      std::max(1, (2 * sms + n_tiles_64 / 2) / std::max(1, n_tiles_64))});
+                      std::max(1, (target_ctas_tc + n_tiles_64 / 2) / std::max(1, n_tiles_64))});
         d_ws = sc.d_ws;
         d_cnt = sc.d_cnt;
       }
@@ -3407,6 +3409,35 @@ inline void launch_dense_linear_segs_cuda(cudaStream_t stream, uint32_t type,
         return;
       default:
         break;
+    }
+  }
+  if (type == static_cast<uint32_t>(vx::GgmlType::F16) && !exact_fp32 && allow_tc &&
+      M >= 2 && d_x_rot_f16 != nullptr && (K & 7) == 0 && rb == static_cast<size_t>(K) * sizeof(__half)) {
+    bool segs_ok = true;
+    for (int s = 0; s < out_segs.nseg; ++s) {
+      const int seg_start = (s == 0) ? 0 : out_segs.end_row[s - 1];
+      const int seg_rows = out_segs.end_row[s] - seg_start;
+      if (out_segs.y[s] && seg_rows > 0 && ((seg_rows & 7) != 0 || (out_segs.ldy[s] & 7) != 0)) {
+        segs_ok = false;
+        break;
+      }
+    }
+    if (segs_ok) {
+      const float beta = accumulate ? 1.0f : 0.0f;
+      bool all_ok = true;
+      for (int s = 0; s < out_segs.nseg && all_ok; ++s) {
+        const int seg_start = (s == 0) ? 0 : out_segs.end_row[s - 1];
+        const int seg_rows = out_segs.end_row[s] - seg_start;
+        float* seg_y = out_segs.y[s];
+        const int seg_ldy = out_segs.ldy[s];
+        if (!seg_y || seg_rows <= 0) continue;
+        const __half* w_seg = reinterpret_cast<const __half*>(d_w + static_cast<size_t>(seg_start) * rb);
+        if (!dynamic_cublas().gemm_f16_tn_f32(stream, seg_rows, M, K, out_segs.scale[s],
+                                              w_seg, K, d_x_rot_f16, K, beta, seg_y, seg_ldy)) {
+          all_ok = false;
+        }
+      }
+      if (all_ok) return;
     }
   }
   const int grid = (N + 7) / 8;

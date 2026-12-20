@@ -736,7 +736,11 @@ __device__ __forceinline__ uint32_t vtq_ld32(const uint32_t* p) {
 #if defined(__CUDA_ARCH__)
   if constexpr (STREAM_CS) {
     uint32_t v;
+#if (__CUDA_ARCH__ >= 800)
+    asm("ld.global.nc.L1::no_allocate.u32 %0, [%1];" : "=r"(v) : "l"(p));
+#else
     asm("ld.global.cs.nc.u32 %0, [%1];" : "=r"(v) : "l"(p));
+#endif
     return v;
   } else {
     return __ldg(p);
@@ -751,7 +755,11 @@ __device__ __forceinline__ uint2 vtq_ld64(const uint2* p) {
 #if defined(__CUDA_ARCH__)
   if constexpr (STREAM_CS) {
     uint2 v;
+#if (__CUDA_ARCH__ >= 800)
+    asm("ld.global.nc.L1::no_allocate.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
+#else
     asm("ld.global.cs.nc.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
+#endif
     return v;
   } else {
     return __ldg(p);
@@ -766,7 +774,11 @@ __device__ __forceinline__ uint4 vtq_ld128(const uint4* p) {
 #if defined(__CUDA_ARCH__)
   if constexpr (STREAM_CS) {
     uint4 v;
+#if (__CUDA_ARCH__ >= 800)
+    asm("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+#else
     asm("ld.global.cs.nc.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+#endif
     return v;
   } else {
     return __ldg(p);

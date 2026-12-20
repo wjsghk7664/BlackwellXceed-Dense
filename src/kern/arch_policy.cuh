@@ -494,6 +494,145 @@ __device__ __forceinline__ void mma_m16n8k64_nvfp4_ue4m3(
 #endif
 }
 
+// Native Blackwell 5th-gen FULL-RATE FP8 Tensor Core (`mxf8f6f4.block_scale.scale_vec::1X`, avoids GeForce sm_120 plain-FP8 FP32-accum halving!).
+// Pass `sfa = sfb = 0x7Fu` (`2^0 = 1.0`) for unit-scaled FP8 or per-32 UE8M0 block scales for native MXFP8!
+__device__ __forceinline__ void mma_m16n8k32_mxfp8_ue8m0(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1,
+    uint32_t sfa, uint32_t sfb) {
+#if VX_ARCH_HAS_MMA_SM120_FP4
+  asm volatile(
+      "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, "
+      "{%10}, {0, 0}, {%11}, {0, 0};\n"
+      : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+  (void)sfa; (void)sfb;
+  mma_m16n8k32_f32_e4m3(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+#else
+  (void)d0; (void)d1; (void)d2; (void)d3;
+  (void)a0; (void)a1; (void)a2; (void)a3;
+  (void)b0; (void)b1; (void)sfa; (void)sfb;
+#endif
+}
+
+// Native Blackwell 2x FP32 -> packed FP4 E2M1x2 (`lo` -> low nibble, `hi` -> high nibble; 1-cycle HW PTX on sm_100a/sm_120a).
+__device__ __forceinline__ uint8_t cvt_f32x2_to_e2m1x2_u8(float lo, float hi) {
+#if VX_ARCH_HAS_HW_FP4_CVT
+  uint16_t out16 = 0u;
+  asm("{ .reg .b8 __vx_p;\n"
+      "  cvt.rn.satfinite.e2m1x2.f32 __vx_p, %2, %1;\n"
+      "  mov.b16 %0, {__vx_p, __vx_p}; }\n"
+      : "=h"(out16)
+      : "f"(lo), "f"(hi));
+  return static_cast<uint8_t>(out16 & 0xFFu);
+#else
+  auto q1 = [](float v) -> uint8_t {
+    const uint8_t sign = (v < 0.0f) ? 8u : 0u;
+    const float a = fabsf(v);
+    uint8_t mag = 0u;
+    if (a < 0.25f) mag = 0u;
+    else if (a < 0.75f) mag = 1u;
+    else if (a <= 1.25f) mag = 2u;
+    else if (a < 1.75f) mag = 3u;
+    else if (a <= 2.50f) mag = 4u;
+    else if (a < 3.50f) mag = 5u;
+    else if (a <= 5.00f) mag = 6u;
+    else mag = 7u;
+    return sign | mag;
+  };
+  return static_cast<uint8_t>(q1(lo) | (q1(hi) << 4));
+#endif
+}
+
+// Branch-free 2x UE4M3 (packed in `uint16_t`) -> packed `__half2` (`uint32_t`), mapping 0x7F NaN cleanly to 0.0.
+__device__ __forceinline__ uint32_t cvt_ue4m3x2_to_f16x2_u32(uint16_t raw_pair) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+  uint32_t out;
+  const uint16_t masked = static_cast<uint16_t>(raw_pair & 0x7F7Fu);
+  const uint32_t zero = 0u;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n"
+      "max.f16x2 %0, %0, %2;\n"
+      : "=r"(out)
+      : "h"(masked), "r"(zero));
+  return out;
+#else
+  const uint8_t b0 = static_cast<uint8_t>(raw_pair & 0x7Fu);
+  const uint8_t b1 = static_cast<uint8_t>((raw_pair >> 8) & 0x7Fu);
+  auto dec = [](uint8_t u) -> float {
+    if (u == 0x7Fu) return 0.0f;
+    const int exp = (u >> 3) & 0xF;
+    const int mant = u & 7;
+    if (exp == 0) return static_cast<float>(mant) * (1.0f / 512.0f);
+    return ldexpf(1.0f + static_cast<float>(mant) * 0.125f, exp - 7);
+  };
+  const __half2 h2 = __floats2half2_rn(dec(b0), dec(b1));
+  return *reinterpret_cast<const uint32_t*>(&h2);
+#endif
+}
+
+// Streaming read-only loads (`ld.global.nc.L1::no_allocate` on sm_80+) for read-once weight streaming without L1 activation eviction.
+__device__ __forceinline__ uint8_t ld_nc_noalloc_u8(const uint8_t* p) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  uint32_t v;
+  asm("ld.global.nc.L1::no_allocate.u8 %0, [%1];" : "=r"(v) : "l"(p));
+  return static_cast<uint8_t>(v);
+#else
+  return __ldg(p);
+#endif
+}
+
+__device__ __forceinline__ uint16_t ld_nc_noalloc_u16(const uint16_t* p) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  uint16_t v;
+  asm("ld.global.nc.L1::no_allocate.u16 %0, [%1];" : "=h"(v) : "l"(p));
+  return v;
+#else
+  return __ldg(p);
+#endif
+}
+
+__device__ __forceinline__ uint32_t ld_nc_noalloc_u32(const uint32_t* p) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  uint32_t v;
+  asm("ld.global.nc.L1::no_allocate.u32 %0, [%1];" : "=r"(v) : "l"(p));
+  return v;
+#else
+  return __ldg(p);
+#endif
+}
+
+__device__ __forceinline__ uint2 ld_nc_noalloc_u2(const uint2* p) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  uint2 v;
+  asm("ld.global.nc.L1::no_allocate.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
+  return v;
+#else
+  return __ldg(p);
+#endif
+}
+
+__device__ __forceinline__ uint4 ld_nc_noalloc_u4(const uint4* p) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  uint4 v;
+  asm("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
+      : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+  return v;
+#else
+  return __ldg(p);
+#endif
+}
+
+__device__ __forceinline__ void prefetch_global_l2(const void* p) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  asm volatile("prefetch.global.L2 [%0];" :: "l"(p));
+#else
+  (void)p;
+#endif
+}
+
 #endif  // defined(__CUDACC__)
 
 }  // namespace vx::gpu

@@ -153,7 +153,7 @@ k_q8_0_to_rot128(const uint8_t* __restrict__ q8_src, float* __restrict__ w_rot, 
   const int qoff = (lane & 7) * 4;
   const uint8_t* bp = q8_src + (blk * 4 + qb) * 34;
   const uint16_t dh = static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8);
-  const float d = __half2float(*reinterpret_cast<const half*>(&dh));
+  const float d = __half2float(__ushort_as_half(dh));
   const int8_t* qs = reinterpret_cast<const int8_t*>(bp + 2 + qoff);
   float v0 = d * static_cast<float>(qs[0]);
   float v1 = d * static_cast<float>(qs[1]);
@@ -246,7 +246,7 @@ __device__ __forceinline__ uint16_t float_to_f16_bits(float v) {
   if (fabsf(v) < kF16MinSubnormal) v = copysignf(kF16MinSubnormal, v);
   if (fabsf(v) > 65504.0f) v = copysignf(65504.0f, v);
   const half h = __float2half_rn(v);
-  return *reinterpret_cast<const uint16_t*>(&h);
+  return __half_as_ushort(h);
 }
 
 // ============================================================================================================
@@ -453,6 +453,7 @@ k_encode_split128_beam32(
         s_sym[step][lane] = static_cast<uint8_t>(sym);
       }
 
+      __syncwarp();
       float best_c = b_cost;
       int best_idx = lane;
 #pragma unroll
@@ -535,6 +536,7 @@ k_encode_split128_beam32(
             const uint32_t om = __shfl_xor_sync(0xFFFFFFFFu, best_m, off);
             if (oc < best_tot) { best_tot = oc; best_m = om; }
           }
+          __syncwarp();
           if (lane == 0) {
             cs[31] = t2;
             cs[30] = t1;
@@ -843,6 +845,7 @@ k_encode_syav128(
         s_sym[step][lane] = static_cast<uint16_t>(sym);
       }
 
+      __syncwarp();
       float best_c = b_cost;
       int best_idx = lane;
 #pragma unroll
@@ -933,6 +936,7 @@ k_encode_syav128(
             const uint32_t om = __shfl_xor_sync(0xFFFFFFFFu, best_m, off);
             if (oc < best_tot) { best_tot = oc; best_m = om; }
           }
+          __syncwarp();
           if (lane == 0) {
             if constexpr (kLockSteps == 2) {
               cs[31] = t1;

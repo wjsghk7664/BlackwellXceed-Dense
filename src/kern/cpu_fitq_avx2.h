@@ -106,6 +106,10 @@ struct CpuFfnSlice {
   //   `skip_ratio` : fraction `[0.0, 0.85]` of smallest-magnitude GeGLU neurons to skip (`0.0` = lossless dense).
   const float* gate_act_in = nullptr;
   float skip_ratio = 0.0f;
+  // Optional tensor-wide Blackwell NVFP4 `weight_scale_2` scalars (1.0f for FITQ/VTQ/Q8_0):
+  float gate_scale2 = 1.0f;
+  float up_scale2 = 1.0f;
+  float down_scale2 = 1.0f;
 };
 
 // General single-threaded or worker-range matrix-vector / small-batch GEMM (`y[M, N] = x[M, K] * W[N, K]^T`).

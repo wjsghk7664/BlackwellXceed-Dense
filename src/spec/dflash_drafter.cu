@@ -93,6 +93,14 @@ inline constexpr bool df_is_blackwell_fp(uint32_t t) {
   return vx::quant::nvfp4::is_blackwell_fp(static_cast<int>(t));
 }
 
+inline constexpr bool df_needs_f16_act(uint32_t t) {
+  return df_is_blackwell_fp(t) || (t == static_cast<uint32_t>(vx::GgmlType::F16));
+}
+
+inline constexpr bool df_is_nvfp4_sp(const DeviceWeight2D& w) {
+  return vx::quant::nvfp4::is_nvfp4(static_cast<int>(w.type)) && w.fitq_sp;
+}
+
 float df_load_scale2(const vx::gguf::ModelFiles& mf, std::string_view name) {
   const std::string key = std::string(name) + ".scale2";
   const auto* ti = mf.tensor(key);
@@ -273,7 +281,8 @@ static __global__ void __launch_bounds__(256) k_unpack_bf16_taps(
     const uint16_t* __restrict__ src_bf16,
     const int32_t* __restrict__ row_indices,
     int row_offset, int count, int D,
-    float* __restrict__ dst_f32) {
+    float* __restrict__ dst_f32,
+    __half* __restrict__ dst_f16 = nullptr) {
   const int total = count * D;
   const int idx = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
   if (idx < total) {
@@ -281,7 +290,9 @@ static __global__ void __launch_bounds__(256) k_unpack_bf16_taps(
     const int c = idx - r * D;
     const int src_row = row_indices ? row_indices[r] : (row_offset + r);
     const uint32_t bits = static_cast<uint32_t>(src_bf16[static_cast<size_t>(src_row) * D + c]) << 16;
-    dst_f32[idx] = __uint_as_float(bits);
+    const float v = __uint_as_float(bits);
+    if (dst_f32) dst_f32[idx] = v;
+    if (dst_f16) dst_f16[idx] = __float2half_rn(v);
   }
 }
 
@@ -311,7 +322,8 @@ static __global__ void __launch_bounds__(256) k_grouped_dynamic_causal_conv(
     const float* __restrict__ dynamic,
     const float* __restrict__ base_kernel,
     int q_len, int H, int kernel_size, int group_size, int stage,
-    float* __restrict__ x_out) {
+    float* __restrict__ x_out,
+    __half* __restrict__ x_out_f16 = nullptr) {
   const int total = q_len * H;
   const int idx = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
   if (idx >= total) return;
@@ -328,7 +340,8 @@ static __global__ void __launch_bounds__(256) k_grouped_dynamic_causal_conv(
     const float dk = dynamic[static_cast<size_t>((t * 2 + stage) * kernel_size + off) * groups + g];
     acc = __fmaf_rn(bk + dk, val, acc);
   }
-  x_out[idx] = acc;
+  if (x_out) x_out[idx] = acc;
+  if (x_out_f16) x_out_f16[idx] = __float2half_rn(acc);
 }
 
 // Two-stage exact Top-K (`top_k <= 32`) + Full-Vocab Log-Sum-Exp (`stage1_lse -> out_row_mass = Z_topK / Z_full`)
@@ -1189,6 +1202,13 @@ struct DFlashDrafter::Impl {
   cudaEvent_t ev_row_idx_done = nullptr;
   bool row_idx_event_pending = false;
   bool cuda_graph_disabled = false;
+  bool raw_logits_mode = false;
+  bool prof_enabled = false;
+  cudaEvent_t prof_ev0 = nullptr;
+  cudaEvent_t prof_ev1 = nullptr;
+  std::array<double, 14> prof_ms = {};
+  uint64_t prof_prop_calls = 0;
+  uint64_t prof_ing_calls = 0;
   std::vector<DFlashGraphEntry> propose_graphs;
 
   void clear_propose_graphs() {
@@ -1344,6 +1364,15 @@ struct DFlashDrafter::Impl {
     if (const char* cg = std::getenv("VXD_DISABLE_CUDA_GRAPH"); cg && *cg && std::atoi(cg) != 0) {
       cuda_graph_disabled = true;
     }
+    if (const char* rl = std::getenv("BXD_DFLASH_RAW_LOGITS"); rl && *rl && std::atoi(rl) != 0) {
+      raw_logits_mode = true;
+    }
+    if (const char* pr = std::getenv("BXD_PROFILE_DFLASH"); pr && *pr && std::atoi(pr) != 0) {
+      prof_enabled = true;
+      cuda_graph_disabled = true;
+      AXD_DF_CK(cudaEventCreate(&prof_ev0));
+      AXD_DF_CK(cudaEventCreate(&prof_ev1));
+    }
 
     if (has_selector) {
       const size_t s1_elems = mw * kTopKChunks * kMaxSelTopK;
@@ -1366,7 +1395,7 @@ struct DFlashDrafter::Impl {
     bool any_vtq_or_bfp = false;
     auto scan_type = [&](uint32_t t) {
       if (vx::quant::fitq::is_fitq(static_cast<int>(t))) any_fitq = true;
-      if (df_is_vtq(t) || df_is_blackwell_fp(t)) any_vtq_or_bfp = true;
+      if (df_is_vtq(t) || df_needs_f16_act(t)) any_vtq_or_bfp = true;
     };
     scan_type(w_fc.type);
     scan_type(target.shared_output_head().type);
@@ -1377,6 +1406,8 @@ struct DFlashDrafter::Impl {
       scan_type(lg.wo.type);
       scan_type(lg.w_gate_up.d_ptr ? lg.w_gate_up.type : lg.ffn_gate.type);
       scan_type(lg.ffn_down.type);
+      if (lg.has_attn_conv) scan_type(lg.w_attn_conv_proj.type);
+      if (lg.has_ffn_conv) scan_type(lg.w_ffn_conv_proj.type);
     }
     const bool fitq_uses_wmma = kern::gpu::device_prefers_wmma_fp16();
     use_wmma_fp16 = fitq_uses_wmma || any_vtq_or_bfp;
@@ -1400,6 +1431,28 @@ struct DFlashDrafter::Impl {
   }
 
   ~Impl() {
+    if (prof_enabled && (prof_prop_calls > 0 || prof_ing_calls > 0)) {
+      const char* names[14] = {
+          "Ingest_FC", "Ingest_KV", "MaskFill", "Conv_Proj",
+          "Conv_Op", "QKV_Lin", "Attn", "Wo_Lin",
+          "FFN_GateUp", "FFN_Down", "LMHead", "SelHidden",
+          "TopK", "Selector"};
+      const double denom = static_cast<double>(std::max<uint64_t>(1, prof_prop_calls));
+      double prop_sum = 0.0;
+      for (int i = 2; i < 14; ++i) prop_sum += prof_ms[i];
+      std::printf("[DF-PROF] propose_calls=%llu ingest_calls=%llu | avg_propose=%.2f ms/rnd (avg_ingest=%.2f ms/call):\n",
+                  static_cast<unsigned long long>(prof_prop_calls),
+                  static_cast<unsigned long long>(prof_ing_calls),
+                  prop_sum / denom,
+                  (prof_ms[0] + prof_ms[1]) / static_cast<double>(std::max<uint64_t>(1, prof_ing_calls)));
+      for (int i = 0; i < 14; ++i) {
+        const double d = (i < 2) ? static_cast<double>(std::max<uint64_t>(1, prof_ing_calls)) : denom;
+        const double pct = (i < 2) ? 0.0 : (prop_sum > 0.0 ? 100.0 * prof_ms[i] / prop_sum : 0.0);
+        std::printf("  %-12s %7.3f ms (%5.1f%%)\n", names[i], prof_ms[i] / d, pct);
+      }
+    }
+    if (prof_ev0) (void)cudaEventDestroy(prof_ev0);
+    if (prof_ev1) (void)cudaEventDestroy(prof_ev1);
     clear_propose_graphs();
     auto cf = [](void* p) { if (p) (void)cudaFree(p); };
     for (auto& lg : layers) {
@@ -1442,24 +1495,41 @@ struct DFlashDrafter::Impl {
                                         vtq_r64);
   }
 
+  void df_pt0() {
+    if (prof_enabled) (void)cudaEventRecord(prof_ev0, stream);
+  }
+  void df_pt1(int bucket) {
+    if (prof_enabled) {
+      (void)cudaEventRecord(prof_ev1, stream);
+      (void)cudaEventSynchronize(prof_ev1);
+      float ms = 0.0f;
+      (void)cudaEventElapsedTime(&ms, prof_ev0, prof_ev1);
+      prof_ms[static_cast<size_t>(bucket)] += static_cast<double>(ms);
+    }
+  }
+
   void rmsnorm_and_quant(const float* d_in, const float* d_norm_w, int D, int M, float* d_out,
-                         bool need_fitq_act, bool vtq_r64 = false) {
+                         bool need_fitq_act, bool vtq_r64 = false,
+                         bool want_f16_act = false, bool write_f32 = true) {
     if (need_fitq_act && (D % 128 == 0)) {
       kern::gpu::launch_rmsnorm_and_fitq_act(stream, d_in, D, d_norm_w, D, M, spec.rms_eps,
-                                             /*add_unit_offset=*/false, d_out, D, nullptr, 0,
+                                             /*add_unit_offset=*/false, write_f32 ? d_out : nullptr, D, nullptr, 0,
                                              use_wmma_fp16 ? nullptr : d_xq,
                                              nullptr, nullptr,
                                              use_wmma_fp16 ? d_x_rot_f16 : nullptr,
                                              vtq_r64);
     } else {
       kern::gpu::k_rmsnorm_rows<<<M, 256, 0, stream>>>(
-          d_in, D, d_norm_w, D, spec.rms_eps, /*add_unit_offset=*/false, d_out, D);
+          d_in, D, d_norm_w, D, spec.rms_eps, /*add_unit_offset=*/false,
+          write_f32 ? d_out : nullptr, D, nullptr, 0,
+          (want_f16_act && use_wmma_fp16) ? d_x_rot_f16 : nullptr);
       if (need_fitq_act) quant_act(d_out, D, M, vtq_r64);
     }
   }
 
-  void linear_prequant(const DeviceWeight2D& w, const float* d_in, int M, float* d_out) {
-    if (df_is_blackwell_fp(w.type) && use_wmma_fp16) {
+  void linear_prequant(const DeviceWeight2D& w, const float* d_in, int M, float* d_out,
+                       bool pre_cast_f16 = false) {
+    if (df_needs_f16_act(w.type) && use_wmma_fp16 && !pre_cast_f16) {
       kern::nvfp4_gpu::launch_cast_f32_to_f16_rows(stream, d_in, w.ncols, M, w.ncols, d_x_rot_f16);
     }
     kern::gpu::launch_dense_linear_cuda(stream, w.type, w.d_ptr, w.row_bytes, w.nrows, w.ncols,
@@ -1473,8 +1543,9 @@ struct DFlashDrafter::Impl {
 
   void linear_prequant_2seg(const DeviceWeight2D& w, const float* d_in, int M,
                             float* d_out0, int rows0,
-                            float* d_out1, int rows1) {
-    if (df_is_blackwell_fp(w.type) && use_wmma_fp16) {
+                            float* d_out1, int rows1,
+                            bool pre_cast_f16 = false) {
+    if (df_needs_f16_act(w.type) && use_wmma_fp16 && !pre_cast_f16) {
       kern::nvfp4_gpu::launch_cast_f32_to_f16_rows(stream, d_in, w.ncols, M, w.ncols, d_x_rot_f16);
     }
     kern::gpu::OutSeg4 segs;
@@ -1490,11 +1561,12 @@ struct DFlashDrafter::Impl {
                                              d_w_unpack_scratch, unpack_scratch_bytes, w.fitq_sp);
   }
 
-  void linear_proj(const DeviceWeight2D& w, const float* d_in, int M, float* d_out) {
+  void linear_proj(const DeviceWeight2D& w, const float* d_in, int M, float* d_out,
+                   bool pre_cast_f16 = false) {
     if (df_is_trellis128(w.type)) {
       quant_act(d_in, w.ncols, M, df_is_vtq(w.type));
     }
-    linear_prequant(w, d_in, M, d_out);
+    linear_prequant(w, d_in, M, d_out, pre_cast_f16);
   }
 
   void ingest_chunk_internal(const uint16_t* d_taps_bf16,
@@ -1516,15 +1588,23 @@ struct DFlashDrafter::Impl {
       AXD_DF_CK(cudaEventRecord(ev_row_idx_done, stream));
       row_idx_event_pending = true;
     }
+    df_pt0();
+    const bool fc_f16 = df_needs_f16_act(w_fc.type) && use_wmma_fp16;
+    const bool fc_skip_f32 = df_is_nvfp4_sp(w_fc) && use_wmma_fp16;
     const int tot = chunk * concat_d;
     k_unpack_bf16_taps<<<(tot + 255) / 256, 256, 0, stream>>>(
-        d_taps_bf16, h_indices_or_null ? d_row_idx : nullptr, row_offset, chunk, concat_d, d_tap_f32);
+        d_taps_bf16, h_indices_or_null ? d_row_idx : nullptr, row_offset, chunk, concat_d,
+        fc_skip_f32 ? nullptr : d_tap_f32, fc_f16 ? d_x_rot_f16 : nullptr);
 
-    linear_proj(w_fc, d_tap_f32, chunk, d_fc_out);
+    linear_proj(w_fc, d_tap_f32, chunk, d_fc_out, /*pre_cast_f16=*/fc_f16);
+    df_pt1(0);  // Ingest_FC
 
+    df_pt0();
     const uint32_t kv_t = layers[0].wkv.d_ptr ? layers[0].wkv.type : layers[0].wk.type;
     const bool kv_is_tr = df_is_trellis128(kv_t);
-    rmsnorm_and_quant(d_fc_out, d_hidden_norm, spec.n_embd, chunk, d_ctx_feat, kv_is_tr, df_is_vtq(kv_t));
+    const bool kv_is_f16 = df_needs_f16_act(kv_t) && use_wmma_fp16;
+    rmsnorm_and_quant(d_fc_out, d_hidden_norm, spec.n_embd, chunk, d_ctx_feat, kv_is_tr, df_is_vtq(kv_t),
+                      /*want_f16_act=*/kv_is_f16, /*write_f32=*/true);
 
     const int kv_items = chunk * spec.n_head_kv;
     const int kv_grid = std::min(1024, (kv_items + 7) / 8);
@@ -1535,10 +1615,11 @@ struct DFlashDrafter::Impl {
         vx::fail("DFlashDrafter: context overflow at pos {} (cap={})", start_pos + chunk, lg.kv_cap_tokens);
       }
       if (lg.wkv.d_ptr != nullptr) {
-        linear_prequant_2seg(lg.wkv, d_ctx_feat, chunk, d_k_raw, spec.kv_dim(), d_v_raw, spec.kv_dim());
+        linear_prequant_2seg(lg.wkv, d_ctx_feat, chunk, d_k_raw, spec.kv_dim(), d_v_raw, spec.kv_dim(),
+                             /*pre_cast_f16=*/kv_is_f16 && df_needs_f16_act(lg.wkv.type));
       } else {
-        linear_prequant(lg.wk, d_ctx_feat, chunk, d_k_raw);
-        linear_prequant(lg.wv, d_ctx_feat, chunk, d_v_raw);
+        linear_prequant(lg.wk, d_ctx_feat, chunk, d_k_raw, /*pre_cast_f16=*/kv_is_f16 && df_needs_f16_act(lg.wk.type));
+        linear_prequant(lg.wv, d_ctx_feat, chunk, d_v_raw, /*pre_cast_f16=*/kv_is_f16 && df_needs_f16_act(lg.wv.type));
       }
 
       const int ring_or_cap = lg.is_sliding ? lg.swa_ring_cap : lg.kv_cap_tokens;
@@ -1549,6 +1630,8 @@ struct DFlashDrafter::Impl {
           lg.is_sliding, ring_or_cap, start_pos,
           lg.d_k_cache, lg.d_v_cache);
     }
+    df_pt1(1);  // Ingest_KV
+    if (prof_enabled) ++prof_ing_calls;
   }
 };
 
@@ -1699,9 +1782,11 @@ void DFlashDrafter::propose_block(int32_t root_token,
   const auto head = impl_->target.shared_output_head();
 
   auto emit_propose_gpu = [&]() {
+    impl_->df_pt0();
     const int mask_elems = n_draft_body * s.n_embd;
     k_fill_mask_embeddings<<<(mask_elems + 255) / 256, 256, 0, impl_->stream>>>(
         impl_->d_mask_embd, s.n_embd, n_draft_body, impl_->d_x + s.n_embd);
+    impl_->df_pt1(2);  // MaskFill
 
     // 2) Run 5 DFlash / DFlash-2 Decoder Layers
     for (int l = 0; l < s.n_layer; ++l) {
@@ -1711,32 +1796,52 @@ void DFlashDrafter::propose_block(int32_t root_token,
       const float* d_attn_in = impl_->d_x_norm;
       const bool q_is_tr = df_is_trellis128(lg.wq.type);
       const bool q_is_vtq = df_is_vtq(lg.wq.type);
+      const bool q_is_f16 = df_needs_f16_act(lg.wq.type) && impl_->use_wmma_fp16;
+      const uint32_t kv_t = lg.wkv.d_ptr ? lg.wkv.type : lg.wk.type;
+      const bool kv_is_f16 = df_needs_f16_act(kv_t) && impl_->use_wmma_fp16;
+      const bool qkv_skip_f32 = df_is_nvfp4_sp(lg.wq) &&
+                                (lg.wkv.d_ptr ? df_is_nvfp4_sp(lg.wkv) : (df_is_nvfp4_sp(lg.wk) && df_is_nvfp4_sp(lg.wv))) &&
+                                impl_->use_wmma_fp16;
       if (lg.has_attn_conv) {
         const bool cproj_tr = df_is_trellis128(lg.w_attn_conv_proj.type);
         const bool cproj_vtq = df_is_vtq(lg.w_attn_conv_proj.type);
-        impl_->rmsnorm_and_quant(impl_->d_x, lg.d_attn_norm, s.n_embd, q_len, impl_->d_x_norm, cproj_tr, cproj_vtq);
-        impl_->linear_prequant(lg.w_attn_conv_proj, impl_->d_x_norm, q_len, impl_->d_conv_dyn);
+        const bool cproj_f16 = df_needs_f16_act(lg.w_attn_conv_proj.type) && impl_->use_wmma_fp16;
+        impl_->df_pt0();
+        impl_->rmsnorm_and_quant(impl_->d_x, lg.d_attn_norm, s.n_embd, q_len, impl_->d_x_norm,
+                                 cproj_tr, cproj_vtq, /*want_f16_act=*/cproj_f16, /*write_f32=*/true);
+        impl_->linear_prequant(lg.w_attn_conv_proj, impl_->d_x_norm, q_len, impl_->d_conv_dyn, /*pre_cast_f16=*/cproj_f16);
+        impl_->df_pt1(3);  // Conv_Proj
+        impl_->df_pt0();
         k_grouped_dynamic_causal_conv<<<conv_blocks, 256, 0, impl_->stream>>>(
             impl_->d_x_norm, impl_->d_conv_dyn, lg.d_attn_conv_base,
             q_len, s.n_embd, s.conv_kernel_size, s.conv_group_size, /*stage=*/0,
-            impl_->d_conv_tmp);
+            qkv_skip_f32 ? nullptr : impl_->d_conv_tmp,
+            q_is_f16 ? impl_->d_x_rot_f16 : nullptr);
         d_attn_in = impl_->d_conv_tmp;
         if (q_is_tr) impl_->quant_act(d_attn_in, s.n_embd, q_len, q_is_vtq);
+        impl_->df_pt1(4);  // Conv_Op
       } else {
-        impl_->rmsnorm_and_quant(impl_->d_x, lg.d_attn_norm, s.n_embd, q_len, impl_->d_x_norm, q_is_tr, q_is_vtq);
+        impl_->df_pt0();
+        impl_->rmsnorm_and_quant(impl_->d_x, lg.d_attn_norm, s.n_embd, q_len, impl_->d_x_norm,
+                                 q_is_tr, q_is_vtq, /*want_f16_act=*/q_is_f16, /*write_f32=*/!qkv_skip_f32);
+        impl_->df_pt1(4);
       }
 
-      impl_->linear_prequant(lg.wq, d_attn_in, q_len, impl_->d_q);
+      impl_->df_pt0();
+      impl_->linear_prequant(lg.wq, d_attn_in, q_len, impl_->d_q, /*pre_cast_f16=*/q_is_f16);
       if (lg.wkv.d_ptr != nullptr) {
-        impl_->linear_prequant_2seg(lg.wkv, d_attn_in, q_len, impl_->d_k_raw, s.kv_dim(), impl_->d_v_raw, s.kv_dim());
+        impl_->linear_prequant_2seg(lg.wkv, d_attn_in, q_len, impl_->d_k_raw, s.kv_dim(), impl_->d_v_raw, s.kv_dim(),
+                                    /*pre_cast_f16=*/q_is_f16 && kv_is_f16);
       } else {
-        impl_->linear_prequant(lg.wk, d_attn_in, q_len, impl_->d_k_raw);
-        impl_->linear_prequant(lg.wv, d_attn_in, q_len, impl_->d_v_raw);
+        impl_->linear_prequant(lg.wk, d_attn_in, q_len, impl_->d_k_raw, /*pre_cast_f16=*/q_is_f16 && kv_is_f16);
+        impl_->linear_prequant(lg.wv, d_attn_in, q_len, impl_->d_v_raw, /*pre_cast_f16=*/q_is_f16 && kv_is_f16);
       }
+      impl_->df_pt1(5);  // QKV_Lin
 
       const int32_t* d_slots = lg.is_sliding ? impl_->d_slots_swa : nullptr;
       const int ring_or_cap = lg.is_sliding ? lg.swa_ring_cap : lg.kv_cap_tokens;
 
+      impl_->df_pt0();
       const int prep_items = q_len * (s.n_head + s.n_head_kv);
       const int prep_grid = std::min(1024, (prep_items + 7) / 8);
       kern::gpu::launch_qkv_prep_and_cache_write<false>(
@@ -1758,8 +1863,13 @@ void DFlashDrafter::propose_block(int32_t root_token,
           impl_->d_attn_out,
           nullptr, nullptr,
           &impl_->d_step_meta->prefix_len);
+      impl_->df_pt1(6);  // Attn
 
+      impl_->df_pt0();
       impl_->linear_proj(lg.wo, impl_->d_attn_out, q_len, impl_->d_proj_tmp);
+      impl_->df_pt1(7);  // Wo_Lin
+
+      impl_->df_pt0();
       const float* d_attn_res = impl_->d_proj_tmp;
       if (lg.has_attn_conv) {
         k_grouped_dynamic_causal_conv<<<conv_blocks, 256, 0, impl_->stream>>>(
@@ -1771,36 +1881,57 @@ void DFlashDrafter::propose_block(int32_t root_token,
       kern::gpu::k_sublayer_postnorm_residual<<<q_len, 256, 0, impl_->stream>>>(
           impl_->d_x, s.n_embd, d_attn_res, s.n_embd, nullptr, 0,
           nullptr, nullptr, s.n_embd, s.rms_eps, false);
+      impl_->df_pt1(4);  // Conv_Op
 
       // ---- SwiGLU MLP Sub-Layer (+ optional DFlash-2 `mlp_conv` prepare/finish) ----
       const float* d_ffn_in = impl_->d_x_norm;
       const uint32_t gu_t = lg.w_gate_up.d_ptr ? lg.w_gate_up.type : lg.ffn_gate.type;
       const bool gu_is_tr = df_is_trellis128(gu_t);
       const bool gu_is_vtq = df_is_vtq(gu_t);
+      const bool gu_is_f16 = df_needs_f16_act(gu_t) && impl_->use_wmma_fp16;
+      const bool gu_skip_f32 = (lg.w_gate_up.d_ptr ? df_is_nvfp4_sp(lg.w_gate_up)
+                                                   : (df_is_nvfp4_sp(lg.ffn_gate) && df_is_nvfp4_sp(lg.ffn_up))) &&
+                               impl_->use_wmma_fp16;
       if (lg.has_ffn_conv) {
         const bool fproj_tr = df_is_trellis128(lg.w_ffn_conv_proj.type);
         const bool fproj_vtq = df_is_vtq(lg.w_ffn_conv_proj.type);
-        impl_->rmsnorm_and_quant(impl_->d_x, lg.d_ffn_norm, s.n_embd, q_len, impl_->d_x_norm, fproj_tr, fproj_vtq);
-        impl_->linear_prequant(lg.w_ffn_conv_proj, impl_->d_x_norm, q_len, impl_->d_conv_dyn);
+        const bool fproj_f16 = df_needs_f16_act(lg.w_ffn_conv_proj.type) && impl_->use_wmma_fp16;
+        impl_->df_pt0();
+        impl_->rmsnorm_and_quant(impl_->d_x, lg.d_ffn_norm, s.n_embd, q_len, impl_->d_x_norm,
+                                 fproj_tr, fproj_vtq, /*want_f16_act=*/fproj_f16, /*write_f32=*/true);
+        impl_->linear_prequant(lg.w_ffn_conv_proj, impl_->d_x_norm, q_len, impl_->d_conv_dyn, /*pre_cast_f16=*/fproj_f16);
+        impl_->df_pt1(3);  // Conv_Proj
+        impl_->df_pt0();
         k_grouped_dynamic_causal_conv<<<conv_blocks, 256, 0, impl_->stream>>>(
             impl_->d_x_norm, impl_->d_conv_dyn, lg.d_ffn_conv_base,
             q_len, s.n_embd, s.conv_kernel_size, s.conv_group_size, /*stage=*/0,
-            impl_->d_conv_tmp);
+            gu_skip_f32 ? nullptr : impl_->d_conv_tmp,
+            gu_is_f16 ? impl_->d_x_rot_f16 : nullptr);
         d_ffn_in = impl_->d_conv_tmp;
         if (gu_is_tr) impl_->quant_act(d_ffn_in, s.n_embd, q_len, gu_is_vtq);
+        impl_->df_pt1(4);  // Conv_Op
       } else {
-        impl_->rmsnorm_and_quant(impl_->d_x, lg.d_ffn_norm, s.n_embd, q_len, impl_->d_x_norm, gu_is_tr, gu_is_vtq);
+        impl_->df_pt0();
+        impl_->rmsnorm_and_quant(impl_->d_x, lg.d_ffn_norm, s.n_embd, q_len, impl_->d_x_norm,
+                                 gu_is_tr, gu_is_vtq, /*want_f16_act=*/gu_is_f16, /*write_f32=*/!gu_skip_f32);
+        impl_->df_pt1(4);
       }
 
+      impl_->df_pt0();
       if (lg.w_gate_up.d_ptr != nullptr) {
-        impl_->linear_prequant_2seg(lg.w_gate_up, d_ffn_in, q_len, impl_->d_gate_buf, s.n_ff, impl_->d_up_buf, s.n_ff);
+        impl_->linear_prequant_2seg(lg.w_gate_up, d_ffn_in, q_len, impl_->d_gate_buf, s.n_ff, impl_->d_up_buf, s.n_ff,
+                                    /*pre_cast_f16=*/gu_is_f16);
       } else {
-        impl_->linear_prequant(lg.ffn_gate, d_ffn_in, q_len, impl_->d_gate_buf);
-        impl_->linear_prequant(lg.ffn_up, d_ffn_in, q_len, impl_->d_up_buf);
+        impl_->linear_prequant(lg.ffn_gate, d_ffn_in, q_len, impl_->d_gate_buf, /*pre_cast_f16=*/gu_is_f16);
+        impl_->linear_prequant(lg.ffn_up, d_ffn_in, q_len, impl_->d_up_buf, /*pre_cast_f16=*/gu_is_f16);
       }
+      impl_->df_pt1(8);  // FFN_GateUp
 
+      impl_->df_pt0();
       const bool down_is_tr = df_is_trellis128(lg.ffn_down.type);
       const bool down_is_vtq = df_is_vtq(lg.ffn_down.type);
+      const bool down_is_f16 = df_needs_f16_act(lg.ffn_down.type) && impl_->use_wmma_fp16;
+      const bool down_skip_f32 = df_is_nvfp4_sp(lg.ffn_down) && impl_->use_wmma_fp16;
       if (down_is_tr && (s.n_ff % 128 == 0)) {
         kern::gpu::launch_glu_and_fitq_act(impl_->stream, impl_->d_gate_buf, impl_->d_up_buf,
                                            q_len, s.n_ff, /*is_geglu=*/false,
@@ -1813,10 +1944,14 @@ void DFlashDrafter::propose_block(int32_t root_token,
       } else {
         const int glu_tot = q_len * s.n_ff;
         kern::gpu::k_glu_activate<<<(glu_tot + 255) / 256, 256, 0, impl_->stream>>>(
-            impl_->d_gate_buf, impl_->d_up_buf, glu_tot, /*is_geglu=*/false, impl_->d_gate_buf);
-        impl_->linear_proj(lg.ffn_down, impl_->d_gate_buf, q_len, impl_->d_proj_tmp);
+            impl_->d_gate_buf, impl_->d_up_buf, glu_tot, /*is_geglu=*/false,
+            down_skip_f32 ? nullptr : impl_->d_gate_buf,
+            down_is_f16 ? impl_->d_x_rot_f16 : nullptr);
+        impl_->linear_proj(lg.ffn_down, impl_->d_gate_buf, q_len, impl_->d_proj_tmp, /*pre_cast_f16=*/down_is_f16);
       }
+      impl_->df_pt1(9);  // FFN_Down
 
+      impl_->df_pt0();
       const float* d_ffn_res = impl_->d_proj_tmp;
       if (lg.has_ffn_conv) {
         k_grouped_dynamic_causal_conv<<<conv_blocks, 256, 0, impl_->stream>>>(
@@ -1828,17 +1963,23 @@ void DFlashDrafter::propose_block(int32_t root_token,
       kern::gpu::k_sublayer_postnorm_residual<<<q_len, 256, 0, impl_->stream>>>(
           impl_->d_x, s.n_embd, d_ffn_res, s.n_embd, nullptr, 0,
           nullptr, nullptr, s.n_embd, s.rms_eps, false);
+      impl_->df_pt1(4);  // Conv_Op
     }
 
-    // 3) Final `dflash.norm` + FWHT128/2x64 on rows `1 .. q_len - 1` -> Shared Target LM Head (+ `w_sel_hidden`)
+    // 3) Final `dflash.norm` + FWHT128/2x64 (or fused FP16 cast) on rows `1 .. q_len - 1` -> Shared Target LM Head (+ `w_sel_hidden`)
+    impl_->df_pt0();
     const bool head_tr = df_is_trellis128(head.type);
     const bool head_vtq = df_is_vtq(head.type);
+    const bool head_f16 = df_needs_f16_act(head.type) && impl_->use_wmma_fp16;
     const bool sel_tr = impl_->has_selector && df_is_trellis128(impl_->w_sel_hidden.type);
     const bool sel_vtq = impl_->has_selector && df_is_vtq(impl_->w_sel_hidden.type);
+    const bool sel_f16 = impl_->has_selector && df_needs_f16_act(impl_->w_sel_hidden.type) && impl_->use_wmma_fp16;
+    const bool norm_fused_f16 = (!head_tr && !sel_tr) && (head_f16 || sel_f16);
     impl_->rmsnorm_and_quant(impl_->d_x + s.n_embd, impl_->d_output_norm, s.n_embd, n_draft,
-                             impl_->d_x_norm, head_tr || sel_tr, head_tr ? head_vtq : sel_vtq);
+                             impl_->d_x_norm, head_tr || sel_tr, head_tr ? head_vtq : sel_vtq,
+                             /*want_f16_act=*/norm_fused_f16, /*write_f32=*/true);
 
-    if (df_is_blackwell_fp(head.type) && impl_->use_wmma_fp16) {
+    if (head_f16 && !norm_fused_f16) {
       kern::nvfp4_gpu::launch_cast_f32_to_f16_rows(impl_->stream, impl_->d_x_norm, s.n_embd, n_draft, s.n_embd, impl_->d_x_rot_f16);
     }
     kern::gpu::launch_dense_linear_cuda(impl_->stream, head.type, head.d_weight, head.row_bytes,
@@ -1850,15 +1991,22 @@ void DFlashDrafter::propose_block(int32_t root_token,
                                         /*force_wmma_fp16=*/false,
                                         impl_->d_w_unpack_scratch, impl_->unpack_scratch_bytes,
                                         head.fitq_sp, head.scale2);
+    impl_->df_pt1(10);  // LMHead
 
     if (impl_->has_selector) {
-      if (sel_tr && (!head_tr || head_vtq == sel_vtq) && !df_is_blackwell_fp(head.type)) {
+      impl_->df_pt0();
+      if (sel_tr && (!head_tr || head_vtq == sel_vtq) && !head_f16) {
         impl_->linear_prequant(impl_->w_sel_hidden, impl_->d_x_norm, n_draft, impl_->d_sel_hidden);
       } else {
-        impl_->linear_proj(impl_->w_sel_hidden, impl_->d_x_norm, n_draft, impl_->d_sel_hidden);
+        // Reuse unrotated `d_x_rot_f16` when `head` ALSO used unrotated FP16; otherwise cast cleanly from `d_x_norm`!
+        const bool sel_reuse_f16 = sel_f16 && (norm_fused_f16 || head_f16);
+        impl_->linear_proj(impl_->w_sel_hidden, impl_->d_x_norm, n_draft, impl_->d_sel_hidden,
+                           /*pre_cast_f16=*/sel_reuse_f16);
       }
+      impl_->df_pt1(11);  // SelHidden
 
-      if (s.output_multiplier != 1.0f || s.final_logit_softcap > 0.0f) {
+      impl_->df_pt0();
+      if (!impl_->raw_logits_mode && (s.output_multiplier != 1.0f || s.final_logit_softcap > 0.0f)) {
         const int ltot = n_draft * head.n_vocab;
         k_scale_and_softcap_inplace<<<(ltot + 255) / 256, 256, 0, impl_->stream>>>(
             impl_->d_logits, ltot, s.output_multiplier, s.final_logit_softcap);
@@ -1871,7 +2019,9 @@ void DFlashDrafter::propose_block(int32_t root_token,
       k_topk_stage2<<<n_draft, 256, 0, impl_->stream>>>(
           impl_->d_topk_s1_val, impl_->d_topk_s1_idx, impl_->d_topk_s1_lse,
           top_k, impl_->d_cand_unary, impl_->d_cand_ids, impl_->d_row_mass);
+      impl_->df_pt1(12);  // TopK
 
+      impl_->df_pt0();
       k_dflash2_selector_parallel<<<1, 512, 0, impl_->stream>>>(
           impl_->d_cand_unary, impl_->d_cand_ids, impl_->d_row_mass, impl_->d_sel_hidden,
           impl_->w_sel_pred.d_ptr, impl_->w_sel_pred.type, impl_->w_sel_pred.row_bytes, impl_->w_sel_pred.split_q8_256,
@@ -1882,11 +2032,17 @@ void DFlashDrafter::propose_block(int32_t root_token,
           stochastic ? impl_->d_cand_probs : nullptr,
           want_prop ? impl_->d_proposal : nullptr,
           impl_->d_step_meta);
+      impl_->df_pt1(13);  // Selector
     } else {
+      impl_->df_pt0();
       kern::gpu::launch_logit_softcap_and_argmax(impl_->stream, impl_->d_logits, n_draft, head.n_vocab,
-                                                 s.final_logit_softcap, impl_->d_argmax,
-                                                 s.output_multiplier, /*need_scaled_logits=*/want_logits);
+                                                 impl_->raw_logits_mode ? 0.0f : s.final_logit_softcap,
+                                                 impl_->d_argmax,
+                                                 impl_->raw_logits_mode ? 1.0f : s.output_multiplier,
+                                                 /*need_scaled_logits=*/want_logits);
+      impl_->df_pt1(12);  // TopK
     }
+    if (impl_->prof_enabled) ++impl_->prof_prop_calls;
   };
 
   bool launched_graph = false;
