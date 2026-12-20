@@ -1053,7 +1053,9 @@ struct HybridDenseEngine::Impl {
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
           const size_t full_b = static_cast<size_t>(max_n_ff) * spec.n_embd * sizeof(__half);
           const size_t cap_b = (max_batch >= 1024) ? full_b : std::min<size_t>(full_b, 160ull << 20);
-          if (free_b > cap_b + (96ull << 20)) {
+          const size_t drafter_reserve = plan.opts.drafter_vram_bytes +
+                                         (plan.opts.drafter_vram_bytes > 0 ? (96ull << 20) : 0ull);
+          if (free_b > cap_b + drafter_reserve + (96ull << 20)) {
             if (cudaMalloc(&d_w_full_f16, cap_b) == cudaSuccess) {
               w_full_f16_bytes = cap_b;
             } else {
