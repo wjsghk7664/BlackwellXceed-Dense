@@ -663,8 +663,19 @@ std::string format_split_plan(const model::DenseModelSpec& m, const SplitPlan& p
   out += std::format(" Attention Topo : {} Local SWA + {} Global ({} K==V unified) | Tied Head: {}\n",
                      m.count_sliding_layers(), m.count_global_layers(), m.count_k_eq_v_layers(),
                      m.tied_lm_head ? "yes" : "no");
-  out += std::format(" Weight Recipe  : Attn={} | LocalFFN={} | GlobalFFN={} | Eff={:.2f} bpw ({:.2f} GiB)\n",
-                     vx::ggml_type_name(m.attn_type), vx::ggml_type_name(m.ffn_type),
+  const bool attn_nvfp4 = (m.attn_type == static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4));
+  const bool ffn_nvfp4 = (m.ffn_type == static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4));
+  const bool ffn_vtq = (m.ffn_type >= static_cast<uint32_t>(vx::GgmlType::VTQ_T2) &&
+                        m.ffn_type <= static_cast<uint32_t>(vx::GgmlType::VTQ_T5));
+  const bool attn_vtq = (m.attn_type >= static_cast<uint32_t>(vx::GgmlType::VTQ_T2) &&
+                         m.attn_type <= static_cast<uint32_t>(vx::GgmlType::VTQ_T5));
+  const char* tier_tag = (attn_nvfp4 && ffn_nvfp4)
+                             ? "NVFP4 (Pure Blackwell FP4)"
+                             : ((attn_nvfp4 && ffn_vtq)
+                                    ? "NVFP4+VTQ (Blackwell Consumer Hybrid)"
+                                    : ((attn_vtq && ffn_vtq) ? "VTQ (100% VTQ 1.0)" : "Mixed/FITQ"));
+  out += std::format(" Weight Recipe  : [{}] Attn={} | LocalFFN={} | GlobalFFN={} | Eff={:.2f} bpw ({:.2f} GiB)\n",
+                     tier_tag, vx::ggml_type_name(m.attn_type), vx::ggml_type_name(m.ffn_type),
                      vx::ggml_type_name(m.global_ffn_type), m.effective_bpw(), gib(m.total_model_bytes()));
   out += std::format(" Target GPU     : {} | Usable {:.2f} / {:.2f} GiB ({})\n",
                      p.hw.gpu_name, gib(p.usable_vram_budget), gib(p.hw.vram_total_bytes),
@@ -711,7 +722,9 @@ std::string format_split_plan(const model::DenseModelSpec& m, const SplitPlan& p
                      p.est_spec_code_tok_s, p.opts.spec_window_m);
   out += std::format("   - Pure Prefill (4K)      : {:6.0f} tok/s  ({})\n",
                      p.est_prefill_tok_s,
-                     (p.hw.cc_major == 7) ? "Volta sm_70 FP16 WMMA Tensor Core" : "Double-Buffered H2D + Tensor Core");
+                     (p.hw.cc_major >= 12) ? "Blackwell sm_120a NVFP4 W4A4 / MXFP8 Tensor Core"
+                                           : ((p.hw.cc_major == 7) ? "Volta sm_70 FP16 WMMA Tensor Core"
+                                                                   : "Double-Buffered H2D + Tensor Core"));
   out += std::format("================================================================================\n");
   return out;
 }
