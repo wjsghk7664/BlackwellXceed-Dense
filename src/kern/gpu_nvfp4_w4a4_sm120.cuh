@@ -480,117 +480,6 @@ __global__ void __launch_bounds__(256, 4) k_sigmoid_gate_quant_nvfp4_sm120(
   }
 }
 
-// ---- Sprint D Fused Decode Norm: `PostNorm + Residual + NextRMSNorm + FP16 Cast` (`M = 1..16`) ----
-// Collapses `k_sublayer_postnorm_residual` + `k_rmsnorm_rows` into 1 SMEM-hot CTA launch (saves 104 launches/step on 5090!).
-__global__ void __launch_bounds__(256, 3) k_postnorm_res_rmsnorm_f16_sm120(
-    float* __restrict__ residual, int ldr,
-    const float* __restrict__ sub_gpu, int lds,
-    const float* __restrict__ post_norm_w, float post_eps,
-    const float* __restrict__ block_exit_scalar_ptr,
-    const float* __restrict__ next_norm_w, float next_eps,
-    int M, int K, bool norm_add_unit,
-    __half* __restrict__ out_f16) {
-  extern __shared__ __align__(16) float s_buf[];
-  __shared__ float s_warp[8];
-  const int m = static_cast<int>(blockIdx.x);
-  if (m >= M) return;
-  const int tid = static_cast<int>(threadIdx.x);
-  const int warp = tid >> 5;
-  const int lane = tid & 31;
-  float4* r4 = reinterpret_cast<float4*>(residual + static_cast<size_t>(m) * ldr);
-  const float4* g4 = reinterpret_cast<const float4*>(sub_gpu + static_cast<size_t>(m) * lds);
-  const float4* pw4 = post_norm_w ? reinterpret_cast<const float4*>(post_norm_w) : nullptr;
-  const float4* nw4 = next_norm_w ? reinterpret_cast<const float4*>(next_norm_w) : nullptr;
-  float4* s4 = reinterpret_cast<float4*>(s_buf);
-  const int k4 = K >> 2;
-  const float l_scale = block_exit_scalar_ptr ? block_exit_scalar_ptr[0] : 1.0f;
-
-  float inv_rms_post = 1.0f;
-  if (pw4) {
-    float sq = 0.0f;
-    for (int i = tid; i < k4; i += 256) {
-      const float4 gv = __ldg(g4 + i);
-      s4[i] = gv;
-      sq += gv.x * gv.x + gv.y * gv.y + gv.z * gv.z + gv.w * gv.w;
-    }
-#pragma unroll
-    for (int mask = 16; mask > 0; mask >>= 1) sq += __shfl_xor_sync(0xFFFFFFFFu, sq, mask);
-    if (lane == 0) s_warp[warp] = sq;
-    __syncthreads();
-    if (warp == 0) {
-      float tot = (lane < 8) ? s_warp[lane] : 0.0f;
-#pragma unroll
-      for (int mask = 4; mask > 0; mask >>= 1) tot += __shfl_xor_sync(0xFFFFFFFFu, tot, mask);
-      if (lane == 0) s_warp[0] = rsqrtf(tot / static_cast<float>(K) + post_eps);
-    }
-    __syncthreads();
-    inv_rms_post = s_warp[0];
-  }
-
-  float sq_next = 0.0f;
-  for (int i = tid; i < k4; i += 256) {
-    const float4 rv = r4[i];
-    float4 rn;
-    if (pw4) {
-      const float4 gv = s4[i];
-      const float4 pv = __ldg(pw4 + i);
-      const float px = norm_add_unit ? (1.0f + pv.x) : pv.x;
-      const float py = norm_add_unit ? (1.0f + pv.y) : pv.y;
-      const float pz = norm_add_unit ? (1.0f + pv.z) : pv.z;
-      const float pw = norm_add_unit ? (1.0f + pv.w) : pv.w;
-      rn = make_float4((rv.x + gv.x * (inv_rms_post * px)) * l_scale,
-                       (rv.y + gv.y * (inv_rms_post * py)) * l_scale,
-                       (rv.z + gv.z * (inv_rms_post * pz)) * l_scale,
-                       (rv.w + gv.w * (inv_rms_post * pw)) * l_scale);
-    } else {
-      const float4 gv = __ldg(g4 + i);
-      rn = make_float4((rv.x + gv.x) * l_scale, (rv.y + gv.y) * l_scale,
-                       (rv.z + gv.z) * l_scale, (rv.w + gv.w) * l_scale);
-    }
-    r4[i] = rn;
-    s4[i] = rn;
-    sq_next += rn.x * rn.x + rn.y * rn.y + rn.z * rn.z + rn.w * rn.w;
-  }
-#pragma unroll
-  for (int mask = 16; mask > 0; mask >>= 1) sq_next += __shfl_xor_sync(0xFFFFFFFFu, sq_next, mask);
-  if (lane == 0) s_warp[warp] = sq_next;
-  __syncthreads();
-  if (warp == 0) {
-    float tot = (lane < 8) ? s_warp[lane] : 0.0f;
-#pragma unroll
-    for (int mask = 4; mask > 0; mask >>= 1) tot += __shfl_xor_sync(0xFFFFFFFFu, tot, mask);
-    if (lane == 0) s_warp[0] = rsqrtf(tot / static_cast<float>(K) + next_eps);
-  }
-  __syncthreads();
-
-  const float inv_rms_next = s_warp[0];
-  uint2* dst4 = reinterpret_cast<uint2*>(out_f16 + static_cast<size_t>(m) * K);
-  for (int i = tid; i < k4; i += 256) {
-    const float4 xv = s4[i];
-    float o0, o1, o2, o3;
-    if (nw4) {
-      const float4 wv = __ldg(nw4 + i);
-      const float wx = norm_add_unit ? (1.0f + wv.x) : wv.x;
-      const float wy = norm_add_unit ? (1.0f + wv.y) : wv.y;
-      const float wz = norm_add_unit ? (1.0f + wv.z) : wv.z;
-      const float ww = norm_add_unit ? (1.0f + wv.w) : wv.w;
-      o0 = xv.x * inv_rms_next * wx;
-      o1 = xv.y * inv_rms_next * wy;
-      o2 = xv.z * inv_rms_next * wz;
-      o3 = xv.w * inv_rms_next * ww;
-    } else {
-      o0 = xv.x * inv_rms_next;
-      o1 = xv.y * inv_rms_next;
-      o2 = xv.z * inv_rms_next;
-      o3 = xv.w * inv_rms_next;
-    }
-    union { uint2 u2; __half2 h2[2]; } out;
-    out.h2[0] = __floats2half2_rn(fminf(65504.0f, fmaxf(-65504.0f, o0)), fminf(65504.0f, fmaxf(-65504.0f, o1)));
-    out.h2[1] = __floats2half2_rn(fminf(65504.0f, fmaxf(-65504.0f, o2)), fminf(65504.0f, fmaxf(-65504.0f, o3)));
-    dst4[i] = out.u2;
-  }
-}
-
 // ---- Sprint C Fused Quantizer 3: `RMSNorm + QuantizeNVFP4` (1-pass SMEM, 0 HBM roundtrip!) ----
 // Dynamic SMEM: `K * sizeof(float)` (`26.6 KiB` for `D=6656` -> 3 CTAs/SM!).
 template <bool TWO_TERM>
@@ -826,7 +715,7 @@ __global__ void __launch_bounds__(256, 3) k_postnorm_res_rmsnorm_quant_nvfp4_sm1
 
 // ---- Sprint D Fused Decode Norm: `PostNorm + Residual + NextRMSNorm + FP16 Cast` (`M = 1..16`) ----
 // Collapses `k_sublayer_postnorm_residual` + `k_rmsnorm_rows` into 1 SMEM-hot CTA launch (saves 104 launches/step on 5090!).
-__global__ void __launch_bounds__(256, 3) k_postnorm_res_rmsnorm_f16_sm120(
+static __global__ void __launch_bounds__(256, 3) k_postnorm_res_rmsnorm_f16_sm120(
     float* __restrict__ residual, int ldr,
     const float* __restrict__ sub_gpu, int lds,
     const float* __restrict__ post_norm_w, float post_eps,
