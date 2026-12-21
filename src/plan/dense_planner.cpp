@@ -316,7 +316,7 @@ HardwareEnvelope make_preset_card(std::string_view slug) {
     e.cc_minor = 0;
     e.is_wddm = true;
     e.vram_total_bytes = 16ull * 1024 * 1024 * 1024;
-    e.vram_free_bytes = 15000ull * 1024 * 1024;
+    e.vram_free_bytes = 15200ull * 1024 * 1024;
     e.gddr_bw_gbs = 880.0;
     e.pcie_h2d_bw_gbs = 48.0;
     e.cpu_avx2_bw_gbs = 60.0;

@@ -83,10 +83,11 @@ if(BXD_CUDA)
   set(CMAKE_CUDA_STANDARD 20)
   set(CMAKE_CUDA_STANDARD_REQUIRED ON)
   set(CMAKE_CUDA_EXTENSIONS OFF)
+  list(JOIN BXD_CUDA_ARCH "," _bxd_arch_csv)
   set_source_files_properties(
     src/probe/probe_cuda.cu
     PROPERTIES COMPILE_DEFINITIONS
-      "VX_VERSION_STR=\"${PROJECT_VERSION}\";CX_BRAND_NAME=\"BlackwellXceed-Dense\";CX_BRAND_SLUG=\"blackwellxceed-dense\";VX_COMPILED_CUDA_ARCHS=\"${BXD_CUDA_ARCH}\""
+      "VX_VERSION_STR=\"${PROJECT_VERSION}\";CX_BRAND_NAME=\"BlackwellXceed-Dense\";CX_BRAND_SLUG=\"blackwellxceed-dense\";VX_COMPILED_CUDA_ARCHS=\"${_bxd_arch_csv}\""
   )
   message(STATUS "BlackwellXceed-Dense CUDA ${CUDAToolkit_VERSION} architectures: ${CMAKE_CUDA_ARCHITECTURES}")
 endif()

@@ -76,6 +76,8 @@ struct MultimodalEmbedSpan {
   int token_offset = 0;             // Start index inside `prompt_tokens`
   int num_tokens = 0;               // Number of consecutive placeholder tokens to overwrite
   const float* embeds_f32 = nullptr; // Host [num_tokens, n_embd] FP32 embeddings (already perception-normed)
+  int hidden_size = 0;              // Must match target `spec.n_embd` when > 0
+  size_t num_elems = 0;             // Total elements in `embeds_f32` buffer (>= num_tokens * n_embd when > 0)
 };
 
 using PrefillTapCallback = std::function<void(const uint16_t* d_taps_bf16, int start_pos, int num_tokens)>;
@@ -93,6 +95,7 @@ class HybridDenseEngine {
   void truncate_kv(int new_seq_len);
   bool can_reuse_kv_prefix(int prefix_len) const;
   int seq_len() const;
+  int device() const;
   bool uses_int8_kv() const;
   const model::DenseModelSpec& spec() const;
   const plan::SplitPlan& split_plan() const;

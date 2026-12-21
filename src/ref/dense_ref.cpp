@@ -40,13 +40,16 @@ RawTensor bind_raw_tensor(const vx::gguf::ModelFiles& mf, const vx::gguf::Tensor
   rt.ncols = static_cast<int>(ti->shape.at(0));
   rt.nrows = static_cast<int>(ti->shape.size() >= 2 ? ti->shape.at(1) : 1);
   rt.data = mf.tensor_data(*ti);
-  if (const auto* s2 = mf.tensor(ti->name + ".scale2")) {
-    auto v = read_norm_fp32(mf, s2);
-    if (!v.empty()) rt.scale2 = v[0];
-  }
-  if (const auto* isc = mf.tensor(ti->name + ".input_scale")) {
-    auto v = read_norm_fp32(mf, isc);
-    if (!v.empty()) rt.input_scale = v[0];
+  // `.scale2` / `.input_scale` are ModelOpt NVFP4 companion scalars; ignore any stale companion scalars on non-NVFP4 tensors.
+  if (vx::quant::nvfp4::is_nvfp4(static_cast<int>(ti->type))) {
+    if (const auto* s2 = mf.tensor(ti->name + ".scale2")) {
+      auto v = read_norm_fp32(mf, s2);
+      if (!v.empty()) rt.scale2 = v[0];
+    }
+    if (const auto* isc = mf.tensor(ti->name + ".input_scale")) {
+      auto v = read_norm_fp32(mf, isc);
+      if (!v.empty()) rt.input_scale = v[0];
+    }
   }
   return rt;
 }

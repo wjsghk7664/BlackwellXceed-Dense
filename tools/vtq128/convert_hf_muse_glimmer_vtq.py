@@ -219,10 +219,21 @@ def build_muse_tokenizer_kvs(model_dir: Path, tcfg: dict, cfg_raw: dict | None =
     ]
 
     root_cfg = cfg_raw if cfg_raw is not None else {}
-    bos_id = int(tcfg.get("bos_token_id", root_cfg.get("bos_token_id", 200000)))
-    eos_cfg = tcfg.get("eos_token_id", root_cfg.get("eos_token_id", 200001))
-    eos_id = int(eos_cfg[0]) if isinstance(eos_cfg, list) else int(eos_cfg)
-    pad_id = int(tcfg.get("pad_token_id", root_cfg.get("pad_token_id", 200018)))
+
+    def _pick_tok_id(key: str, default: int) -> int:
+        val = tcfg.get(key)
+        if val is None:
+            val = root_cfg.get(key)
+        if isinstance(val, list):
+            for elem in val:
+                if elem is not None:
+                    return int(elem)
+            return int(default)
+        return int(default) if val is None else int(val)
+
+    bos_id = _pick_tok_id("bos_token_id", 200000)
+    eos_id = _pick_tok_id("eos_token_id", 200001)
+    pad_id = _pick_tok_id("pad_token_id", 200018)
 
     kvs = [
         kv_str("tokenizer.ggml.model", "gpt2"),

@@ -714,6 +714,14 @@ void test_vision_preprocessing_and_geometry() {
   std::printf(" [PASS] Vision Image Preprocessing, Lanczos-3, Non-Square Window/RoPE Geometry & Sentinel Safety\n");
 }
 
+uint64_t estimate_dflash2_vtq_t3_vram_bytes(int ctx) {
+  // Matches DFlashDrafter::estimate_dflash_vram_bytes():
+  // 1,374 MiB fixed (1,270 MiB VTQ_T3 weights + 32.5 MiB tap + 71.5 MiB scratch) + 20 MiB/1K FP16 KV (5 layers, kv_dim=1024).
+  const uint64_t fixed_b = 1374ull * 1024 * 1024;
+  const uint64_t kv_b = 5ull * static_cast<uint64_t>(ctx + 16 + 8) * 2ull * 1024ull * 2ull;
+  return fixed_b + kv_b;
+}
+
 void test_blackwell_nvfp4_mxfp_and_planner() {
   // 1) NVFP4 encode/decode + scale2 + NVFP4-SP concat super-tile roundtrip (with non-mult-8 tail)
   std::mt19937 rng(5060);
@@ -840,17 +848,11 @@ void test_blackwell_nvfp4_mxfp_and_planner() {
     AXD_EXPECT(sp12df_win160.host_pinned_dma_bytes == 0 && sp12df_win160.host_avx2_ram_bytes == 0,
                "Win12G-DFlash Pure AR 160K INT8 KV fits 100% Full-VRAM under RTX 5070 12GB WDDM");
 
-    // Verify DFlash-2 VTQ_T3 active context limits using estimate_dflash_vram_bytes() math:
-    // fixed = 1,374 MiB (weights + 32.5 MiB tap + 96 MiB scratch) + 20 MiB/1K FP16 KV (5 layers, kv_dim=1024).
-    const auto df2_t3_vram = [](int ctx) -> uint64_t {
-      const uint64_t fixed_b = 1374ull * 1024 * 1024;
-      const uint64_t kv_b = 5ull * static_cast<uint64_t>(ctx + 16 + 8) * 2ull * 1024ull * 2ull;
-      return fixed_b + kv_b;
-    };
+    // Verify DFlash-2 VTQ_T3 active context limits using shared estimate_dflash2_vtq_t3_vram_bytes() math:
     axd::plan::PlanOptions df20;
     df20.max_context = 20480;
     df20.spec_window_m = 16;
-    df20.drafter_vram_bytes = df2_t3_vram(df20.max_context);
+    df20.drafter_vram_bytes = estimate_dflash2_vtq_t3_vram_bytes(df20.max_context);
     const auto sp12df_lin20 = axd::plan::build_split_plan(win12df_spec, hw_5070_lin, df20);
     AXD_EXPECT(sp12df_lin20.host_pinned_dma_bytes == 0 && sp12df_lin20.host_avx2_ram_bytes == 0,
                "Win12G-DFlash + DFlash-2 VTQ_T3 20K fits 100% Full-VRAM on RTX 5070 12GB Linux");
@@ -921,7 +923,7 @@ void test_dflash_shared_act_state() {
 }
 
 void test_v011_planner_wddm_and_presets() {
-  // 1) RTX 5080 16GB Windows WDDM + Win16G + DFlash-2 VTQ_T3 + 32K INT8 KV -> 100% Full-VRAM!
+  // 1) RTX 5080 16GB Windows WDDM + Win16G + FULL DFlash-2 VTQ_T3 (weights + scratch + taps + 5L FP16 KV) -> 100% Full-VRAM!
   const auto win16_spec = axd::model::make_preset_spec(
       "muse-glimmer-30b",
       static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4),
@@ -934,24 +936,33 @@ void test_v011_planner_wddm_and_presets() {
              "rtx5090-32g-win preset exists");
 
   axd::plan::PlanOptions po;
-  po.max_context = 32768;
+  po.max_context = 28672;  // 28K context with full DFlash-2 VTQ_T3 reserve (1,374 MiB + 560 MiB 5L FP16 KV = 1,934 MiB)
   po.spec_window_m = 16;
-  // Exact DFlash-2 VTQ_T3 VRAM at 32K (~1270 MiB weights + 104 MiB scratch/taps + 640 MiB FP16 KV = ~2015 MiB)
-  // vs single-deduction WDDM budget (no false double deduction of 512 MiB + 1152 MiB!).
-  po.drafter_vram_bytes = 1270ull * 1024 * 1024;
+  po.drafter_vram_bytes = estimate_dflash2_vtq_t3_vram_bytes(po.max_context);
   const auto sp5080 = axd::plan::build_split_plan(win16_spec, hw_5080_win, po);
   AXD_EXPECT(sp5080.usable_vram_budget == hw_5080_win.vram_free_bytes - po.wddm_margin_bytes,
              "WDDM usable_vram_budget applies a single margin deduction (no double-deduction)");
   AXD_EXPECT(sp5080.ffn_vram_ratio == 1.0 && sp5080.host_pinned_dma_bytes == 0 && sp5080.host_avx2_ram_bytes == 0,
-             "RTX 5080 16GB Win WDDM + Win16G + DFlash-2 VTQ_T3 + 32K KV stays 100% Full-VRAM!");
+             "RTX 5080 16GB Win WDDM + Win16G + FULL DFlash-2 VTQ_T3 + 28K KV stays 100% Full-VRAM!");
 
-  // 2) Vision VRAM reservation subtracts from available budget cleanly
+  // On Linux 16GB (`rtx5080-16g`), 32K context + FULL DFlash-2 VTQ_T3 (2,015 MiB) stays 100% Full-VRAM!
+  axd::plan::PlanOptions po32 = po;
+  po32.max_context = 32768;
+  po32.drafter_vram_bytes = estimate_dflash2_vtq_t3_vram_bytes(po32.max_context);
+  const auto sp5080_lin = axd::plan::build_split_plan(win16_spec, axd::plan::make_preset_card("rtx5080-16g"), po32);
+  AXD_EXPECT(sp5080_lin.ffn_vram_ratio == 1.0 && sp5080_lin.host_pinned_dma_bytes == 0 && sp5080_lin.host_avx2_ram_bytes == 0,
+             "RTX 5080 16GB Linux + Win16G + FULL DFlash-2 VTQ_T3 (2,015 MiB) + 32K KV stays 100% Full-VRAM!");
+
+  // 2) Vision VRAM reservation directly increases workspace_vram_bytes by vision_vram_bytes (no loose || check!)
   axd::plan::PlanOptions po_vis = po;
+  po_vis.drafter_vram_bytes = 0;
+  po_vis.spec_window_m = 1;
+  const auto sp_base = axd::plan::build_split_plan(win16_spec, hw_5080_win, po_vis);
   po_vis.vision_vram_bytes = 1200ull * 1024 * 1024;
   const auto sp_vis = axd::plan::build_split_plan(win16_spec, hw_5080_win, po_vis);
-  AXD_EXPECT(sp_vis.drafter_vram_bytes == po.drafter_vram_bytes + po_vis.vision_vram_bytes ||
+  AXD_EXPECT(sp_vis.workspace_vram_bytes == sp_base.workspace_vram_bytes + po_vis.vision_vram_bytes &&
                  sp_vis.total_vram_used_bytes <= sp_vis.usable_vram_budget,
-             "vision_vram_bytes is accounted for inside WDDM budget");
+             "vision_vram_bytes increases workspace_vram_bytes by exact reserve inside WDDM budget");
 
   // 3) Non-FITQ (VTQ/NVFP4) offloaded model must NEVER allocate CPU AVX2 offload or GeGLU router
   axd::plan::PlanOptions po_tight;
@@ -1200,7 +1211,73 @@ void test_v011_muse_tool_calling_and_multiseq_parser() {
                "Inline <atem:function_calls> held back cleanly without leaking XML into content");
   }
 
-  std::printf(" [PASS] v0.1.1 Muse-Glimmer 1.5 Tool Calling (ATEM XML, Coercion, Parallel) & Multi-Segment 0%%-Leak Parser\n");
+  // Case D (P1-10): tool_choice enforcement (disabled tools, Named forced tool, parallel_tool_calls=false, undeclared tool)
+  {
+    axd::server::MuseOutputStreamParser p_disabled(
+        tok, id_start, id_eom, id_msg, axd::server::MuseInitialChannel::Header, "", {weather_tool}, false);
+    const std::vector<int32_t> seq = {8, id_msg, 14, 15, 16, 17, 18};  // to=get_weather<|message|><atem:...>
+    std::string c;
+    std::vector<axd::server::ToolCall> tcs;
+    for (int32_t id : seq) {
+      axd::server::MuseParsedChunk ch;
+      p_disabled.push_token(id, ch);
+      c += ch.content_delta;
+      tcs.insert(tcs.end(), ch.tool_calls.begin(), ch.tool_calls.end());
+    }
+    axd::server::MuseParsedChunk fin;
+    p_disabled.finish(fin);
+    c += fin.content_delta;
+    tcs.insert(tcs.end(), fin.tool_calls.begin(), fin.tool_calls.end());
+    AXD_EXPECT(tcs.empty() && c.find("<atem:") == std::string::npos,
+               "tools_enabled=false rejects to=<tool> calls and never leaks ATEM XML to content");
+
+    // Named forced tool rejects calls to other tools; parallel_tool_calls=false caps at 1 call!
+    axd::server::MuseOutputStreamParser parser_named(
+        tok, id_start, id_eom, id_msg, axd::server::MuseInitialChannel::Header, "",
+        {weather_tool, time_tool}, true, axd::server::ToolChoiceMode::Named, "get_weather", false);
+    const std::vector<int32_t> seq2 = {
+        9, id_msg, 14, 19, 20, 17, 18,                       // to=get_time (must be rejected!)
+        id_eom, id_start, 4, 8, id_msg, 14, 15, 16, 17, 18,  // to=get_weather (accepted)
+        id_eom, id_start, 4, 8, id_msg, 14, 15, 16, 17, 18   // 2nd get_weather (blocked by parallel=false)
+    };
+    std::vector<axd::server::ToolCall> tcs2;
+    for (int32_t id : seq2) {
+      axd::server::MuseParsedChunk ch;
+      parser_named.push_token(id, ch);
+      tcs2.insert(tcs2.end(), ch.tool_calls.begin(), ch.tool_calls.end());
+    }
+    axd::server::MuseParsedChunk fin2;
+    parser_named.finish(fin2);
+    tcs2.insert(tcs2.end(), fin2.tool_calls.begin(), fin2.tool_calls.end());
+    AXD_EXPECT(tcs2.size() == 1 && tcs2[0].name == "get_weather",
+               "Named tool_choice + parallel_tool_calls=false enforces exact tool name and single-call cap");
+  }
+
+  // Case E (P1-11): Truncated ATEM call (e.g. hit max_tokens before closing tags) must NEVER fabricate a completed ToolCall!
+  {
+    const auto trunc1 = axd::server::parse_atem_function_calls(
+        "<atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Seo", {weather_tool});
+    AXD_EXPECT(trunc1.empty(), "Truncated <atem:parameter> without closing tag yields 0 ToolCalls");
+    const auto trunc2 = axd::server::parse_atem_function_calls(
+        "<atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Seoul</atem:parameter>", {weather_tool});
+    AXD_EXPECT(trunc2.empty(), "Truncated <atem:invoke> without </atem:invoke> yields 0 ToolCalls");
+
+    axd::server::MuseOutputStreamParser p_trunc(
+        tok, id_start, id_eom, id_msg, axd::server::MuseInitialChannel::Tool, "get_weather", {weather_tool}, true);
+    const std::vector<int32_t> seq_t = {14, 15, 16};  // missing </atem:invoke> and </atem:function_calls>
+    std::vector<axd::server::ToolCall> tcs_t;
+    for (int32_t id : seq_t) {
+      axd::server::MuseParsedChunk ch;
+      p_trunc.push_token(id, ch);
+      tcs_t.insert(tcs_t.end(), ch.tool_calls.begin(), ch.tool_calls.end());
+    }
+    axd::server::MuseParsedChunk fin_t;
+    p_trunc.finish(fin_t);
+    tcs_t.insert(tcs_t.end(), fin_t.tool_calls.begin(), fin_t.tool_calls.end());
+    AXD_EXPECT(tcs_t.empty(), "MuseOutputStreamParser::finish() discards truncated BodyTool invocation");
+  }
+
+  std::printf(" [PASS] v0.1.1 Muse-Glimmer 1.5 Tool Calling (ATEM XML, Coercion, Parallel, ToolChoice, Truncation) & 0%%-Leak Parser\n");
 }
 
 void test_v011_quant_and_ref_regression() {
@@ -1323,7 +1400,30 @@ void test_v011_quant_and_ref_regression() {
     }
   }
 
-  // 7) Synthetic Gemma4 reference model + GoldenCpuReference finite logits & tied scale2
+  // 7) NVFP4 (with small scale2 = 0.000279) -> dequant_row_scaled -> FITQ re-quantization preserves exact magnitude (no scale2 double-apply!)
+  {
+    const float scale2 = 0.75f / (6.0f * 448.0f);  // 0.000279017857
+    std::vector<float> orig(128, 0.75f);
+    for (int i = 0; i < 128; ++i) orig[static_cast<size_t>(i)] = (i & 1) ? 0.75f : -0.75f;
+    uint8_t nv_row[72]{};
+    vx::quant::nvfp4::encode_block_nvfp4(orig.data(), scale2, nv_row);
+    vx::quant::nvfp4::encode_block_nvfp4(orig.data() + 64, scale2, nv_row + 36);
+    std::vector<float> dq_nv(128);
+    vx::quant::dequant_row_scaled(static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4), nv_row, 128, scale2, dq_nv.data());
+    const uint32_t ft4 = static_cast<uint32_t>(vx::GgmlType::FITQ_T4);
+    std::vector<uint8_t> fitq_row(vx::quant::row_bytes(ft4, 128));
+    vx::quant::encode_fitq128_host_test(ft4, dq_nv.data(), 128, fitq_row.data());
+    std::vector<float> dq_fitq(128);
+    // Re-quantized FITQ tensor has scale2 == 1.0f (must NEVER re-multiply by original NVFP4 scale2!)
+    vx::quant::dequant_row_scaled(ft4, fitq_row.data(), 128, 1.0f, dq_fitq.data());
+    double mean_abs = 0.0;
+    for (float v : dq_fitq) mean_abs += std::fabs(v);
+    mean_abs /= 128.0;
+    AXD_EXPECT(mean_abs > 0.65 && mean_abs < 0.85,
+               "NVFP4 -> FITQ re-quantization preserves true weight scale (~0.75, zero scale2 double-application)");
+  }
+
+  // 8) Synthetic Gemma4 reference model + GoldenCpuReference finite logits & tied scale2
   {
     const auto syn = axd::ref::make_synthetic_gemma4_fitq(
         2, 128, 256, 64, static_cast<uint32_t>(vx::GgmlType::FITQ_T4), 4, /*use_gpu_encoder=*/false);
@@ -1444,6 +1544,24 @@ void test_v011_tokenizer_and_json_schema_regression() {
     AXD_EXPECT(!g_adv.validate_complete_json(
                    R"({"kind":"leaf","code":1,"tag":"a","label":123,"payload":true})"),
                "nullable type:['string','null'] rejects integer");
+    // Recursive $ref inside oneOf must retain full object constraints (NEVER decay to Kind::Any!)
+    AXD_EXPECT(!g_adv.validate_complete_json(
+                   R"({"kind":"leaf","code":1,"tag":"a","label":null,"payload":true,"next":42})"),
+               "recursive $ref in oneOf rejects invalid scalar (42)");
+    AXD_EXPECT(!g_adv.validate_complete_json(
+                   R"({"kind":"leaf","code":1,"tag":"a","label":null,"payload":true,"next":{}})"),
+               "recursive $ref in oneOf rejects empty object missing required fields");
+
+    // Ambiguous oneOf with 2 object branches sharing '{' must fail compile cleanly instead of weakening to any_obj!
+    bool threw_ambig = false;
+    try {
+      axd::spec::JsonSchemaGrammar g_ambig(
+          R"({"oneOf":[{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]},{"type":"object","properties":{"b":{"type":"string"}},"required":["b"]}]})",
+          trie, {0});
+    } catch (const std::exception&) {
+      threw_ambig = true;
+    }
+    AXD_EXPECT(threw_ambig, "Ambiguous multi-object oneOf throws cleanly at compile time instead of accepting {}");
   }
 
   // 3) JsonValue::parse ERANGE overflow rejection & unpaired surrogate -> U+FFFD
@@ -1469,7 +1587,7 @@ void test_v011_tokenizer_and_json_schema_regression() {
 void test_v011_platform_utf8_and_mapped_file() {
   namespace fs = std::filesystem;
   const fs::path tmp_dir = fs::temp_directory_path();
-  const std::string ko_name = "bxd_test_\xED\x85\x8C\xEC\x8A\xA4\xED\x8A\xB8.bin";
+  const std::string ko_name = "bxd_test_" + std::to_string(vx::platform::now_ns()) + "_\xED\x85\x8C\xEC\x8A\xA4\xED\x8A\xB8.bin";
   const fs::path ko_path = tmp_dir / vx::platform::utf8_path(ko_name);
   const std::string rt_utf8 = vx::platform::path_to_utf8(ko_path);
   AXD_EXPECT(rt_utf8.find(ko_name) != std::string::npos, "utf8_path / path_to_utf8 roundtrips Korean UTF-8 cleanly");

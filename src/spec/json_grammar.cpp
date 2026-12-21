@@ -516,7 +516,13 @@ JsonSchemaGrammar::JsonSchemaGrammar(std::string_view schema_json,
     if (const MiniJson* rf = dom.find("$ref"); rf && rf->type == MiniJson::Type::String) {
       if (auto it = ref_cache.find(rf->sval); it != ref_cache.end()) {
         if (target_idx >= 0) {
-          nodes_[static_cast<size_t>(target_idx)] = nodes_[static_cast<size_t>(it->second)];
+          if (target_idx == it->second) {
+            vx::fail("JsonSchemaGrammar: cyclic empty $ref '{}'", rf->sval);
+          }
+          // Preserve live indirection via 1-branch Union so forward/recursive refs do not copy incomplete nodes.
+          auto& dst = nodes_[static_cast<size_t>(target_idx)];
+          dst.kind = Kind::Union;
+          dst.alts = {it->second};
           return target_idx;
         }
         return it->second;
@@ -527,8 +533,7 @@ JsonSchemaGrammar::JsonSchemaGrammar(std::string_view schema_json,
         ref_cache[rf->sval] = slot;
         return self(self, *resolved, slot, depth + 1);
       }
-      if (target_idx >= 0) nodes_[static_cast<size_t>(target_idx)].kind = Kind::Any;
-      return (target_idx >= 0) ? target_idx : any_val_idx_;
+      vx::fail("JsonSchemaGrammar: unresolved $ref '{}'", rf->sval);
     }
 
     const int my_idx = (target_idx >= 0) ? target_idx : static_cast<int>(nodes_.size());
@@ -573,57 +578,18 @@ JsonSchemaGrammar::JsonSchemaGrammar(std::string_view schema_json,
       return my_idx;
     }
 
-    // 4) `anyOf` / `oneOf` union disjunction
+    // 4) `anyOf` / `oneOf` union disjunction (kept as exact branch indices; finalized & validated after all $refs compile!)
     const MiniJson* unode = dom.find("anyOf");
     if (!unode) unode = dom.find("oneOf");
     if (unode && unode->type == MiniJson::Type::Array && !unode->arr.empty()) {
       std::vector<int> alts;
-      std::vector<std::string> merged_lits;
-      bool has_any = false;
+      alts.reserve(unode->arr.size());
       for (const auto& br : unode->arr) {
-        const int bidx = self(self, br, -1, depth + 1);
-        const auto& bn = nodes_[static_cast<size_t>(bidx)];
-        if (bn.kind == Kind::Any) {
-          has_any = true;
-          break;
-        } else if (bn.kind == Kind::Union) {
-          for (int sub_a : bn.alts) alts.push_back(sub_a);
-        } else if (bn.kind == Kind::Literal) {
-          for (const auto& lit : bn.literals) {
-            if (std::find(merged_lits.begin(), merged_lits.end(), lit) == merged_lits.end()) {
-              merged_lits.push_back(lit);
-            }
-          }
-        } else {
-          alts.push_back(bidx);
-        }
+        alts.push_back(self(self, br, -1, depth + 1));
       }
-      if (has_any) {
-        nodes_[static_cast<size_t>(my_idx)].kind = Kind::Any;
-        return my_idx;
-      }
-      if (!merged_lits.empty()) {
-        if (merged_lits.size() <= 64) {
-          const int lidx = static_cast<int>(nodes_.size());
-          SchemaNode lnd{};
-          lnd.kind = Kind::Literal;
-          lnd.literals = std::move(merged_lits);
-          nodes_.push_back(std::move(lnd));
-          alts.push_back(lidx);
-        } else {
-          nodes_[static_cast<size_t>(my_idx)].kind = Kind::Any;
-          return my_idx;
-        }
-      }
-      if (alts.empty()) {
-        nodes_[static_cast<size_t>(my_idx)].kind = Kind::Any;
-      } else if (alts.size() == 1) {
-        nodes_[static_cast<size_t>(my_idx)] = nodes_[static_cast<size_t>(alts[0])];
-      } else {
-        auto& dst = nodes_[static_cast<size_t>(my_idx)];
-        dst.kind = Kind::Union;
-        dst.alts = std::move(alts);
-      }
+      auto& dst = nodes_[static_cast<size_t>(my_idx)];
+      dst.kind = Kind::Union;
+      dst.alts = std::move(alts);
       return my_idx;
     }
 
@@ -744,6 +710,101 @@ JsonSchemaGrammar::JsonSchemaGrammar(std::string_view schema_json,
   };
 
   root_idx_ = compile_into(compile_into, root_dom, -1, 0);
+
+  // Post-compile Union finalization & strict disjointness validation (now all recursive $ref targets have final Kinds!):
+  const size_t n_compiled = nodes_.size();
+  for (size_t ni = 0; ni < n_compiled; ++ni) {
+    if (nodes_[ni].kind != Kind::Union) continue;
+    std::vector<int> flat_alts;
+    std::vector<std::string> merged_lits;
+    std::vector<uint8_t> vis(nodes_.size(), 0);
+    bool has_any = false;
+    auto collect_alts = [&](auto& self_c, int cur_idx) -> void {
+      if (cur_idx < 0 || static_cast<size_t>(cur_idx) >= nodes_.size()) return;
+      if (vis[static_cast<size_t>(cur_idx)]) return;
+      vis[static_cast<size_t>(cur_idx)] = 1;
+      const auto& cn = nodes_[static_cast<size_t>(cur_idx)];
+      if (cn.kind == Kind::Any) {
+        has_any = true;
+      } else if (cn.kind == Kind::Union) {
+        for (int sub_a : cn.alts) self_c(self_c, sub_a);
+      } else if (cn.kind == Kind::Literal) {
+        for (const auto& lit : cn.literals) {
+          if (std::find(merged_lits.begin(), merged_lits.end(), lit) == merged_lits.end()) {
+            merged_lits.push_back(lit);
+          }
+        }
+      } else {
+        if (std::find(flat_alts.begin(), flat_alts.end(), cur_idx) == flat_alts.end()) {
+          flat_alts.push_back(cur_idx);
+        }
+      }
+    };
+    collect_alts(collect_alts, static_cast<int>(ni));
+    if (has_any) {
+      nodes_[ni].kind = Kind::Any;
+      nodes_[ni].alts.clear();
+      continue;
+    }
+    if (!merged_lits.empty()) {
+      if (merged_lits.size() > 64) {
+        vx::fail("JsonSchemaGrammar: union combines {} distinct literals (limit 64)", merged_lits.size());
+      }
+      const int lidx = static_cast<int>(nodes_.size());
+      SchemaNode lnd{};
+      lnd.kind = Kind::Literal;
+      lnd.literals = std::move(merged_lits);
+      nodes_.push_back(std::move(lnd));
+      flat_alts.push_back(lidx);
+    }
+    if (flat_alts.empty()) {
+      vx::fail("JsonSchemaGrammar: empty or vacuous cyclic oneOf/anyOf union");
+    }
+    nodes_[ni].alts = std::move(flat_alts);
+  }
+
+  // Validate that every multi-branch Union has unambiguous first-byte dispatch (never silently weaken to any_obj/any_arr!).
+  static constexpr uint8_t kStartBytes[] = {
+      '"', '{', '[', 't', 'f', 'n', '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9'};
+  for (size_t ni = 0; ni < nodes_.size(); ++ni) {
+    if (nodes_[ni].kind != Kind::Union || nodes_[ni].alts.size() <= 1) continue;
+    const auto& alts = nodes_[ni].alts;
+    for (uint8_t sb : kStartBytes) {
+      std::vector<int> matched;
+      for (int a : alts) {
+        if (node_accepts_first_byte(a, sb)) matched.push_back(a);
+      }
+      if (matched.size() <= 1) continue;
+      // Only permit unambiguous primitive supersets (String > str Literal, Number > Integer/num Literal, Bool/Null > Literal).
+      int superset = -1;
+      for (int a : matched) {
+        const Kind ka = nodes_[static_cast<size_t>(a)].kind;
+        if ((sb == '"' && ka == Kind::String) ||
+            ((sb == '-' || (sb >= '0' && sb <= '9')) && ka == Kind::Number) ||
+            ((sb == 't' || sb == 'f') && ka == Kind::Boolean) ||
+            (sb == 'n' && ka == Kind::Null)) {
+          superset = a;
+          break;
+        }
+      }
+      bool ok = (superset >= 0);
+      if (ok) {
+        for (int a : matched) {
+          if (a == superset) continue;
+          const Kind ka = nodes_[static_cast<size_t>(a)].kind;
+          const Kind ks = nodes_[static_cast<size_t>(superset)].kind;
+          if (ks == Kind::Number && (ka == Kind::Integer || ka == Kind::Literal)) continue;
+          if ((ks == Kind::String || ks == Kind::Boolean || ks == Kind::Null) && ka == Kind::Literal) continue;
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) {
+        vx::fail("JsonSchemaGrammar: unsupported ambiguous oneOf/anyOf union with overlapping branches for starting byte '{}'",
+                 static_cast<char>(sb));
+      }
+    }
+  }
 }
 
 void JsonSchemaGrammar::push_node(JsonGrammarState& st, int idx) const {
@@ -769,7 +830,8 @@ void JsonSchemaGrammar::push_node(JsonGrammarState& st, int idx) const {
   st.frames.push_back(f);
 }
 
-bool JsonSchemaGrammar::node_accepts_first_byte(int idx, uint8_t b) const {
+bool JsonSchemaGrammar::node_accepts_first_byte(int idx, uint8_t b, int depth) const {
+  if (depth > 32 || idx < 0 || static_cast<size_t>(idx) >= nodes_.size()) return false;
   const auto& sn = nodes_[static_cast<size_t>(idx)];
   switch (sn.kind) {
     case Kind::Array:   return b == '[';
@@ -786,7 +848,7 @@ bool JsonSchemaGrammar::node_accepts_first_byte(int idx, uint8_t b) const {
       return false;
     case Kind::Union:
       for (int a : sn.alts) {
-        if (node_accepts_first_byte(a, b)) return true;
+        if (node_accepts_first_byte(a, b, depth + 1)) return true;
       }
       return false;
     case Kind::Any:
@@ -1279,10 +1341,8 @@ bool JsonSchemaGrammar::step_byte(JsonGrammarState& st, uint8_t b) const {
         if (is_json_ws(b)) return accept_ws();
         st.ws_run = 0;
         int chosen = -1;
-        int n_match = 0;
         for (int a : sn.alts) {
           if (!node_accepts_first_byte(a, b)) continue;
-          ++n_match;
           if (chosen < 0) {
             chosen = a;
           } else {
@@ -1292,8 +1352,6 @@ bool JsonSchemaGrammar::step_byte(JsonGrammarState& st, uint8_t b) const {
             else if (ka == Kind::Number && (kc == Kind::Integer || kc == Kind::Literal)) chosen = a;
             else if (ka == Kind::Boolean && kc == Kind::Literal) chosen = a;
             else if (ka == Kind::Null && kc == Kind::Literal) chosen = a;
-            else if (ka == Kind::Array && kc == Kind::Array) chosen = any_arr_idx_;
-            else if (ka == Kind::Object && kc == Kind::Object) chosen = any_obj_idx_;
           }
         }
         if (chosen < 0) return fail();

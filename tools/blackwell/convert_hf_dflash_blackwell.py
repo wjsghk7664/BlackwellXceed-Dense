@@ -300,7 +300,7 @@ def main():
     )
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = out_path.with_name(out_path.name + ".tmp")
+    tmp_path = out_path.with_name(f"{out_path.name}.tmp.{os.getpid()}")
     t0 = time.time()
     file_cache = {}
     try:

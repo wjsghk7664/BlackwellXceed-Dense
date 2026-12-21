@@ -887,6 +887,10 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
   } tap_cleanup{target, dflash_drafter};
 
   const int V = target.spec().n_vocab;
+  if (companion_drafter && companion_drafter->spec().n_vocab != V) {
+    vx::fail("generate_speculative: companion drafter n_vocab ({}) != target n_vocab ({})",
+             companion_drafter->spec().n_vocab, V);
+  }
   const bool greedy = (cfg.temperature <= 0.0f);
   const bool has_grammar = (cfg.grammar != nullptr);
   const bool use_logit_mods = has_logit_modifiers(cfg);

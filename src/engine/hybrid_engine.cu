@@ -2619,6 +2619,7 @@ bool HybridDenseEngine::can_reuse_kv_prefix(int prefix_len) const {
 }
 
 int HybridDenseEngine::seq_len() const { return impl_->seq_len; }
+int HybridDenseEngine::device() const { return impl_->cfg.device; }
 bool HybridDenseEngine::uses_int8_kv() const { return impl_->kv_int8; }
 const model::DenseModelSpec& HybridDenseEngine::spec() const { return impl_->spec; }
 const plan::SplitPlan& HybridDenseEngine::split_plan() const { return impl_->plan; }
@@ -2627,11 +2628,29 @@ const EngineStats& HybridDenseEngine::stats() const { return impl_->stats; }
 int32_t HybridDenseEngine::prefill(std::span<const int32_t> prompt_tokens,
                                    float* last_logits_out,
                                    std::span<const MultimodalEmbedSpan> mm_spans) {
+  AXD_CU_CK(cudaSetDevice(impl_->cfg.device));
   if (prompt_tokens.empty()) vx::fail("HybridDenseEngine::prefill: empty prompt");
   if (static_cast<int64_t>(impl_->seq_len) + static_cast<int64_t>(prompt_tokens.size()) >
       static_cast<int64_t>(impl_->cfg.max_context)) {
     vx::fail("HybridDenseEngine::prefill: prompt length {} + seq_len {} exceeds max_context {}",
              prompt_tokens.size(), impl_->seq_len, impl_->cfg.max_context);
+  }
+  for (const auto& sp : mm_spans) {
+    if (sp.num_tokens <= 0) continue;
+    if (!sp.embeds_f32) vx::fail("HybridDenseEngine::prefill: null multimodal embeds_f32 span");
+    if (sp.hidden_size > 0 && sp.hidden_size != impl_->spec.n_embd) {
+      vx::fail("HybridDenseEngine::prefill: vision hidden_size {} != target n_embd {}",
+               sp.hidden_size, impl_->spec.n_embd);
+    }
+    const size_t need_elems = static_cast<size_t>(sp.num_tokens) * static_cast<size_t>(impl_->spec.n_embd);
+    if (sp.num_elems > 0 && sp.num_elems < need_elems) {
+      vx::fail("HybridDenseEngine::prefill: multimodal embeds buffer too small ({} < {})",
+               sp.num_elems, need_elems);
+    }
+    if (sp.token_offset < 0 || static_cast<size_t>(sp.token_offset) + static_cast<size_t>(sp.num_tokens) > prompt_tokens.size()) {
+      vx::fail("HybridDenseEngine::prefill: multimodal span [{}, {}) out of prompt bounds ({})",
+               sp.token_offset, sp.token_offset + sp.num_tokens, prompt_tokens.size());
+    }
   }
   const auto t0 = std::chrono::steady_clock::now();
   if (impl_->pf_prof_enabled) {
@@ -2663,6 +2682,8 @@ int32_t HybridDenseEngine::prefill(std::span<const int32_t> prompt_tokens,
             s_lo - c_lo,
             s_hi - s_lo,
             sp.embeds_f32 + row_skip * static_cast<size_t>(impl_->spec.n_embd),
+            impl_->spec.n_embd,
+            static_cast<size_t>(s_hi - s_lo) * static_cast<size_t>(impl_->spec.n_embd),
         });
       }
     }
@@ -2723,6 +2744,7 @@ int32_t HybridDenseEngine::prefill(std::span<const int32_t> prompt_tokens,
 }
 
 int32_t HybridDenseEngine::decode_one(int32_t token_id, float* logits_out) {
+  AXD_CU_CK(cudaSetDevice(impl_->cfg.device));
   if (impl_->seq_len >= impl_->cfg.max_context) {
     vx::fail("HybridDenseEngine::decode_one: seq_len {} reached max_context {}",
              impl_->seq_len, impl_->cfg.max_context);
@@ -2755,6 +2777,7 @@ void HybridDenseEngine::evaluate_tree(const TreeWindow& tree,
                                       int32_t* argmax_per_node,
                                       float* logits_out,
                                       Top20Row* top20_out) {
+  AXD_CU_CK(cudaSetDevice(impl_->cfg.device));
   const int M = static_cast<int>(tree.tokens.size());
   if (M <= 0 || M > kMaxSpecWindow) {
     vx::fail("HybridDenseEngine::evaluate_tree: M={} out of [1, {}]", M, kMaxSpecWindow);
@@ -2847,6 +2870,7 @@ void HybridDenseEngine::evaluate_tree(const TreeWindow& tree,
 
 void HybridDenseEngine::commit_tree_path(std::span<const int32_t> accepted_nodes) {
   if (accepted_nodes.empty()) return;
+  AXD_CU_CK(cudaSetDevice(impl_->cfg.device));
   const int K = static_cast<int>(accepted_nodes.size());
   if (K > kMaxSpecWindow) vx::fail("commit_tree_path: accepted_nodes.size() {} > {}", K, kMaxSpecWindow);
   if (impl_->seq_len + K > impl_->cfg.max_context) {

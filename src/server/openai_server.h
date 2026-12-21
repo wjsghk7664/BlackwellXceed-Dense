@@ -171,7 +171,10 @@ class MuseOutputStreamParser {
                          MuseInitialChannel init_channel,
                          std::string init_tool_name = "",
                          std::vector<ToolDef> tools = {},
-                         bool tools_enabled = false);
+                         bool tools_enabled = false,
+                         ToolChoiceMode tool_choice = ToolChoiceMode::Auto,
+                         std::string forced_tool_name = "",
+                         bool parallel_tool_calls = true);
 
   void push_token(int32_t tok_id, MuseParsedChunk& out);
   void finish(MuseParsedChunk& out);
@@ -181,6 +184,7 @@ class MuseOutputStreamParser {
 
   void flush_segment_body(MuseParsedChunk& out);
   void emit_user_text(std::string_view text, MuseParsedChunk& out, bool final_flush);
+  void emit_parsed_tool_calls(std::vector<ToolCall>& parsed, MuseParsedChunk& out);
   void apply_header(std::string_view hdr);
 
   const tok::Tokenizer& tok_;
@@ -190,6 +194,10 @@ class MuseOutputStreamParser {
   int32_t msg_tok_id_ = -1;
   std::vector<ToolDef> tools_;
   bool tools_enabled_ = false;
+  ToolChoiceMode tool_choice_ = ToolChoiceMode::Auto;
+  std::string forced_tool_name_;
+  bool parallel_tool_calls_ = true;
+  size_t emitted_tool_calls_ = 0;
 
   Mode mode_ = Mode::Header;
   std::string header_buf_;

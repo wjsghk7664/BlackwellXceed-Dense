@@ -1115,12 +1115,11 @@ std::vector<ToolCall> parse_atem_function_calls(std::string_view text,
     if (!self_closing) {
       const size_t close_pos = text.find(kInvClose, tag_end + 1);
       if (close_pos == std::string_view::npos) {
-        body = text.substr(tag_end + 1);
-        body_end = text.size();
-      } else {
-        body = text.substr(tag_end + 1, close_pos - (tag_end + 1));
-        body_end = close_pos + kInvClose.size();
+        // Incomplete/truncated `<atem:invoke>` (e.g. hit `max_tokens`): never fabricate a partial tool call!
+        break;
       }
+      body = text.substr(tag_end + 1, close_pos - (tag_end + 1));
+      body_end = close_pos + kInvClose.size();
     }
 
     const ToolDef* tdef = find_tool_def(tools, fn_name);
@@ -1130,11 +1129,15 @@ std::vector<ToolCall> parse_atem_function_calls(std::string_view text,
     args_obj.kind = JsonValue::Kind::Object;
 
     size_t ppos = 0;
+    bool invoke_truncated = false;
     while (ppos < body.size()) {
       const size_t p_open = body.find(kParamOpen, ppos);
       if (p_open == std::string_view::npos) break;
       const size_t p_gt = body.find('>', p_open + kParamOpen.size());
-      if (p_gt == std::string_view::npos) break;
+      if (p_gt == std::string_view::npos) {
+        invoke_truncated = true;
+        break;
+      }
 
       const std::string_view p_attrs = body.substr(p_open + kParamOpen.size(), p_gt - (p_open + kParamOpen.size()));
       std::string pname;
@@ -1147,12 +1150,11 @@ std::vector<ToolCall> parse_atem_function_calls(std::string_view text,
       } else {
         const size_t p_close = body.find(kParamClose, p_gt + 1);
         if (p_close == std::string_view::npos) {
-          raw_val = body.substr(p_gt + 1);
-          ppos = body.size();
-        } else {
-          raw_val = body.substr(p_gt + 1, p_close - (p_gt + 1));
-          ppos = p_close + kParamClose.size();
+          invoke_truncated = true;
+          break;
         }
+        raw_val = body.substr(p_gt + 1, p_close - (p_gt + 1));
+        ppos = p_close + kParamClose.size();
       }
       if (!pname.empty()) {
         const JsonValue* pschema = (props_obj && props_obj->is_object()) ? props_obj->find(pname) : nullptr;
@@ -1160,7 +1162,7 @@ std::vector<ToolCall> parse_atem_function_calls(std::string_view text,
       }
     }
 
-    if (!fn_name.empty()) {
+    if (!invoke_truncated && !fn_name.empty()) {
       ToolCall tc;
       tc.name = std::move(fn_name);
       tc.arguments = args_obj.dump();
@@ -1195,20 +1197,39 @@ MuseOutputStreamParser::MuseOutputStreamParser(const tok::Tokenizer& tok,
                                                MuseInitialChannel init_channel,
                                                std::string init_tool_name,
                                                std::vector<ToolDef> tools,
-                                               bool tools_enabled)
+                                               bool tools_enabled,
+                                               ToolChoiceMode tool_choice,
+                                               std::string forced_tool_name,
+                                               bool parallel_tool_calls)
     : tok_(tok),
       dec_(tok),
       start_tok_id_(start_tok_id),
       eom_tok_id_(eom_tok_id),
       msg_tok_id_(msg_tok_id),
       tools_(std::move(tools)),
-      tools_enabled_(tools_enabled),
+      tools_enabled_(tools_enabled && tool_choice != ToolChoiceMode::None),
+      tool_choice_(tool_choice),
+      forced_tool_name_(std::move(forced_tool_name)),
+      parallel_tool_calls_(parallel_tool_calls),
       tool_name_(std::move(init_tool_name)) {
   switch (init_channel) {
     case MuseInitialChannel::Header: mode_ = Mode::Header; break;
     case MuseInitialChannel::Self:   mode_ = Mode::BodySelf; break;
     case MuseInitialChannel::User:   mode_ = Mode::BodyUser; break;
-    case MuseInitialChannel::Tool:   mode_ = Mode::BodyTool; break;
+    case MuseInitialChannel::Tool:   mode_ = tools_enabled_ ? Mode::BodyTool : Mode::BodySelf; break;
+  }
+}
+
+void MuseOutputStreamParser::emit_parsed_tool_calls(std::vector<ToolCall>& parsed, MuseParsedChunk& out) {
+  if (!tools_enabled_ || tool_choice_ == ToolChoiceMode::None) return;
+  for (auto& tc : parsed) {
+    if (!parallel_tool_calls_ && emitted_tool_calls_ >= 1) break;
+    if (!tools_.empty() && find_tool_def(tools_, tc.name) == nullptr) continue;
+    if (tool_choice_ == ToolChoiceMode::Named && !forced_tool_name_.empty() && tc.name != forced_tool_name_) {
+      continue;
+    }
+    ++emitted_tool_calls_;
+    out.tool_calls.push_back(std::move(tc));
   }
 }
 
@@ -1231,9 +1252,12 @@ void MuseOutputStreamParser::apply_header(std::string_view hdr) {
     mode_ = Mode::BodySelf;
   } else if (recipient.empty() || recipient == "user" || recipient == "commentary") {
     mode_ = Mode::BodyUser;
-  } else {
+  } else if (tools_enabled_) {
     mode_ = Mode::BodyTool;
     tool_name_ = std::string(recipient);
+  } else {
+    // Tools are disabled (`tool_choice: "none"` or no tools): never emit tool_calls or leak tool XML into content.
+    mode_ = Mode::BodySelf;
   }
 }
 
@@ -1272,16 +1296,12 @@ void MuseOutputStreamParser::emit_user_text(std::string_view text, MuseParsedChu
         atem_hold_.erase(0, cpos + clen);
         in_inline_atem_ = false;
         auto parsed = parse_atem_function_calls(block, tools_, "");
-        for (auto& tc : parsed) out.tool_calls.push_back(std::move(tc));
+        emit_parsed_tool_calls(parsed, out);
         continue;
       }
       if (final_flush) {
         auto parsed = parse_atem_function_calls(atem_hold_, tools_, "");
-        if (!parsed.empty()) {
-          for (auto& tc : parsed) out.tool_calls.push_back(std::move(tc));
-        } else {
-          append_content(atem_hold_);
-        }
+        emit_parsed_tool_calls(parsed, out);
         atem_hold_.clear();
         in_inline_atem_ = false;
       }
@@ -1343,7 +1363,7 @@ void MuseOutputStreamParser::flush_segment_body(MuseParsedChunk& out) {
     tool_body_ += rem;
     if (!tool_body_.empty()) {
       auto parsed = parse_atem_function_calls(tool_body_, tools_, tool_name_);
-      for (auto& tc : parsed) out.tool_calls.push_back(std::move(tc));
+      emit_parsed_tool_calls(parsed, out);
     }
     tool_body_.clear();
     tool_name_.clear();
@@ -2209,12 +2229,8 @@ bool parse_sampling_params(const JsonValue& body,
 }
 
 int32_t resolve_control_token_id(const tok::Tokenizer& tok, std::string_view token_str) {
-  const int32_t exact = tok.find_token_id(token_str);
-  if (exact >= 0) return exact;
-  for (int32_t id : tok.encode(token_str, /*add_bos_override=*/false, /*parse_special=*/true)) {
-    if (id != tok.bos_id()) return id;
-  }
-  return -1;
+  // Only match exact vocabulary special/control tokens; NEVER split unrecognized strings into ordinary pieces!
+  return tok.find_token_id(token_str);
 }
 
 }  // namespace
@@ -2229,6 +2245,11 @@ void expand_vision_placeholders(std::span<const int32_t> raw_prompt_ids,
   size_t total_extra = 0;
   for (const auto& img : encoded_images) {
     if (!img) vx::fail("vision: null encoded image entry");
+    if (img->num_merged_tokens <= 0 || img->text_hidden_size <= 0 ||
+        img->embeds_f32.size() < static_cast<size_t>(img->num_merged_tokens) * static_cast<size_t>(img->text_hidden_size)) {
+      vx::fail("vision: malformed encoded image buffer (tokens={}, hidden={}, elems={})",
+               img->num_merged_tokens, img->text_hidden_size, img->embeds_f32.size());
+    }
     total_extra += static_cast<size_t>(img->num_merged_tokens + 2);
   }
   expanded_ids_out.reserve(raw_prompt_ids.size() + total_extra);
@@ -2245,6 +2266,8 @@ void expand_vision_placeholders(std::span<const int32_t> raw_prompt_ids,
           span_off,
           img.num_merged_tokens,
           img.embeds_f32.data(),
+          img.text_hidden_size,
+          img.embeds_f32.size(),
       });
     } else {
       expanded_ids_out.push_back(id);
@@ -2263,7 +2286,14 @@ void expand_vision_placeholders(std::span<const int32_t> raw_prompt_ids,
   expanded_ids_out.clear();
   mm_spans_out.clear();
   size_t total_extra = 0;
-  for (const auto& img : encoded_images) total_extra += static_cast<size_t>(img.num_merged_tokens + 2);
+  for (const auto& img : encoded_images) {
+    if (img.num_merged_tokens <= 0 || img.text_hidden_size <= 0 ||
+        img.embeds_f32.size() < static_cast<size_t>(img.num_merged_tokens) * static_cast<size_t>(img.text_hidden_size)) {
+      vx::fail("vision: malformed encoded image buffer (tokens={}, hidden={}, elems={})",
+               img.num_merged_tokens, img.text_hidden_size, img.embeds_f32.size());
+    }
+    total_extra += static_cast<size_t>(img.num_merged_tokens + 2);
+  }
   expanded_ids_out.reserve(raw_prompt_ids.size() + total_extra);
 
   size_t img_cursor = 0;
@@ -2278,6 +2308,8 @@ void expand_vision_placeholders(std::span<const int32_t> raw_prompt_ids,
           span_off,
           img.num_merged_tokens,
           img.embeds_f32.data(),
+          img.text_hidden_size,
+          img.embeds_f32.size(),
       });
     } else {
       expanded_ids_out.push_back(id);
@@ -2300,6 +2332,14 @@ OpenAIServer::OpenAIServer(engine::HybridDenseEngine& target,
       vision_encoder_(vision_encoder),
       tok_(tokenizer),
       cfg_(std::move(cfg)) {
+  if (companion_drafter_ && companion_drafter_->spec().n_vocab != target_.spec().n_vocab) {
+    vx::fail("OpenAIServer: companion drafter n_vocab ({}) != target n_vocab ({})",
+             companion_drafter_->spec().n_vocab, target_.spec().n_vocab);
+  }
+  if (vision_encoder_ && vision_encoder_->spec().text_hidden_size != target_.spec().n_embd) {
+    vx::fail("OpenAIServer: vision encoder text_hidden_size ({}) != target n_embd ({})",
+             vision_encoder_->spec().text_hidden_size, target_.spec().n_embd);
+  }
   const auto fam = target_.spec().family;
   auto add_eos = [&](std::string_view s) {
     const int32_t id = resolve_control_token_id(tok_, s);
@@ -2448,13 +2488,16 @@ void OpenAIServer::serve_forever() {
       continue;
     }
 
-    active_clients_.fetch_add(1);
+    {
+      std::lock_guard<std::mutex> lk(clients_mu_);
+      active_clients_.fetch_add(1);
+    }
     std::thread([this, csock]() {
       struct ActiveGuard {
         OpenAIServer* self;
         ~ActiveGuard() {
+          std::lock_guard<std::mutex> lk(self->clients_mu_);
           if (self->active_clients_.fetch_sub(1) == 1) {
-            std::lock_guard<std::mutex> lk(self->clients_mu_);
             self->clients_cv_.notify_all();
           }
         }
@@ -2731,6 +2774,16 @@ void OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
       return;
     }
   }
+  if (fmt_opts.tool_choice == ToolChoiceMode::Required && fmt_opts.tools.empty()) {
+    send_json_error(csock, 400, "Bad Request", "tool_choice='required' requires a non-empty 'tools' array");
+    return;
+  }
+  if (fmt_opts.tool_choice == ToolChoiceMode::Named &&
+      find_tool_def(fmt_opts.tools, fmt_opts.forced_tool_name) == nullptr) {
+    send_json_error(csock, 400, "Bad Request",
+                    "tool_choice function '" + fmt_opts.forced_tool_name + "' is not declared in 'tools'");
+    return;
+  }
 
   const bool stream = body.find("stream") ? body.find("stream")->as_bool(false) : false;
   bool include_usage_chunk = false;
@@ -2829,6 +2882,11 @@ void OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
   }
 
   const bool tools_active = (!fmt_opts.tools.empty() && fmt_opts.tool_choice != ToolChoiceMode::None);
+  if (tools_active && !schema_json.empty()) {
+    send_json_error(csock, 400, "Bad Request",
+                    "Combining active 'tools' with 'response_format' JSON grammar is not supported; set tool_choice='none' or omit response_format");
+    return;
+  }
   if (is_muse && !explicit_thinking && schema_json.empty()) {
     enable_thinking = tools_active ? true : should_use_muse_thinking_auto(messages, /*has_json_schema=*/false);
   }
@@ -2937,7 +2995,10 @@ void OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
         muse_init_chan,
         (muse_init_chan == MuseInitialChannel::Tool) ? fmt_opts.forced_tool_name : "",
         fmt_opts.tools,
-        tools_active);
+        tools_active,
+        fmt_opts.tool_choice,
+        fmt_opts.forced_tool_name,
+        fmt_opts.parallel_tool_calls);
   }
 
   auto ensure_sse_headers = [&]() -> bool {
@@ -3008,8 +3069,11 @@ void OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
   };
 
   auto emit_tool_calls = [&](std::vector<ToolCall>& parsed_tcs) -> bool {
+    if (!tools_active || fmt_opts.tool_choice == ToolChoiceMode::None) return true;
     for (auto& tc : parsed_tcs) {
       if (!fmt_opts.parallel_tool_calls && !acc_tool_calls.empty()) break;
+      if (find_tool_def(fmt_opts.tools, tc.name) == nullptr) continue;
+      if (fmt_opts.tool_choice == ToolChoiceMode::Named && tc.name != fmt_opts.forced_tool_name) continue;
       const size_t tc_idx = acc_tool_calls.size();
       if (tc.id.empty()) {
         tc.id = "call_bxd_" + std::to_string(req_num) + "_" + std::to_string(tc_idx);
@@ -3319,10 +3383,13 @@ void OpenAIServer::handle_text_completions(uintptr_t sock_handle, const std::str
   }
   if (pv->is_string()) {
     prompt_text = pv->str;
-  } else if (pv->is_array() && !pv->arr.empty() && pv->arr[0].is_string()) {
+  } else if (pv->is_array() && pv->arr.size() == 1 && pv->arr[0].is_string()) {
     prompt_text = pv->arr[0].str;
+  } else if (pv->is_array() && pv->arr.size() > 1) {
+    send_json_error(csock, 400, "Bad Request", "Batched multi-prompt arrays are not yet supported on /v1/completions; pass a single string");
+    return;
   } else {
-    send_json_error(csock, 400, "Bad Request", "'prompt' must be a string or non-empty string array");
+    send_json_error(csock, 400, "Bad Request", "'prompt' must be a string or single-element string array");
     return;
   }
 

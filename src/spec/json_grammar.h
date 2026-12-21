@@ -140,7 +140,7 @@ class JsonSchemaGrammar {
   };
 
   void push_node(JsonGrammarState& st, int idx) const;
-  bool node_accepts_first_byte(int idx, uint8_t b) const;
+  bool node_accepts_first_byte(int idx, uint8_t b, int depth = 0) const;
   const std::vector<uint64_t>& allowed_bitset(const JsonGrammarState& st) const;
   static std::string serialize_state(const JsonGrammarState& st);
 

@@ -13,6 +13,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "core/error.h"
@@ -106,13 +107,39 @@ LoadedPrompt load_prompt_case(const std::string& path) {
   }
   return lp;
 }
-#endif
 
 const char* getenv_bxd_vxd(const char* bxd_name, const char* vxd_name) {
   if (const char* v = std::getenv(bxd_name); v && *v) return v;
   if (const char* v = std::getenv(vxd_name); v && *v) return v;
   return nullptr;
 }
+
+axd::plan::SplitPlan build_companion_drafter_plan(const axd::model::DenseModelSpec& draft_spec,
+                                                  const axd::plan::HardwareEnvelope& hw,
+                                                  const axd::plan::SplitPlan& target_plan,
+                                                  int max_ctx,
+                                                  bool kv_q8,
+                                                  uint64_t vram_margin_bytes) {
+  // Target's `total_vram_used_bytes` already includes `drafter_vram_bytes` (reserved for the companion!)
+  // and `vision_vram_bytes` (inside `workspace_vram_bytes`). Subtract ONLY target's own allocation so we
+  // never double-deduct the companion's reserved VRAM!
+  const uint64_t target_only_used =
+      (target_plan.total_vram_used_bytes > target_plan.drafter_vram_bytes)
+          ? (target_plan.total_vram_used_bytes - target_plan.drafter_vram_bytes)
+          : 0ull;
+  axd::plan::HardwareEnvelope dhw = hw;
+  dhw.vram_free_bytes = (hw.vram_free_bytes > target_only_used)
+                            ? (hw.vram_free_bytes - target_only_used)
+                            : (512ull << 20);
+  axd::plan::PlanOptions dpopts;
+  dpopts.max_context = max_ctx;
+  dpopts.spec_window_m = 1;
+  dpopts.kv_fp8_or_q8 = kv_q8;
+  dpopts.drafter_vram_bytes = 0;
+  dpopts.wddm_margin_bytes = vram_margin_bytes;
+  return axd::plan::build_split_plan(draft_spec, dhw, dpopts);
+}
+#endif
 
 void print_usage() {
   std::printf(
@@ -671,7 +698,26 @@ int cmd_quantize(int argc, char** argv) {
   uint64_t cur_off = 0;
   auto align_up = [&](uint64_t v) { return (v + align - 1) & ~(align - 1); };
 
+  std::unordered_set<std::string> requantized_parents;
   for (const auto* ti : all_tensors) {
+    const uint32_t dt = classify_target_type(*ti);
+    if (dt != ti->type) {
+      requantized_parents.insert(ti->name);
+    }
+  }
+
+  for (const auto* ti : all_tensors) {
+    // Strip NVFP4 companion scalars (`.scale2` / `.input_scale`) whenever their parent weight is re-quantized
+    // to FITQ/VTQ (otherwise re-loading would observe stale companion scalars!). Preserve for verbatim NVFP4 tensors.
+    auto strip_suffix = [&](std::string_view suf) -> bool {
+      if (ti->name.size() > suf.size() && ti->name.ends_with(suf)) {
+        const std::string parent = ti->name.substr(0, ti->name.size() - suf.size());
+        return requantized_parents.count(parent) > 0;
+      }
+      return false;
+    };
+    if (strip_suffix(".scale2") || strip_suffix(".input_scale")) continue;
+
     const uint32_t dt = classify_target_type(*ti);
     const uint64_t db = (dt == ti->type) ? ti->nbytes : vx::ggml_tensor_bytes(dt, ti->n_elems).value();
     cur_off = align_up(cur_off);
@@ -1061,7 +1107,11 @@ int cmd_run(int argc, char** argv) {
       drafter_vram_reserve = axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx);
     } else {
       const auto d_bound = axd::model::bind_dense_gguf(*draft_mf);
-      drafter_vram_reserve = d_bound.spec.total_model_bytes() + 128ull * 1024 * 1024;
+      if (d_bound.spec.n_vocab != bound.spec.n_vocab) {
+        vx::fail("companion drafter n_vocab ({}) != target n_vocab ({})",
+                 d_bound.spec.n_vocab, bound.spec.n_vocab);
+      }
+      drafter_vram_reserve = d_bound.spec.total_model_bytes() + 264ull * 1024 * 1024;
       draft_rw = std::make_unique<axd::ref::RawDenseWeights>(
           axd::ref::load_raw_weights_from_gguf(*draft_mf, d_bound));
     }
@@ -1150,17 +1200,8 @@ int cmd_run(int argc, char** argv) {
                 drafter_vram_reserve / 1048576.0,
                 std::chrono::duration<double>(td1 - td0).count());
   } else if (use_companion && draft_rw) {
-    axd::plan::HardwareEnvelope dhw = hw;
-    dhw.vram_free_bytes = (hw.vram_free_bytes > splan.total_vram_used_bytes)
-                              ? (hw.vram_free_bytes - splan.total_vram_used_bytes)
-                              : (512ull << 20);
-    axd::plan::PlanOptions dpopts;
-    dpopts.max_context = max_ctx;
-    dpopts.spec_window_m = 1;
-    dpopts.kv_fp8_or_q8 = kv_q8;
-    dpopts.drafter_vram_bytes = 0;
-    dpopts.wddm_margin_bytes = vram_margin_bytes;
-    const auto dplan = axd::plan::build_split_plan(draft_rw->spec, dhw, dpopts);
+    const auto dplan = build_companion_drafter_plan(
+        draft_rw->spec, hw, splan, max_ctx, kv_q8, vram_margin_bytes);
     axd::engine::EngineConfig decfg = ecfg;
     decfg.reserved_vram_after_engine = vision_vram_reserve;
     draft_eng = std::make_unique<axd::engine::HybridDenseEngine>(*draft_rw, dplan, decfg);
@@ -1178,6 +1219,10 @@ int cmd_run(int argc, char** argv) {
     vcfg.explicit_vram_layers = vision_vram_layers;
     vcfg.vram_margin_bytes = vram_margin_bytes;
     vision_eng = std::make_unique<axd::vision::VisionEncoder>(vmf, vcfg);
+    if (vision_eng->spec().text_hidden_size != target_eng.spec().n_embd) {
+      vx::fail("vision mmproj text_hidden_size ({}) != target n_embd ({})",
+               vision_eng->spec().text_hidden_size, target_eng.spec().n_embd);
+    }
     const auto tv1 = std::chrono::steady_clock::now();
     std::printf("%s (%.2f s)\n", vision_eng->format_summary().c_str(),
                 std::chrono::duration<double>(tv1 - tv0).count());
@@ -1201,13 +1246,10 @@ int cmd_run(int argc, char** argv) {
 
   std::vector<int32_t> extra_eos;
   auto add_eos_tok = [&](std::string_view s) {
+    // Only register exact special/control tokens; NEVER split unrecognized strings into ordinary pieces!
     const int32_t exact = tok.find_token_id(s);
-    if (exact >= 0) {
+    if (exact >= 0 && std::find(extra_eos.begin(), extra_eos.end(), exact) == extra_eos.end()) {
       extra_eos.push_back(exact);
-      return;
-    }
-    for (int32_t id : tok.encode(s)) {
-      if (id != tok.bos_id()) extra_eos.push_back(id);
     }
   };
   int32_t muse_start_id = -1, muse_eom_id = -1, muse_msg_id = -1;
@@ -1498,7 +1540,11 @@ int cmd_serve(int argc, char** argv) {
       drafter_vram_reserve = axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx);
     } else {
       const auto d_bound = axd::model::bind_dense_gguf(*draft_mf);
-      drafter_vram_reserve = d_bound.spec.total_model_bytes() + 128ull * 1024 * 1024;
+      if (d_bound.spec.n_vocab != bound.spec.n_vocab) {
+        vx::fail("companion drafter n_vocab ({}) != target n_vocab ({})",
+                 d_bound.spec.n_vocab, bound.spec.n_vocab);
+      }
+      drafter_vram_reserve = d_bound.spec.total_model_bytes() + 264ull * 1024 * 1024;
       draft_rw = std::make_unique<axd::ref::RawDenseWeights>(
           axd::ref::load_raw_weights_from_gguf(*draft_mf, d_bound));
     }
@@ -1563,17 +1609,8 @@ int cmd_serve(int argc, char** argv) {
                 drafter_vram_reserve / 1048576.0,
                 std::chrono::duration<double>(td1 - td0).count());
   } else if (use_companion && draft_rw) {
-    axd::plan::HardwareEnvelope dhw = hw;
-    dhw.vram_free_bytes = (hw.vram_free_bytes > splan.total_vram_used_bytes)
-                              ? (hw.vram_free_bytes - splan.total_vram_used_bytes)
-                              : (512ull << 20);
-    axd::plan::PlanOptions dpopts;
-    dpopts.max_context = max_ctx;
-    dpopts.spec_window_m = 1;
-    dpopts.kv_fp8_or_q8 = kv_q8;
-    dpopts.drafter_vram_bytes = 0;
-    dpopts.wddm_margin_bytes = vram_margin_bytes;
-    const auto dplan = axd::plan::build_split_plan(draft_rw->spec, dhw, dpopts);
+    const auto dplan = build_companion_drafter_plan(
+        draft_rw->spec, hw, splan, max_ctx, kv_q8, vram_margin_bytes);
     axd::engine::EngineConfig decfg = ecfg;
     decfg.reserved_vram_after_engine = vision_vram_reserve;
     draft_eng = std::make_unique<axd::engine::HybridDenseEngine>(*draft_rw, dplan, decfg);
@@ -1591,6 +1628,10 @@ int cmd_serve(int argc, char** argv) {
     vcfg.explicit_vram_layers = vision_vram_layers;
     vcfg.vram_margin_bytes = vram_margin_bytes;
     vision_eng = std::make_unique<axd::vision::VisionEncoder>(vmf, vcfg);
+    if (vision_eng->spec().text_hidden_size != target_eng.spec().n_embd) {
+      vx::fail("vision mmproj text_hidden_size ({}) != target n_embd ({})",
+               vision_eng->spec().text_hidden_size, target_eng.spec().n_embd);
+    }
     const auto tv1 = std::chrono::steady_clock::now();
     std::printf("%s (%.2f s)\n", vision_eng->format_summary().c_str(),
                 std::chrono::duration<double>(tv1 - tv0).count());
@@ -1630,8 +1671,15 @@ int main(int argc, char** argv) {
     u8_argv.reserve(static_cast<size_t>(wargc) + 1);
     for (int i = 0; i < wargc; ++i) {
       const int n = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, nullptr, 0, nullptr, nullptr);
-      std::string s(n > 1 ? static_cast<size_t>(n - 1) : 0, '\0');
-      if (n > 1) WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, s.data(), n - 1, nullptr, nullptr);
+      std::string s;
+      if (n > 1) {
+        s.resize(static_cast<size_t>(n));
+        if (WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, s.data(), n, nullptr, nullptr) > 0) {
+          s.pop_back();  // strip terminating NUL cleanly without ERROR_INSUFFICIENT_BUFFER (122)
+        } else {
+          s.clear();
+        }
+      }
       u8_args.push_back(std::move(s));
     }
     LocalFree(wargv);
