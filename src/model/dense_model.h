@@ -188,6 +188,20 @@ inline bool layer_uses_rope_freqs(const DenseModelSpec& spec, const LayerSpec& l
   return true;
 }
 
+// Exact Gemma 4 Local-SWA / Vision Blockwise Attention Mask (`AND(sliding_window, OR(causal, blockwise))`,
+// matching Google DeepMind `gemma4/_modules.py:_create_sliding_mask` & HF `modeling_gemma4.py:create_masks_for_vision_model`):
+//   - Past bound:   `t > pq - sliding_window` (`t >= mp`, where `mp = is_sliding ? max(0, pq - sliding_window + 1) : 0`)
+//   - Future bound: `t <= pq` (causal) OR (`vb >= 0 && tb == vb && (!is_sliding || (t - pq < sliding_window))`)
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+inline constexpr bool gemma4_flash_prefill_mask_allows(
+    int t, int pq, int mp, int cta_t_end,
+    int vb, int tb, bool is_sliding, int sliding_window) noexcept {
+  return (t >= mp) && (t < cta_t_end) &&
+         ((t <= pq) || (vb >= 0 && tb == vb && (!is_sliding || (t - pq < sliding_window))));
+}
+
 struct BoundDenseModel {
   DenseModelSpec spec;
   const vx::gguf::TensorInfo* token_embd = nullptr;

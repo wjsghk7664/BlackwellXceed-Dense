@@ -3138,39 +3138,40 @@ void test_v030_gemma4_blackwell_presets() {
   std::printf(" [PASS] v0.3.0 Gemma 4 31B Consumer Blackwell Presets (Win16G-DFlash 16K/32K, Win12G-DFlash 32K, 5090/Spark 256K)\n");
 }
 
-void test_v030_community_ergonomics_and_defaults() {
-  auto set_env_var = [](const char* k, const char* v) {
+void set_test_env_var(const char* k, const char* v) {
 #if defined(_WIN32)
-    (void)_putenv_s(k, v ? v : "");
+  (void)_putenv_s(k, v ? v : "");
 #else
-    if (v && *v) (void)setenv(k, v, 1);
-    else (void)unsetenv(k);
+  if (v && *v) (void)setenv(k, v, 1);
+  else (void)unsetenv(k);
 #endif
-  };
+}
+
+void test_v030_community_ergonomics_and_defaults() {
   const char* prev_bxd = std::getenv("BXD_DEFAULT_MAX_TOKENS");
   const char* prev_vxd = std::getenv("VXD_DEFAULT_MAX_TOKENS");
   const std::string saved_bxd = prev_bxd ? std::string(prev_bxd) : std::string();
   const std::string saved_vxd = prev_vxd ? std::string(prev_vxd) : std::string();
 
-  set_env_var("BXD_DEFAULT_MAX_TOKENS", nullptr);
-  set_env_var("VXD_DEFAULT_MAX_TOKENS", nullptr);
+  set_test_env_var("BXD_DEFAULT_MAX_TOKENS", nullptr);
+  set_test_env_var("VXD_DEFAULT_MAX_TOKENS", nullptr);
   AXD_EXPECT(axd::server::resolve_default_max_tokens() == 4096,
              "OpenAI server default max_tokens is 4096 when unset (prevents thinking truncation)");
 
-  set_env_var("BXD_DEFAULT_MAX_TOKENS", "8192");
+  set_test_env_var("BXD_DEFAULT_MAX_TOKENS", "8192");
   AXD_EXPECT(axd::server::resolve_default_max_tokens() == 8192,
              "BXD_DEFAULT_MAX_TOKENS overrides default max_tokens cleanly");
 
-  set_env_var("BXD_DEFAULT_MAX_TOKENS", "invalid");
+  set_test_env_var("BXD_DEFAULT_MAX_TOKENS", "invalid");
   AXD_EXPECT(axd::server::resolve_default_max_tokens() == 4096,
              "Invalid BXD_DEFAULT_MAX_TOKENS falls back safely to 4096");
 
-  set_env_var("BXD_DEFAULT_MAX_TOKENS", "99999999");
+  set_test_env_var("BXD_DEFAULT_MAX_TOKENS", "99999999");
   AXD_EXPECT(axd::server::resolve_default_max_tokens() == 1048576,
              "Huge BXD_DEFAULT_MAX_TOKENS clamps cleanly at 1048576");
 
-  set_env_var("BXD_DEFAULT_MAX_TOKENS", saved_bxd.empty() ? nullptr : saved_bxd.c_str());
-  set_env_var("VXD_DEFAULT_MAX_TOKENS", saved_vxd.empty() ? nullptr : saved_vxd.c_str());
+  set_test_env_var("BXD_DEFAULT_MAX_TOKENS", saved_bxd.empty() ? nullptr : saved_bxd.c_str());
+  set_test_env_var("VXD_DEFAULT_MAX_TOKENS", saved_vxd.empty() ? nullptr : saved_vxd.c_str());
 
   std::printf(" [PASS] v0.3.0 Community Ergonomics (Default max_tokens=4096 + BXD_DEFAULT_MAX_TOKENS override/clamp)\n");
 }
@@ -3212,16 +3213,7 @@ void test_v030_dgx_spark_unified_and_dflash_m32() {
 }
 
 void test_v030_pr5_p1_regressions() {
-  auto set_env_var = [](const char* k, const char* v) {
-#if defined(_WIN32)
-    (void)_putenv_s(k, v ? v : "");
-#else
-    if (v && *v) (void)setenv(k, v, 1);
-    else (void)unsetenv(k);
-#endif
-  };
-
-  // 1) P1 #3: Gemma 4 multimodal image span chunk-boundary planning & oversized span guard
+  // 1) P1 #3: Gemma 4 multimodal image span chunk-boundary planning, oversized span guard, & 1,089-tok SWA=1024 mask parity
   {
     std::vector<float> dummy_emb(2048 * 4, 0.25f);
 
@@ -3288,6 +3280,34 @@ void test_v030_pr5_p1_regressions() {
         /*skip_lm_head=*/false, /*has_vision_bidir=*/true);
     AXD_EXPECT(!(k_inter == k_final) && !(k_final == k_vbid),
                "DecodeGraphKey distinguishes skip_lm_head and has_vision_bidir");
+
+    // (e) Exact Gemma 4 Local-SWA (`sliding_window = 1024`) + `1,089`-token image (`[6, 1095)`) mask check:
+    //     Must enforce `AND(|pq - t| < 1024, (t <= pq) || same_image)` across all 1,096 x 1,096 pairs!
+    //     In particular, `pq = 1094` (last image token, `img_idx = 1088`) must BLOCK `t = 6..70` (`img_idx = 0..64`)
+    //     and ALLOW `t = 71..1094` (`img_idx = 65..1088`); `pq = 6` (`img_idx = 0`) must ALLOW `t = 6..1029` and BLOCK `t = 1030..1094`.
+    constexpr int kSeq = 1096;
+    constexpr int kWin = 1024;
+    std::vector<int> vbid(kSeq, -1);
+    for (int i = 6; i < 6 + 1089; ++i) vbid[static_cast<size_t>(i)] = 0;
+    int mask_mismatches = 0;
+    for (int pq = 0; pq < kSeq; ++pq) {
+      const int mp = std::max(0, pq - kWin + 1);
+      int cta_end = std::min(kSeq, pq + 1);
+      if (vbid[static_cast<size_t>(pq)] >= 0) {
+        const int win_end = std::min(kSeq, pq + kWin);
+        while (cta_end < win_end && vbid[static_cast<size_t>(cta_end)] == vbid[static_cast<size_t>(pq)]) ++cta_end;
+      }
+      for (int t = 0; t < kSeq; ++t) {
+        const bool got = axd::model::gemma4_flash_prefill_mask_allows(
+            t, pq, mp, cta_end, vbid[static_cast<size_t>(pq)], vbid[static_cast<size_t>(t)], /*is_sliding=*/true, kWin);
+        const bool same_img = (vbid[static_cast<size_t>(pq)] >= 0 && vbid[static_cast<size_t>(pq)] == vbid[static_cast<size_t>(t)]);
+        const bool in_swa = (t > pq - kWin) && (t < pq + kWin);
+        const bool expected = in_swa && ((t <= pq) || same_img);
+        if (got != expected) ++mask_mismatches;
+      }
+    }
+    AXD_EXPECT(mask_mismatches == 0,
+               "Gemma 4 1,089-tok image SWA=1024 mask matches AND(sliding_window, OR(causal, blockwise)) across 1,201,216 pairs");
   }
 
 #if defined(AXD_HAVE_CUDA)
@@ -3432,15 +3452,15 @@ void test_v030_pr5_p1_regressions() {
     ecfg.device = 0;
     ecfg.max_context = 512;
 
-    set_env_var("BXD_MAX_BATCH", "256");
-    set_env_var("BXD_DISABLE_CUDA_GRAPH", "1");
+    set_test_env_var("BXD_MAX_BATCH", "256");
+    set_test_env_var("BXD_DISABLE_CUDA_GRAPH", "1");
     axd::engine::HybridDenseEngine eng_nograph(syn, full_plan, ecfg);
 
-    set_env_var("BXD_DISABLE_CUDA_GRAPH", nullptr);
+    set_test_env_var("BXD_DISABLE_CUDA_GRAPH", nullptr);
     axd::engine::HybridDenseEngine eng_graph(syn, full_plan, ecfg);
 
-    set_env_var("BXD_MAX_BATCH", saved_mb.empty() ? nullptr : saved_mb.c_str());
-    set_env_var("BXD_DISABLE_CUDA_GRAPH", saved_ng.empty() ? nullptr : saved_ng.c_str());
+    set_test_env_var("BXD_MAX_BATCH", saved_mb.empty() ? nullptr : saved_mb.c_str());
+    set_test_env_var("BXD_DISABLE_CUDA_GRAPH", saved_ng.empty() ? nullptr : saved_ng.c_str());
 
     // Probe whether this binary includes a runnable cubin/PTX for Device 0 (e.g. skip live kernel run cleanly when a
     // `-DBXD_CUDA_ARCH=120a-real` Blackwell-only binary runs host tests on an Ampere/Ada CI or dev machine).

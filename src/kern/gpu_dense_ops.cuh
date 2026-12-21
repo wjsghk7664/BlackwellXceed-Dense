@@ -3051,20 +3051,13 @@ static __global__ void __launch_bounds__(128, 2) k_flash_prefill_m16n8k16_d256_s
   const int first_pos = prefix_len + (base_flat_q / gqa);
   const int last_flat_q = min(total_q - 1, base_flat_q + kBQ - 1);
   const int last_pos = prefix_len + (last_flat_q / gqa);
-  int cta_t_start = is_sliding ? max(0, first_pos - sliding_window + 1) : 0;
-  if (vision_block_id != nullptr && first_pos >= prefix_len) {
-    const int fb = vision_block_id[first_pos - prefix_len];
-    if (fb >= 0 && cta_t_start > prefix_len) {
-      int img_lo = first_pos;
-      while (img_lo > prefix_len && vision_block_id[img_lo - 1 - prefix_len] == fb) --img_lo;
-      if (img_lo < cta_t_start) cta_t_start = img_lo;
-    }
-  }
+  const int cta_t_start = is_sliding ? max(0, first_pos - sliding_window + 1) : 0;
   int cta_t_end = min(prefix_len + M, last_pos + 1);
   if (vision_block_id != nullptr && last_pos >= prefix_len) {
     const int lb = vision_block_id[last_pos - prefix_len];
     if (lb >= 0) {
-      while (cta_t_end < prefix_len + M && vision_block_id[cta_t_end - prefix_len] == lb) ++cta_t_end;
+      const int win_end = is_sliding ? min(prefix_len + M, last_pos + sliding_window) : (prefix_len + M);
+      while (cta_t_end < win_end && vision_block_id[cta_t_end - prefix_len] == lb) ++cta_t_end;
     }
   }
   const int cta_full_min_t = is_sliding ? max(0, last_pos - sliding_window + 1) : 0;
@@ -3215,8 +3208,8 @@ static __global__ void __launch_bounds__(128, 2) k_flash_prefill_m16n8k16_d256_s
           const int tb = (vision_block_id != nullptr && t >= prefix_len && t < prefix_len + M)
                              ? vision_block_id[t - prefix_len]
                              : -1;
-          const bool ok0 = vq0 && t < cta_t_end &&
-                           ((t >= mp0 && t <= pq0) || (vb0 >= 0 && tb == vb0));
+          const bool ok0 = vq0 && model::gemma4_flash_prefill_mask_allows(
+                                      t, pq0, mp0, cta_t_end, vb0, tb, is_sliding, sliding_window);
           if (ok0) {
             float v = (kPostScale != 1.0f) ? (s_acc[nt][e] * kPostScale) : s_acc[nt][e];
             if (!no_softcap) v = softcap * fast_tanhf(v / softcap);
@@ -3225,8 +3218,8 @@ static __global__ void __launch_bounds__(128, 2) k_flash_prefill_m16n8k16_d256_s
           } else {
             s_acc[nt][e] = -1e30f;
           }
-          const bool ok1 = vq1 && t < cta_t_end &&
-                           ((t >= mp1 && t <= pq1) || (vb1 >= 0 && tb == vb1));
+          const bool ok1 = vq1 && model::gemma4_flash_prefill_mask_allows(
+                                      t, pq1, mp1, cta_t_end, vb1, tb, is_sliding, sliding_window);
           if (ok1) {
             float v = (kPostScale != 1.0f) ? (s_acc[nt][2 + e] * kPostScale) : s_acc[nt][2 + e];
             if (!no_softcap) v = softcap * fast_tanhf(v / softcap);
