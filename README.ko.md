@@ -4,7 +4,7 @@
   <a href="README.md">English</a> &nbsp;|&nbsp; <strong>한국어</strong>
 </p>
 
-[![Release](https://img.shields.io/badge/release-v0.1.0-2563EB.svg)](https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/tag/v0.1.0)
+[![Release](https://img.shields.io/badge/release-v0.1.1-2563EB.svg)](https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/tag/v0.1.1)
 [![Arch](https://img.shields.io/badge/CUDA-Blackwell%20sm__120a-0D9488.svg)](#빠른-시작)
 [![HF Models](https://img.shields.io/badge/HuggingFace-Win16G%20%7C%20Win12G%20NVFP4%2BVTQ-F59E0B.svg)](#huggingface-사전-양자화-모델-및-순수-nvfp4-변환)
 [![Vision](https://img.shields.io/badge/Vision-50L%20QAT%20MXFP8%20VLM-7C3AED.svg)](#멀티모달-비전-50l-qat-mxfp8--nvfp4)
@@ -21,7 +21,7 @@
   - **`BXD_W4A4_MODE=1` (기본 Zero-KLD)**: 어텐션 2-Term Residual NVFP4 (`cos=0.999963`) + MLP 1-Term NVFP4.
   - **`BXD_W4A4_MODE=2` (All 1-Term)**: 프리필 최대 처리량 모드(RTX 5090 기준 2K **`16,610 tok/s`**, 4K **`15,843 tok/s`**, 64K **`10,142 tok/s`**).
 - **소비자 16 GB & 12 GB 티어 (`Win16G` `NVFP4+VTQ` / `Win12G` `VTQ`, Windows WDDM 안전)**: 순수 `4.50 bpw` NVFP4 (`14.6 GiB` + `1.87 GiB` DFlash-2)가 16 GB / 12 GB 데스크톱 VRAM을 초과하는 문제를 해결하기 위해, **`Win16G`**는 어텐션·`lm_head`에 비트 무손실 `NVFP4`를 유지하고 FFN을 `VTQ_T3P5` (`3.85 bpw`, `12.48 GiB`)로 구성하며, **`Win12G` / `Win12G-DFlash`**는 어텐션·FFN을 `VTQ_T3`/`VTQ_T2P5`, `lm_head`를 `VTQ_T3P5`(`embed_tokens`는 Host RAM `NVFP4`)로 구성해 네이티브 `sm_120a` 텐서 코어 커널(`185T` MXFP8 스트립 프리필 + 무손실 FP16 누적 `m16n8k16` 디코드)로 최대 **`295.3 tok/s`** 무손실을 달성합니다.
-- **`DFlash-2` 무손실 투기 디코딩 & Byte-Trie JSON 스키마**: 전체 CUDA Graph 캡처, `B=16` 배치 불변 SpecTree 검증(`spec_mm=0/16`), 무장벽 파이프라인 `k_flash_tree_attention_d128`, 자동 도메인 라우터(`--reasoning-effort auto`), 선택적 가변 완화 수락(`--relax 0.30 --relax-prose 0.10`)을 지원합니다.
+- **`DFlash-2` 무손실 투기 디코딩 · OpenAI 툴콜링 · Byte-Trie JSON 스키마**: 전체 CUDA Graph 캡처, `B=16` 배치 불변 SpecTree 검증(`spec_mm=0/16`), 무장벽 파이프라인 `k_flash_tree_attention_d128`, 자동 도메인 라우터(`--reasoning-effort auto`), 기본 무손실(`relax=0.0`, 가변 완화는 `--relax 0.30 --relax-prose 0.10` 옵트인), OpenAI/MCP 툴콜링(`tools`/`tool_choice`/`tool_calls`/`role: "tool"`, SSE 스트리밍), `0%` 누수 다중 세그먼트 추론 분리, 전체 샘플링 필터(`top_p`/`top_k`/`min_p`/페널티)를 지원합니다.
 - **50레이어 QAT `MXFP8` + `NVFP4` 비전 인코더 (`1.61 GiB`)**: 오버플로우 안전 FP32 누적 `d=96` 양방향 FlashAttention을 탑재한 제로 의존성 C++/CUDA 비전 파이프라인(`512×512` 기준 RTX 5090 **`28.34 ms`**, RTX 5060 Ti **`203.36 ms`**)과 자동 `FULL-VRAM` / `HYBRID` / `RAM-STREAM` 배치를 지원합니다.
 
 ---
@@ -151,11 +151,11 @@ Meta 공식 QAT `MXFP8` + `NVFP4` 체크포인트를 비트 무손실 리패킹�
 
 ## 빠른 시작
 
-### 1. 사전 빌드 바이너리 (`v0.1.0` Linux `x86_64` `sm_120a`) 또는 소스 빌드
+### 1. 사전 빌드 바이너리 (`v0.1.1` Linux · Windows `sm_120a`) 또는 소스 빌드
 
 ```bash
-# 방법 A: Linux x86_64 Blackwell sm_120a 사전 빌드 바이너리 (CUDA 12.8+)
-curl -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.1.0/bxd-linux-x86_64-sm120a -o bxd
+# 방법 A (Linux): Linux x86_64 Blackwell sm_120a 사전 빌드 바이너리 (CUDA 12.8+)
+curl -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.1.1/bxd-linux-x86_64-sm120a -o bxd
 chmod +x bxd
 export BXD=./bxd
 
@@ -170,6 +170,9 @@ export BXD=./build-cuda/bxd
 ```
 
 ```powershell
+# 방법 A (Windows): Windows x64 Blackwell sm_120a 사전 빌드 바이너리 (CUDA 12.8+ 드라이버)
+curl.exe -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.1.1/bxd-win64-sm120a.exe -o bxd.exe
+
 # 방법 B (Windows MSVC + CUDA 12.8+, PowerShell):
 cmake -S . -B build-cuda -DBXD_CUDA=ON -DBXD_CUDA_ARCH=120a-real -DBXD_WERROR=ON
 cmake --build build-cuda --config Release -j

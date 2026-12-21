@@ -4,7 +4,7 @@
   <strong>English</strong> &nbsp;|&nbsp; <a href="README.ko.md">한국어</a>
 </p>
 
-[![Release](https://img.shields.io/badge/release-v0.1.0-2563EB.svg)](https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/tag/v0.1.0)
+[![Release](https://img.shields.io/badge/release-v0.1.1-2563EB.svg)](https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/tag/v0.1.1)
 [![Arch](https://img.shields.io/badge/CUDA-Blackwell%20sm__120a-0D9488.svg)](#quick-start)
 [![HF Models](https://img.shields.io/badge/HuggingFace-Win16G%20%7C%20Win12G%20NVFP4%2BVTQ-F59E0B.svg)](#pre-quantized-models-on-huggingface)
 [![Vision](https://img.shields.io/badge/Vision-50L%20QAT%20MXFP8%20VLM-7C3AED.svg)](#multimodal-vision-50l-qat-mxfp8--nvfp4)
@@ -21,7 +21,7 @@
   - **`BXD_W4A4_MODE=1` (Default Zero-KLD)**: 2-Term Residual NVFP4 for Attention (`cos=0.999963`) + 1-Term NVFP4 for MLP.
   - **`BXD_W4A4_MODE=2` (All 1-Term)**: Maximum prefill throughput (**`16,610 tok/s`** at 2K, **`15,843 tok/s`** at 4K, **`10,142 tok/s`** at 64K on RTX 5090).
 - **Consumer 16 GB & 12 GB Tiers (`Win16G` `NVFP4+VTQ` / `Win12G` `VTQ`, Windows WDDM Safe)**: Where pure `4.50 bpw` NVFP4 (`14.6 GiB` + `1.87 GiB` DFlash-2) exceeds 16 GB / 12 GB desktop VRAM, **`Win16G`** pairs bit-exact `NVFP4` Attention & `lm_head` with `VTQ_T3P5` FFN (`3.85 bpw`, `12.48 GiB`), while **`Win12G` / `Win12G-DFlash`** pack Attention/FFN in `VTQ_T3`/`VTQ_T2P5` and `lm_head` in `VTQ_T3P5` (keeping `NVFP4` `embed_tokens` in Host RAM) on native `sm_120a` Tensor Cores (`185T` MXFP8 strip prefill + zero-loss FP16-accum `m16n8k16` decode) — up to **`295.3 tok/s`** lossless.
-- **`DFlash-2` Lossless Speculative Decoding & Byte-Trie JSON Grammar**: Full CUDA Graph capture, `B=16` batch-invariant SpecTree verification (`spec_mm=0/16`), zero-barrier pipelined `k_flash_tree_attention_d128`, automatic domain router (`--reasoning-effort auto`), and optional Adaptive Relax (`--relax 0.30 --relax-prose 0.10`).
+- **`DFlash-2` Lossless Speculative Decoding, OpenAI Tool Calling & Byte-Trie JSON Grammar**: Full CUDA Graph capture, `B=16` batch-invariant SpecTree verification (`spec_mm=0/16`), zero-barrier pipelined `k_flash_tree_attention_d128`, automatic domain router (`--reasoning-effort auto`), strict lossless default (`relax=0.0`, optional `--relax 0.30 --relax-prose 0.10`), full OpenAI/MCP tool calling (`tools`, `tool_choice`, `tool_calls`, `role: "tool"`, SSE streaming), `0%`-leak multi-segment reasoning separation, and full sampling filters (`top_p`, `top_k`, `min_p`, penalties).
 - **50-Layer QAT `MXFP8` + `NVFP4` Vision Tower (`1.61 GiB`)**: Native C++/CUDA encoder with overflow-proof FP32-accum `d=96` Bidirectional FlashAttention (**`28.34 ms`** on RTX 5090, **`203.36 ms`** on RTX 5060 Ti at `512×512`) and automatic `FULL-VRAM` / `HYBRID` / `RAM-STREAM` placement.
 
 ---
@@ -151,11 +151,11 @@ Measured on **`1× NVIDIA GeForce RTX 5060 Ti 16GB`** (`36 SMs`, `180 W`, `448 G
 
 ## Quick Start
 
-### 1. Download Prebuilt Binary (`v0.1.0` Linux `x86_64` `sm_120a`) or Build from Source
+### 1. Download Prebuilt Binary (`v0.1.1` Linux & Windows `sm_120a`) or Build from Source
 
 ```bash
-# Option A: Prebuilt Linux x86_64 Blackwell sm_120a binary (CUDA 12.8+)
-curl -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.1.0/bxd-linux-x86_64-sm120a -o bxd
+# Option A (Linux): Prebuilt Linux x86_64 Blackwell sm_120a binary (CUDA 12.8+)
+curl -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.1.1/bxd-linux-x86_64-sm120a -o bxd
 chmod +x bxd
 export BXD=./bxd
 
@@ -170,6 +170,9 @@ export BXD=./build-cuda/bxd
 ```
 
 ```powershell
+# Option A (Windows): Prebuilt Windows x64 Blackwell sm_120a binary (CUDA 12.8+ runtime / driver)
+curl.exe -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.1.1/bxd-win64-sm120a.exe -o bxd.exe
+
 # Option B (Windows MSVC + CUDA 12.8+, PowerShell):
 cmake -S . -B build-cuda -DBXD_CUDA=ON -DBXD_CUDA_ARCH=120a-real -DBXD_WERROR=ON
 cmake --build build-cuda --config Release -j
