@@ -473,14 +473,22 @@ def build_dense_model_kvs(model_dir: Path, cfg_raw: dict, tcfg: dict, arch: str,
                     return 1.0
                 return 0.1 * mscale * math.log(scale) + 1.0
 
-            factor = _opt_float(rs_src, ("factor",), 1.0)
             orig_ctx = _opt_int(rs_src, ("original_max_position_embeddings",), ctx_len)
+            raw_factor = rs_src.get("factor")
+            if raw_factor is not None:
+                factor = float(raw_factor)
+            elif orig_ctx > 0 and ctx_len > orig_ctx:
+                factor = float(ctx_len) / float(orig_ctx)
+            else:
+                factor = 1.0
             beta_fast = _opt_float(rs_src, ("beta_fast", "yarn_beta_fast"), 32.0)
             beta_slow = _opt_float(rs_src, ("beta_slow", "yarn_beta_slow"), 1.0)
 
             # Follow HuggingFace Transformers `_compute_yarn_parameters` exact precedence:
-            # explicit `attention_factor` overrides `mscale`/`mscale_all_dim`; serialize final
-            # multiplier in `attn_factor` with `yarn_log_multiplier=0.0` so loader never double-applies log scaling.
+            # 1) Explicit `attention_factor` / `attn_factor` takes priority;
+            # 2) Otherwise if BOTH `mscale` and `mscale_all_dim` are truthy, compute their ratio;
+            # 3) Otherwise use default `_yarn_get_mscale(factor, 1.0)`.
+            # Serialize final multiplier in `attn_factor` with `yarn_log_multiplier=0.0` so loader never double-applies log scaling.
             explicit_af = rs_src.get("attention_factor")
             if explicit_af is None:
                 explicit_af = rs_src.get("attn_factor")
@@ -489,12 +497,10 @@ def build_dense_model_kvs(model_dir: Path, cfg_raw: dict, tcfg: dict, arch: str,
             else:
                 mscale_val = rs_src.get("mscale")
                 mscale_all_dim = rs_src.get("mscale_all_dim")
-                if mscale_val is not None and mscale_all_dim is not None:
+                if mscale_val and mscale_all_dim:
                     eff_attn_factor = _yarn_get_mscale(factor, float(mscale_val)) / _yarn_get_mscale(
                         factor, float(mscale_all_dim)
                     )
-                elif mscale_val is not None:
-                    eff_attn_factor = _yarn_get_mscale(factor, float(mscale_val))
                 else:
                     eff_attn_factor = _yarn_get_mscale(factor, 1.0)
 
@@ -617,14 +623,26 @@ def run_reader_gpu_pipeline(jobs, devices, process_job, max_queue_size=12, out_b
         raise first_error[0]
 
 
+def resolve_fitq_ffn_tiers(local_arg: str | None, global_arg: str | None, has_local_layers: bool) -> tuple[str, str]:
+    """Resolves (local_ffn, global_ffn) tiers: global-only models inherit explicit `--ffn-type` when `--global-ffn-type` is omitted."""
+    eff_local = local_arg if local_arg is not None else "FITQ_T3"
+    if global_arg is not None:
+        eff_global = global_arg
+    elif not has_local_layers and local_arg is not None:
+        eff_global = local_arg
+    else:
+        eff_global = "FITQ_T4"
+    return eff_local, eff_global
+
+
 def main():
     ap = argparse.ArgumentParser(description="Universal Direct HF Safetensors -> FITQ-128 GGUF Multi-GPU Converter")
     ap.add_argument("hf_dir", help="Input HuggingFace checkpoint directory")
     ap.add_argument("out_gguf", help="Output FITQ-128 GGUF path (place on D: or M:, NOT C:!)")
     ap.add_argument("--dll", "--lib", dest="dll", default="", help="Path to fitq_encoder.dll / libfitq_encoder.so")
     ap.add_argument("--attn-type", default="FITQ_T4", choices=list(FITQ_TYPES.keys()))
-    ap.add_argument("--local-ffn-type", "--ffn-type", dest="local_ffn_type", default="FITQ_T3", choices=list(FITQ_TYPES.keys()))
-    ap.add_argument("--global-ffn-type", default="FITQ_T4", choices=list(FITQ_TYPES.keys()))
+    ap.add_argument("--local-ffn-type", "--ffn-type", dest="local_ffn_type", default=None, choices=list(FITQ_TYPES.keys()))
+    ap.add_argument("--global-ffn-type", default=None, choices=list(FITQ_TYPES.keys()))
     ap.add_argument("--head-type", default="FITQ_T4", choices=list(FITQ_TYPES.keys()))
     ap.add_argument("--embd-type", default="", help="Optional separate FITQ tier for token_embd (defaults to --head-type)")
     ap.add_argument("--name", default="", help="Optional GGUF general.name override")
@@ -740,11 +758,18 @@ def main():
             add_tensor(head_hf, "output.weight", args.head_type)
 
     qk_scale = float(tcfg.get("qk_scale_factor", 3.87))
+    layer_is_global = []
     for l in range(n_layer):
         lp = f"{prefix}layers.{l}."
         has_v = (lp + "self_attn.v_proj.weight") in tensors
-        is_global = (not has_v) or (l < len(layer_types) and layer_types[l] == "full_attention") or (not layer_types)
-        ffn_tier = args.global_ffn_type if is_global else args.local_ffn_type
+        layer_is_global.append((not has_v) or (l < len(layer_types) and layer_types[l] == "full_attention") or (not layer_types))
+    has_local_layers = any(not g for g in layer_is_global)
+    eff_local_ffn, eff_global_ffn = resolve_fitq_ffn_tiers(args.local_ffn_type, args.global_ffn_type, has_local_layers)
+
+    for l in range(n_layer):
+        lp = f"{prefix}layers.{l}."
+        is_global = layer_is_global[l]
+        ffn_tier = eff_global_ffn if is_global else eff_local_ffn
 
         add_tensor(lp + "input_layernorm.weight", f"blk.{l}.attn_norm.weight", None, centered_norm=centered_layer_norm)
         add_tensor(lp + "self_attn.q_proj.weight", f"blk.{l}.attn_q.weight", args.attn_type)
@@ -781,7 +806,7 @@ def main():
     total_est_gib = cur_off / (1024 ** 3)
     print(
         f"[Plan] arch={arch} | {len(plan)} tensors -> {out_path} (~{total_est_gib:.2f} GiB, "
-        f"Attn={args.attn_type}, LocalFFN={args.local_ffn_type}, GlobalFFN={args.global_ffn_type}, "
+        f"Attn={args.attn_type}, LocalFFN={eff_local_ffn}, GlobalFFN={eff_global_ffn}, "
         f"Head={args.head_type}, Embd={embd_tier}, GPUs={devices})",
         flush=True,
     )

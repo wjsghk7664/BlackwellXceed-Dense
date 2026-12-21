@@ -1121,8 +1121,13 @@ int cmd_run(int argc, char** argv) {
   std::unique_ptr<axd::spec::DFlashDrafter> dflash_eng;
   bool use_dflash = false;
 
+  const int eff_spec_m = (drafter_arg == "none") ? 1 : spec_m;
   uint64_t drafter_vram_reserve = 0;
-  const bool use_companion = (!drafter_arg.empty() && drafter_arg != "suffix" && drafter_arg != "none");
+  const bool has_drafter_path = (!drafter_arg.empty() && drafter_arg != "suffix" && drafter_arg != "none");
+  const bool use_companion = (eff_spec_m > 1) && has_drafter_path;
+  if (has_drafter_path && !use_companion) {
+    std::printf("[DRAFTER] --spec-m 1 disables speculative decoding; skipping drafter '%s'\n", drafter_arg.c_str());
+  }
   if (use_companion) {
     draft_mf = std::make_unique<vx::gguf::ModelFiles>(
         vx::gguf::ModelFiles::open(vx::platform::utf8_path(drafter_arg)));
@@ -1150,7 +1155,7 @@ int cmd_run(int argc, char** argv) {
 
   axd::plan::PlanOptions popts;
   popts.max_context = max_ctx;
-  popts.spec_window_m = (drafter_arg == "none") ? 1 : spec_m;
+  popts.spec_window_m = eff_spec_m;
   popts.kv_fp8_or_q8 = kv_q8;
   popts.drafter_vram_bytes = drafter_vram_reserve;
   popts.vision_vram_bytes = vision_vram_reserve;
@@ -1541,7 +1546,11 @@ int cmd_serve(int argc, char** argv) {
   bool use_dflash = false;
 
   uint64_t drafter_vram_reserve = 0;
-  const bool use_companion = (!drafter_arg.empty() && drafter_arg != "suffix" && drafter_arg != "none");
+  const bool has_drafter_path = (!drafter_arg.empty() && drafter_arg != "suffix" && drafter_arg != "none");
+  const bool use_companion = (srv_cfg.default_spec_window > 1) && has_drafter_path;
+  if (has_drafter_path && !use_companion) {
+    std::printf("[DRAFTER] --spec-m 1 disables speculative decoding; skipping drafter '%s'\n", drafter_arg.c_str());
+  }
   if (use_companion) {
     draft_mf = std::make_unique<vx::gguf::ModelFiles>(
         vx::gguf::ModelFiles::open(vx::platform::utf8_path(drafter_arg)));
