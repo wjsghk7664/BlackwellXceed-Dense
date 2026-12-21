@@ -57,20 +57,35 @@ BXD_HD constexpr bool is_blackwell_fp(int type) {
 // 0..7: +0.0, +0.5, +1.0, +1.5, +2.0, +3.0, +4.0, +6.0
 // 8..15: -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0
 BXD_HD BXD_FI float e2m1_to_f32(uint8_t nib) {
-  constexpr float kLut[16] = {
-       0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
-      -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
-  };
-  return kLut[nib & 0xFu];
+  // Explicit switch avoids CUDA 12.8 sm_120a cicc -O3 local constexpr array spills/miscompiles.
+  float mag = 0.0f;
+  switch (nib & 0x7u) {
+    case 0: mag = 0.0f; break;
+    case 1: mag = 0.5f; break;
+    case 2: mag = 1.0f; break;
+    case 3: mag = 1.5f; break;
+    case 4: mag = 2.0f; break;
+    case 5: mag = 3.0f; break;
+    case 6: mag = 4.0f; break;
+    default: mag = 6.0f; break;
+  }
+  return (nib & 0x8u) ? -mag : mag;
 }
 
 // Exact IEEE-754 FP16 bit patterns for FP4 E2M1:
 BXD_HD BXD_FI uint16_t e2m1_to_f16_bits(uint8_t nib) {
-  constexpr uint16_t kLut[16] = {
-      0x0000u, 0x3800u, 0x3C00u, 0x3E00u, 0x4000u, 0x4200u, 0x4400u, 0x4600u,
-      0x8000u, 0xB800u, 0xBC00u, 0xBE00u, 0xC000u, 0xC200u, 0xC400u, 0xC600u
-  };
-  return kLut[nib & 0xFu];
+  uint16_t mag = 0x0000u;
+  switch (nib & 0x7u) {
+    case 0: mag = 0x0000u; break;
+    case 1: mag = 0x3800u; break;
+    case 2: mag = 0x3C00u; break;
+    case 3: mag = 0x3E00u; break;
+    case 4: mag = 0x4000u; break;
+    case 5: mag = 0x4200u; break;
+    case 6: mag = 0x4400u; break;
+    default: mag = 0x4600u; break;
+  }
+  return static_cast<uint16_t>(mag | ((nib & 0x8u) ? 0x8000u : 0x0000u));
 }
 
 // Exact FP8 E4M3FN (bias=7, no Inf, 0x7F/0xFF=NaN -> 0.0f) to FP32:

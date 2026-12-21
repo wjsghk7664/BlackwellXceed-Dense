@@ -311,6 +311,8 @@ int run_gpu_kcheck(int device) {
     auto synth = ref::make_synthetic_gemma4_fitq(/*n_layer=*/4, /*n_embd=*/512, /*n_ff=*/1536, /*n_vocab=*/256,
                                                  /*fitq_type=*/62, /*swa_window=*/8, /*use_gpu_encoder=*/true);
     plan::SplitPlan forced_plan{};
+    forced_plan.attn_layers_in_vram = synth.spec.n_layer;
+    forced_plan.pinned_head_vram_bytes = synth.spec.bytes_head + synth.spec.bytes_norms;
     forced_plan.layers.resize(4);
     for (int l = 0; l < 4; ++l) {
       forced_plan.layers[l].layer_idx = l;
@@ -425,6 +427,8 @@ int run_gpu_kcheck(int device) {
     auto muse = ref::make_synthetic_muse_glimmer_fitq(/*n_layer=*/4, /*n_embd=*/512, /*n_ff=*/1536, /*n_vocab=*/256,
                                                       /*fitq_type=*/61, /*swa_window=*/8, /*use_gpu_encoder=*/true);
     plan::SplitPlan v100_plan{};
+    v100_plan.attn_layers_in_vram = muse.spec.n_layer;
+    v100_plan.pinned_head_vram_bytes = muse.spec.bytes_head + muse.spec.bytes_norms;
     v100_plan.layers.resize(4);
     for (int l = 0; l < 4; ++l) {
       v100_plan.layers[l].layer_idx = l;
@@ -685,6 +689,8 @@ int run_gpu_kcheck(int device) {
     auto muse_vtq = ref::make_synthetic_muse_glimmer_fitq(/*n_layer=*/4, /*n_embd=*/512, /*n_ff=*/1536, /*n_vocab=*/256,
                                                           /*fitq_type=*/68, /*swa_window=*/8, /*use_gpu_encoder=*/true);
     plan::SplitPlan vtq_plan{};
+    vtq_plan.attn_layers_in_vram = muse_vtq.spec.n_layer;
+    vtq_plan.pinned_head_vram_bytes = muse_vtq.spec.bytes_head + muse_vtq.spec.bytes_norms;
     vtq_plan.layers.resize(4);
     for (int l = 0; l < 4; ++l) {
       vtq_plan.layers[l].layer_idx = l;

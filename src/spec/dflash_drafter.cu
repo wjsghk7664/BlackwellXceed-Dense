@@ -90,10 +90,6 @@ inline constexpr bool df_is_trellis128(uint32_t t) {
   return df_type_is_trellis128(t);
 }
 
-inline constexpr bool df_is_blackwell_fp(uint32_t t) {
-  return vx::quant::nvfp4::is_blackwell_fp(static_cast<int>(t));
-}
-
 inline constexpr bool df_needs_f16_act(uint32_t t) {
   return df_type_needs_raw_f16(t);
 }

@@ -77,8 +77,7 @@ inline constexpr uint32_t kExp6000Mask = 0x60006000u;    // IEEE-754 fp16 512.0 
 inline constexpr uint32_t kBias576H2   = 0x60806080u;    // IEEE-754 fp16 576.0 = 512.0 + 0.5 * 128
 
 VTQ_HD VTQ_FI uint32_t sign64_word(int w) {
-  constexpr uint32_t S[2] = {0xD4B26E19u, 0x71E8A34Du};
-  return S[w & 1];
+  return (w & 1) ? 0x71E8A34Du : 0xD4B26E19u;
 }
 
 // Volta mma.sync.aligned.m8n8k4 Quadpair fragment mapping for lane in 0..31:
