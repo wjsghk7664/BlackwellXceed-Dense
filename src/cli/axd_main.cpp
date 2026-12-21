@@ -63,10 +63,28 @@ uint32_t parse_type_name(std::string_view s) {
   if (s == "NVFP4" || s == "GGML_NVFP4") return static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4);
   if (s == "MXFP4") return static_cast<uint32_t>(vx::GgmlType::MXFP4);
   if (s == "MXFP8") return static_cast<uint32_t>(vx::GgmlType::MXFP8);
+  if (s == "Q4_0") return static_cast<uint32_t>(vx::GgmlType::Q4_0);
+  if (s == "Q4_1") return static_cast<uint32_t>(vx::GgmlType::Q4_1);
+  if (s == "Q5_0") return static_cast<uint32_t>(vx::GgmlType::Q5_0);
+  if (s == "Q5_1") return static_cast<uint32_t>(vx::GgmlType::Q5_1);
   if (s == "Q8_0") return static_cast<uint32_t>(vx::GgmlType::Q8_0);
+  if (s == "Q2_K") return static_cast<uint32_t>(vx::GgmlType::Q2_K);
+  if (s == "Q3_K") return static_cast<uint32_t>(vx::GgmlType::Q3_K);
+  if (s == "Q4_K") return static_cast<uint32_t>(vx::GgmlType::Q4_K);
+  if (s == "Q5_K") return static_cast<uint32_t>(vx::GgmlType::Q5_K);
+  if (s == "Q6_K") return static_cast<uint32_t>(vx::GgmlType::Q6_K);
+  if (s == "Q8_K") return static_cast<uint32_t>(vx::GgmlType::Q8_K);
+  if (s == "IQ4_NL") return static_cast<uint32_t>(vx::GgmlType::IQ4_NL);
+  if (s == "IQ4_XS") return static_cast<uint32_t>(vx::GgmlType::IQ4_XS);
+  if (s == "IQ3_S") return static_cast<uint32_t>(vx::GgmlType::IQ3_S);
+  if (s == "IQ3_XXS") return static_cast<uint32_t>(vx::GgmlType::IQ3_XXS);
+  if (s == "IQ2_S") return static_cast<uint32_t>(vx::GgmlType::IQ2_S);
+  if (s == "IQ2_XS") return static_cast<uint32_t>(vx::GgmlType::IQ2_XS);
+  if (s == "IQ2_XXS") return static_cast<uint32_t>(vx::GgmlType::IQ2_XXS);
   if (s == "F16") return static_cast<uint32_t>(vx::GgmlType::F16);
   if (s == "BF16") return static_cast<uint32_t>(vx::GgmlType::BF16);
-  vx::fail("Unknown quantization type '{}' (expected NVFP4, MXFP4, MXFP8, VTQ_T2..T5, FITQ_T2..T5, Q8_0, F16, BF16)", s);
+  if (s == "F32") return static_cast<uint32_t>(vx::GgmlType::F32);
+  vx::fail("Unknown quantization type '{}' (expected NVFP4, MXFP4, MXFP8, VTQ_T2..T5, FITQ_T2..T5, Q2_K..Q8_K, IQ2..IQ4, Q4_0..Q8_0, F16, BF16, F32)", s);
 }
 
 #if defined(AXD_HAVE_CUDA)
@@ -143,13 +161,13 @@ axd::plan::SplitPlan build_companion_drafter_plan(const axd::model::DenseModelSp
 
 void print_usage() {
   std::printf(
-      "BlackwellXceed-Dense (`bxd` v0.1.1) - Blackwell sm_120a (RTX 5060 Ti/5070/5080/5090) Native NVFP4 / MXFP4 / MXFP8 / VTQ + DFlash-2 + Vision Engine\n"
+      "BlackwellXceed-Dense (`bxd` v0.2.0) - Blackwell sm_120a (RTX 50xx/PRO 6000) & sm_121a (DGX Spark GB10) Universal Dense LLM Engine\n"
       "\n"
       "Commands:\n"
       "  bxd probe\n"
-      "      Measure local GPU (sm_120a/sm_86/sm_70), GDDR7/HBM BW, PCIe H2D/D2H BW, and Per-NUMA AVX2 RAM BW.\n"
+      "      Measure local Blackwell GPU (sm_120a/sm_121a), GDDR7/LPDDR5X BW, PCIe H2D/D2H BW, and Host RAM BW.\n"
       "  bxd plan [--model <file.gguf> | --preset muse-glimmer-30b|gemma4-31b|gemma4-12b|qwen3-32b|llama3-70b]\n"
-      "           [--card live|rtx5070-12g-win|rtx5060ti-16g-win|rtx5080-16g-win|rtx5080-16g|rtx5090-32g-win|rtx5090-32g|all-blackwell|all-sm86|all-volta]\n"
+      "           [--card live|rtx5070-12g-win|rtx5060ti-16g-win|rtx5080-16g-win|rtx5080-16g|rtx5090-32g-win|rtx5090-32g|dgx-spark-128g|all-blackwell]\n"
       "           [--attn-type NVFP4] [--ffn-type VTQ_T3P5] [--global-ffn-type NVFP4] [--head-type NVFP4]\n"
       "           [--ctx 32768] [--spec-m 16] [--drafter-mib 1270] [--vram-margin-mb 640] [--geglu-skip 0.0] [--kv-q8|--kv-f16]\n"
       "      Compute exact Windows WDDM / Linux Full-VRAM or 3-Way Hybrid + DFlash-2 split & roofline tok/s.\n"
@@ -196,7 +214,7 @@ int cmd_plan(int argc, char** argv) {
   std::string card = "live";
   uint32_t attn_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T4);
   uint32_t ffn_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T3P5);
-  uint32_t global_ffn_type = 0;
+  uint32_t global_ffn_type = axd::model::LayerSpec::kTypeInherit;
   uint32_t head_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T4);
   axd::plan::PlanOptions popts;
   popts.drafter_vram_bytes = 1380ull * 1024 * 1024;  // Official 5L DFlash-2 FITQ_T3P5 + Q8_0 Selector (~1.35 GiB)
@@ -249,7 +267,8 @@ int cmd_plan(int argc, char** argv) {
     else cards.push_back(axd::plan::make_preset_card("v100-16g"));
   } else if (card == "all-blackwell") {
     for (std::string_view slug : {"rtx5070-12g-win", "rtx5070-12g", "rtx5060ti-16g-win", "rtx5060ti-16g",
-                                  "rtx5080-16g-win", "rtx5080-16g", "rtx5090-32g-win", "rtx5090-32g"}) {
+                                  "rtx5080-16g-win", "rtx5080-16g", "rtx5090-32g-win", "rtx5090-32g",
+                                  "dgx-spark-128g"}) {
       cards.push_back(axd::plan::make_preset_card(slug));
     }
   } else if (card == "all-volta") {
@@ -290,32 +309,31 @@ axd::ref::RawDenseWeights build_fast_physical_footprint_weights(const axd::model
   auto make_seed_matrix = [&](uint32_t tp, int nrows, int ncols) -> axd::ref::RawTensor {
     const size_t rb = vx::quant::row_bytes(tp, ncols);
     const size_t total_b = static_cast<size_t>(nrows) * rb;
-    arena.pools.emplace_back(total_b);
+    arena.pools.emplace_back(total_b, 0u);
     uint8_t* dst = arena.pools.back().data();
 
-    const int seed_blks = 1024;
-    std::mt19937 rng(42 + static_cast<uint32_t>(nrows ^ ncols ^ tp));
-    std::normal_distribution<float> nd(0.0f, 0.02f);
-    std::vector<float> seed_f32(static_cast<size_t>(seed_blks) * 128);
-    for (float& x : seed_f32) x = nd(rng);
+    if (vx::quant::fitq::is_fitq(static_cast<int>(tp)) || vx::quant::vtq::is_vtq(static_cast<int>(tp))) {
+      const int seed_blks = 1024;
+      std::mt19937 rng(42 + static_cast<uint32_t>(nrows ^ ncols ^ tp));
+      std::normal_distribution<float> nd(0.0f, 0.02f);
+      std::vector<float> seed_f32(static_cast<size_t>(seed_blks) * 128);
+      for (float& x : seed_f32) x = nd(rng);
 
-    const size_t blk_b = vx::quant::row_bytes(tp, 128);
-    std::vector<uint8_t> seed_q(static_cast<size_t>(seed_blks) * blk_b);
-    if (vx::quant::fitq::is_fitq(static_cast<int>(tp))) {
+      const size_t blk_b = vx::quant::row_bytes(tp, 128);
+      std::vector<uint8_t> seed_q(static_cast<size_t>(seed_blks) * blk_b);
       double sqnr = 0.0;
-      (void)fitq128_encode_f32(device, static_cast<int>(tp), seed_f32.data(), seed_blks, seed_q.data(), &sqnr);
-    } else if (vx::quant::vtq::is_vtq(static_cast<int>(tp))) {
-      double sqnr = 0.0;
-      (void)vtq128_encode_f32(device, static_cast<int>(tp), seed_f32.data(), seed_blks, seed_q.data(), &sqnr);
-    } else {
-      std::memset(seed_q.data(), 0, seed_q.size());
-    }
+      if (vx::quant::fitq::is_fitq(static_cast<int>(tp))) {
+        (void)fitq128_encode_f32(device, static_cast<int>(tp), seed_f32.data(), seed_blks, seed_q.data(), &sqnr);
+      } else {
+        (void)vtq128_encode_f32(device, static_cast<int>(tp), seed_f32.data(), seed_blks, seed_q.data(), &sqnr);
+      }
 
-    size_t copied = 0;
-    while (copied < total_b) {
-      const size_t chunk = std::min(seed_q.size(), total_b - copied);
-      std::memcpy(dst + copied, seed_q.data(), chunk);
-      copied += chunk;
+      size_t copied = 0;
+      while (copied < total_b) {
+        const size_t chunk = std::min(seed_q.size(), total_b - copied);
+        std::memcpy(dst + copied, seed_q.data(), chunk);
+        copied += chunk;
+      }
     }
 
     axd::ref::RawTensor rt;
@@ -388,7 +406,7 @@ int cmd_speedbench(int argc, char** argv) {
   std::string preset = "gemma4-31b";
   uint32_t attn_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T4);
   uint32_t ffn_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T3);
-  uint32_t global_ffn_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T4);
+  uint32_t global_ffn_type = axd::model::LayerSpec::kTypeInherit;
   uint32_t head_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T4);
   double geglu_skip = 0.60;
   int ctx = 4096;
@@ -611,7 +629,7 @@ int cmd_quantize(int argc, char** argv) {
   const std::string out_path = argv[3];
   uint32_t attn_t = static_cast<uint32_t>(vx::GgmlType::VTQ_T4);
   uint32_t ffn_t = static_cast<uint32_t>(vx::GgmlType::VTQ_T3P5);
-  uint32_t global_ffn_t = 0;
+  uint32_t global_ffn_t = axd::model::LayerSpec::kTypeInherit;
   uint32_t head_t = static_cast<uint32_t>(vx::GgmlType::VTQ_T4);
   int dev = 0;
 
@@ -628,7 +646,7 @@ int cmd_quantize(int argc, char** argv) {
     else if (a == "--device") dev = std::stoi(std::string(next()));
     else vx::fail("bxd quantize: unknown argument '{}'", a);
   }
-  if (global_ffn_t == 0) global_ffn_t = attn_t;
+  if (global_ffn_t == axd::model::LayerSpec::kTypeInherit) global_ffn_t = attn_t;
   auto check_trellis = [](uint32_t t, const char* flag) {
     if (!vx::quant::fitq::is_fitq(static_cast<int>(t)) && !vx::quant::vtq::is_vtq(static_cast<int>(t))) {
       vx::fail("bxd quantize: {}='{}' is not supported by native GPU trellis quantize (expected FITQ_T2..T5 or VTQ_T2..T5; "
@@ -1089,7 +1107,13 @@ int cmd_run(int argc, char** argv) {
 
   const bool use_chat = (chat_mode == 1) ||
                         (chat_mode == -1 && (bound.spec.family == axd::model::Family::Gemma4 ||
-                                             bound.spec.family == axd::model::Family::MuseGlimmer));
+                                             bound.spec.family == axd::model::Family::Gemma3 ||
+                                             bound.spec.family == axd::model::Family::Gemma2 ||
+                                             bound.spec.family == axd::model::Family::MuseGlimmer ||
+                                             bound.spec.family == axd::model::Family::Qwen ||
+                                             bound.spec.family == axd::model::Family::Llama ||
+                                             bound.spec.family == axd::model::Family::Mistral ||
+                                             bound.spec.family == axd::model::Family::Phi));
 
   std::unique_ptr<vx::gguf::ModelFiles> draft_mf;
   std::unique_ptr<axd::ref::RawDenseWeights> draft_rw;
@@ -1097,8 +1121,13 @@ int cmd_run(int argc, char** argv) {
   std::unique_ptr<axd::spec::DFlashDrafter> dflash_eng;
   bool use_dflash = false;
 
+  const int eff_spec_m = (drafter_arg == "none") ? 1 : spec_m;
   uint64_t drafter_vram_reserve = 0;
-  const bool use_companion = (!drafter_arg.empty() && drafter_arg != "suffix" && drafter_arg != "none");
+  const bool has_drafter_path = (!drafter_arg.empty() && drafter_arg != "suffix" && drafter_arg != "none");
+  const bool use_companion = (eff_spec_m > 1) && has_drafter_path;
+  if (has_drafter_path && !use_companion) {
+    std::printf("[DRAFTER] --spec-m 1 disables speculative decoding; skipping drafter '%s'\n", drafter_arg.c_str());
+  }
   if (use_companion) {
     draft_mf = std::make_unique<vx::gguf::ModelFiles>(
         vx::gguf::ModelFiles::open(vx::platform::utf8_path(drafter_arg)));
@@ -1126,7 +1155,7 @@ int cmd_run(int argc, char** argv) {
 
   axd::plan::PlanOptions popts;
   popts.max_context = max_ctx;
-  popts.spec_window_m = (drafter_arg == "none") ? 1 : spec_m;
+  popts.spec_window_m = eff_spec_m;
   popts.kv_fp8_or_q8 = kv_q8;
   popts.drafter_vram_bytes = drafter_vram_reserve;
   popts.vision_vram_bytes = vision_vram_reserve;
@@ -1244,31 +1273,18 @@ int cmd_run(int argc, char** argv) {
     }
   }
 
-  std::vector<int32_t> extra_eos;
-  auto add_eos_tok = [&](std::string_view s) {
-    // Only register exact special/control tokens; NEVER split unrecognized strings into ordinary pieces!
-    const int32_t exact = tok.find_token_id(s);
-    if (exact >= 0 && std::find(extra_eos.begin(), extra_eos.end(), exact) == extra_eos.end()) {
-      extra_eos.push_back(exact);
-    }
-  };
+  const auto chat_style = axd::server::detect_chat_template_style(bound.spec.family, tok);
+  std::vector<int32_t> extra_eos = axd::server::collect_family_extra_eos(bound.spec.family, chat_style, tok);
   int32_t muse_start_id = -1, muse_eom_id = -1, muse_msg_id = -1;
   if (bound.spec.family == axd::model::Family::MuseGlimmer) {
-    add_eos_tok("<|eot|>");
     muse_start_id = tok.find_token_id("<|start|>");
     muse_eom_id = tok.find_token_id("<|eom|>");
     muse_msg_id = tok.find_token_id("<|message|>");
-  } else if (bound.spec.family == axd::model::Family::Gemma4) {
-    add_eos_tok("<turn|>");
-  } else if (bound.spec.family == axd::model::Family::Gemma2 || bound.spec.family == axd::model::Family::Gemma3) {
-    add_eos_tok("<end_of_turn>");
-  } else if (bound.spec.family == axd::model::Family::Qwen) {
-    add_eos_tok("<|im_end|>");
-  } else if (bound.spec.family == axd::model::Family::Llama) {
-    add_eos_tok("<|eot_id|>");
   }
   std::vector<int32_t> all_end_toks = extra_eos;
-  if (tok.eos_id() >= 0) all_end_toks.push_back(tok.eos_id());
+  if (tok.eos_id() >= 0 && std::find(all_end_toks.begin(), all_end_toks.end(), tok.eos_id()) == all_end_toks.end()) {
+    all_end_toks.push_back(tok.eos_id());
+  }
 
   std::shared_ptr<const axd::spec::VocabByteTrie> vocab_trie;
 
@@ -1278,9 +1294,7 @@ int cmd_run(int argc, char** argv) {
       std::string route_tag = "raw";
       axd::server::MuseInitialChannel muse_init_chan = axd::server::MuseInitialChannel::User;
       if (use_chat) {
-        const bool already_wrapped =
-            (bound.spec.family == axd::model::Family::MuseGlimmer && formatted.find("<|start|>") != std::string::npos) ||
-            (bound.spec.family == axd::model::Family::Gemma4 && formatted.find("<|turn>") != std::string::npos);
+        const bool already_wrapped = axd::server::is_prompt_already_wrapped(chat_style, formatted);
         if (!already_wrapped) {
           std::string user_body = formatted;
           if (!cli_encoded_images.empty()) {
@@ -1315,6 +1329,7 @@ int cmd_run(int argc, char** argv) {
           fopts.enable_thinking = think_on;
           fopts.reasoning_effort = reasoning_effort;
           fopts.response_schema_json = c.json_schema;
+          fopts.template_style = chat_style;
           formatted = axd::server::format_chat_messages(bound.spec.family, msgs, fopts, &muse_init_chan);
         }
       } else if (!cli_encoded_images.empty() && formatted.find("<|patch|>") == std::string::npos) {
@@ -1531,7 +1546,11 @@ int cmd_serve(int argc, char** argv) {
   bool use_dflash = false;
 
   uint64_t drafter_vram_reserve = 0;
-  const bool use_companion = (!drafter_arg.empty() && drafter_arg != "suffix" && drafter_arg != "none");
+  const bool has_drafter_path = (!drafter_arg.empty() && drafter_arg != "suffix" && drafter_arg != "none");
+  const bool use_companion = (srv_cfg.default_spec_window > 1) && has_drafter_path;
+  if (has_drafter_path && !use_companion) {
+    std::printf("[DRAFTER] --spec-m 1 disables speculative decoding; skipping drafter '%s'\n", drafter_arg.c_str());
+  }
   if (use_companion) {
     draft_mf = std::make_unique<vx::gguf::ModelFiles>(
         vx::gguf::ModelFiles::open(vx::platform::utf8_path(drafter_arg)));

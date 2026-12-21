@@ -18,7 +18,8 @@
 //       * Compiles `response_format.json_schema.schema` (or `json_object`) into `axd::spec::JsonSchemaGrammar`
 //         for 100% lossless speculative Byte-Trie constrained decoding.
 //   - Multi-family Chat Templates (Muse-Glimmer 1.5 with official `<atem:function_calls>` tools & multi-segment
-//     `to=self`/`to=commentary`/`to=<tool>`/`to=user`, Gemma 4, Gemma 2/3, Qwen ChatML, Llama 3).
+//     `to=self`/`to=commentary`/`to=<tool>`/`to=user`, Gemma 4, Gemma 2/3, Qwen ChatML, Llama 3, Mistral, Phi-3/4,
+//     plus universal `<think>...</think>` reasoning & Hermes/Qwen `<tool_call>` tool-calling parser).
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -112,6 +113,19 @@ struct ChatMessage {
   std::vector<std::string> images;
 };
 
+enum class ChatTemplateStyle : uint8_t {
+  Auto = 0,
+  MuseGlimmer = 1,
+  Gemma4 = 2,
+  Gemma23 = 3,
+  Llama3 = 4,
+  Mistral = 5,
+  Phi3 = 6,
+  Phi4 = 7,
+  ChatML = 8,  // Qwen 2 / 2.5 & generic ChatML (no empty `<think>` prefill)
+  Qwen3 = 9,   // Qwen 3 / thinking ChatML (prefills `<think>\n\n</think>\n\n` when `!enable_thinking`)
+};
+
 struct ChatFormatOptions {
   bool enable_thinking = false;
   std::string reasoning_effort;       // `"auto"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"none"`
@@ -120,6 +134,7 @@ struct ChatFormatOptions {
   std::string forced_tool_name;       // Used when `tool_choice == ToolChoiceMode::Named`
   bool parallel_tool_calls = true;
   std::string response_schema_json;   // Non-empty for `response_format.type == "json_schema"`
+  ChatTemplateStyle template_style = ChatTemplateStyle::Auto;
 };
 
 enum class MuseInitialChannel : uint8_t {
@@ -135,7 +150,19 @@ enum class MuseInitialChannel : uint8_t {
 bool should_use_muse_thinking_auto(const std::vector<ChatMessage>& messages,
                                    bool has_json_schema = false);
 
-// Formats multi-turn chat messages according to the target model family (`MuseGlimmer`, `Gemma4`, `Gemma2/3`, `Qwen`, `Llama`, etc.).
+// Detects the exact chat template dialect from `model::Family`, GGUF `tokenizer.chat_template`, and special tokens
+// (e.g. distinguishing Phi-4 `<|im_sep|>` from Phi-3 `<|user|>`, and Qwen2/2.5 ChatML from Qwen3 thinking).
+ChatTemplateStyle detect_chat_template_style(model::Family family, const tok::Tokenizer& tok);
+
+// Returns true if `prompt` already contains the chat template's native turn markers.
+bool is_prompt_already_wrapped(ChatTemplateStyle style, std::string_view prompt);
+
+// Collects exact vocabulary control/EOS stop token IDs matching `(family, style)`.
+std::vector<int32_t> collect_family_extra_eos(model::Family family,
+                                              ChatTemplateStyle style,
+                                              const tok::Tokenizer& tok);
+
+// Formats multi-turn chat messages according to the target model family (`MuseGlimmer`, `Gemma4`, `Gemma2/3`, `Qwen`, `Llama`, `Phi-3/4`, etc.).
 std::string format_chat_messages(model::Family family,
                                  const std::vector<ChatMessage>& messages,
                                  const ChatFormatOptions& opts,
@@ -209,6 +236,54 @@ class MuseOutputStreamParser {
   bool reasoning_seg_started_ = false;
   bool has_emitted_content_ = false;
   bool content_seg_started_ = false;
+};
+
+// Parses Hermes / Qwen / Llama / Mistral / Phi JSON `<tool_call>` payloads (`{"name": ..., "arguments": ...}`
+// or array of tool calls) into OpenAI-compatible `ToolCall` structs.
+std::vector<ToolCall> parse_json_tool_calls(std::string_view text);
+
+// Universal streaming output parser for non-Muse Dense models (Qwen 2.5/3, DeepSeek-R1-Distill, Llama 3/4,
+// Mistral/Devstral/Codestral, Phi-3/4, Gemma 2/3/4, GenericDense):
+//   - Separates `<think>...</think>` and `<thought>...</thought>` into `reasoning_delta` with exact partial-tag
+//     prefix holdback (zero raw tag leaks across arbitrary token/byte chunk boundaries).
+//   - Parses `<tool_call>...</tool_call>` blocks into OpenAI `tool_calls` with `tool_choice` and
+//     `parallel_tool_calls` enforcement (discarding incomplete/truncated calls on max_tokens).
+class TagOutputStreamParser {
+ public:
+  TagOutputStreamParser(bool parse_think_tags = true,
+                        bool initial_in_think = false,
+                        std::vector<ToolDef> tools = {},
+                        bool tools_enabled = false,
+                        ToolChoiceMode tool_choice = ToolChoiceMode::Auto,
+                        std::string forced_tool_name = "",
+                        bool parallel_tool_calls = true);
+
+  void push_text(std::string_view text, MuseParsedChunk& out);
+  void finish(MuseParsedChunk& out);
+
+ private:
+  enum class State : uint8_t { Content, Think, ToolCall };
+
+  void process(MuseParsedChunk& out, bool final_flush);
+  void emit_content(std::string_view s, MuseParsedChunk& out);
+  void emit_reasoning(std::string_view s, MuseParsedChunk& out);
+  void emit_parsed_tool_calls(std::vector<ToolCall>& parsed, MuseParsedChunk& out);
+
+  bool parse_think_tags_ = true;
+  std::vector<ToolDef> tools_;
+  bool tools_enabled_ = false;
+  ToolChoiceMode tool_choice_ = ToolChoiceMode::Auto;
+  std::string forced_tool_name_;
+  bool parallel_tool_calls_ = true;
+  size_t emitted_tool_calls_ = 0;
+
+  State state_ = State::Content;
+  std::string think_close_tag_ = "</think>";
+  std::string buf_;
+  bool trim_leading_content_nl_ = false;
+  bool has_emitted_content_ = false;
+  bool has_emitted_reasoning_ = false;
+  bool reasoning_seg_started_ = false;
 };
 
 // Streaming string stop-sequence holdback filter:
@@ -288,12 +363,19 @@ class OpenAIServer {
   vision::VisionEncoder* vision_encoder_ = nullptr;
   const tok::Tokenizer& tok_;
   ServerConfig cfg_;
+  ChatTemplateStyle template_style_ = ChatTemplateStyle::Auto;
 
   std::vector<int32_t> extra_eos_ids_;
   std::vector<int32_t> all_end_toks_;
   int32_t start_tok_id_ = -1;          // `<|start|>` on Muse Glimmer
   int32_t thought_end_tok_id_ = -1;    // `<channel|>` (Gemma 4) or `<|eom|>` (Muse Glimmer)
   int32_t content_start_tok_id_ = -1;  // `<|message|>` on Muse Glimmer
+  int32_t think_open_tok_id_ = -1;     // `<think>` special token (Qwen3 / DeepSeek-R1 / Phi-4-reasoning)
+  int32_t think_close_tok_id_ = -1;    // `</think>` special token
+  int32_t thought_open_tok_id_ = -1;   // `<thought>` special token
+  int32_t thought_close_tok_id_ = -1;  // `</thought>` special token
+  int32_t tool_call_open_tok_id_ = -1;   // `<tool_call>` special token (Qwen2.5 / Qwen3 / Hermes)
+  int32_t tool_call_close_tok_id_ = -1;  // `</tool_call>` special token
   std::shared_ptr<const spec::VocabByteTrie> vocab_trie_;
 
   std::mutex engine_mu_;

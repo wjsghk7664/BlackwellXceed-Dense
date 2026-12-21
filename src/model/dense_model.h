@@ -30,11 +30,19 @@ enum class Family : uint8_t {
   Mistral = 5,
   GenericDense = 6,
   MuseGlimmer = 7,
+  Phi = 8,
 };
 
 enum class ActKind : uint8_t {
   GeGLU = 0,   // GELU_tanh(gate) * up  (Gemma 2 / 3 / 4)
-  SwiGLU = 1,  // SiLU(gate) * up       (Muse Glimmer / Llama / Qwen / Mistral)
+  SwiGLU = 1,  // SiLU(gate) * up       (Muse Glimmer / Llama / Qwen / Mistral / Phi)
+};
+
+enum class RopeScalingType : uint8_t {
+  None = 0,
+  Linear = 1,
+  Llama3 = 2,
+  Yarn = 3,
 };
 
 struct LayerSpec {
@@ -49,12 +57,31 @@ struct LayerSpec {
   bool rope_proportional = false;
   float rope_base = 10000.0f;
   float rope_freq_scale = 1.0f;
+  RopeScalingType rope_scaling_type = RopeScalingType::None;
+  float rope_llama3_factor = 1.0f;     // Scaling factor (> 1.0 for Linear / Llama3 / Yarn)
+  float rope_llama3_low_freq = 1.0f;   // Llama3 low_freq_factor (default 1.0)
+  float rope_llama3_high_freq = 4.0f;  // Llama3 high_freq_factor (default 4.0)
+  int rope_llama3_orig_ctx = 8192;     // original_max_position_embeddings (Llama3 / Yarn)
+  float rope_yarn_beta_fast = 32.0f;   // YaRN beta_fast (default 32.0)
+  float rope_yarn_beta_slow = 1.0f;    // YaRN beta_slow (default 1.0)
+  float rope_yarn_mscale = 1.0f;       // YaRN cos/sin amplitude multiplier (1.0 when inactive)
   float attn_scale = 0.0f;
   float attn_softcap = 0.0f;
   float qk_scale_factor = 1.0f;  // 3.87f on Muse Glimmer weightless Q-Norm
   int n_ff = 0;
   uint32_t layer_attn_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T4);
   uint32_t layer_ffn_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T3P5);
+  // Optional per-tensor quantization types (kTypeInherit falls back to layer_attn_type / layer_ffn_type),
+  // enabling drop-in heterogeneous community GGUFs (Q4_K_M, Q5_K_M, Q3_K_M, IQ4_XS, dynamic mixed quants).
+  static constexpr uint32_t kTypeInherit = 0xFFFFFFFFu;
+  uint32_t wq_type = kTypeInherit;
+  uint32_t wk_type = kTypeInherit;
+  uint32_t wv_type = kTypeInherit;
+  uint32_t wgate_type = kTypeInherit;
+  uint32_t wo_type = kTypeInherit;
+  uint32_t ffn_gate_type = kTypeInherit;
+  uint32_t ffn_up_type = kTypeInherit;
+  uint32_t ffn_down_type = kTypeInherit;
   bool has_qkv_bias = false;
   bool has_attn_gate = false; // true on Muse Glimmer (`attn_out *= sigmoid(gate_proj(x_norm))` before `o_proj`)
   bool has_qk_norm = false;
@@ -65,6 +92,14 @@ struct LayerSpec {
 
   int q_dim() const { return n_head * head_dim; }
   int kv_dim() const { return n_head_kv * head_dim; }
+  uint32_t eff_wq_type() const { return (wq_type != kTypeInherit) ? wq_type : layer_attn_type; }
+  uint32_t eff_wk_type() const { return (wk_type != kTypeInherit) ? wk_type : layer_attn_type; }
+  uint32_t eff_wv_type() const { return (wv_type != kTypeInherit) ? wv_type : layer_attn_type; }
+  uint32_t eff_wgate_type() const { return (wgate_type != kTypeInherit) ? wgate_type : layer_attn_type; }
+  uint32_t eff_wo_type() const { return (wo_type != kTypeInherit) ? wo_type : layer_attn_type; }
+  uint32_t eff_ffn_gate_type() const { return (ffn_gate_type != kTypeInherit) ? ffn_gate_type : layer_ffn_type; }
+  uint32_t eff_ffn_up_type() const { return (ffn_up_type != kTypeInherit) ? ffn_up_type : layer_ffn_type; }
+  uint32_t eff_ffn_down_type() const { return (ffn_down_type != kTypeInherit) ? ffn_down_type : layer_ffn_type; }
 };
 
 struct LayerTensors {
@@ -72,11 +107,13 @@ struct LayerTensors {
   const vx::gguf::TensorInfo* wq = nullptr;
   const vx::gguf::TensorInfo* wk = nullptr;
   const vx::gguf::TensorInfo* wv = nullptr;
+  const vx::gguf::TensorInfo* wqkv = nullptr;   // Fused QKV weight (Phi-3 / Phi-4 `blk.L.attn_qkv.weight`)
   const vx::gguf::TensorInfo* wgate = nullptr;  // Muse Glimmer `blk.L.attn_gate.weight` (`[n_embd, q_dim]`)
   const vx::gguf::TensorInfo* wo = nullptr;
   const vx::gguf::TensorInfo* bq = nullptr;
   const vx::gguf::TensorInfo* bk = nullptr;
   const vx::gguf::TensorInfo* bv = nullptr;
+  const vx::gguf::TensorInfo* bqkv = nullptr;   // Fused QKV bias (`blk.L.attn_qkv.bias`)
   const vx::gguf::TensorInfo* q_norm = nullptr;
   const vx::gguf::TensorInfo* k_norm = nullptr;
   const vx::gguf::TensorInfo* post_attn_norm = nullptr;
@@ -84,6 +121,7 @@ struct LayerTensors {
   const vx::gguf::TensorInfo* ffn_gate = nullptr;
   const vx::gguf::TensorInfo* ffn_up = nullptr;
   const vx::gguf::TensorInfo* ffn_down = nullptr;
+  bool fused_ffn_gate_up = false;               // True when `ffn_up.weight` holds fused `[gate; up]` (`2 * n_ff` rows)
   const vx::gguf::TensorInfo* post_ffn_norm = nullptr;
   const vx::gguf::TensorInfo* layer_scalar = nullptr;
   const vx::gguf::TensorInfo* ple_proj = nullptr;
@@ -108,6 +146,7 @@ struct DenseModelSpec {
   float output_multiplier = 1.0f;  // 0.196116135f on Muse Glimmer (applied before final_logit_softcap = 20.0f)
   float final_logit_softcap = 0.0f;
   bool tied_lm_head = false;
+  bool has_rope_freqs = false;     // True when standard GGUF supplies `rope_freqs.weight` frequency divisors
   int ple_dim = 0;
 
   uint32_t embd_type = static_cast<uint32_t>(vx::GgmlType::F16);
@@ -141,12 +180,21 @@ struct DenseModelSpec {
   int count_k_eq_v_layers() const;
 };
 
+// Returns true when model-level `rope_freqs.weight` applies to layer `ls`.
+// Standard llama.cpp Gemma 3/4 GGUFs store global-attention-only `rope_freqs.weight` (never applied to local SWA layers).
+inline bool layer_uses_rope_freqs(const DenseModelSpec& spec, const LayerSpec& ls) {
+  if (!spec.has_rope_freqs) return false;
+  if ((spec.family == Family::Gemma4 || spec.family == Family::Gemma3) && ls.is_sliding) return false;
+  return true;
+}
+
 struct BoundDenseModel {
   DenseModelSpec spec;
   const vx::gguf::TensorInfo* token_embd = nullptr;
   const vx::gguf::TensorInfo* output_norm = nullptr;
   const vx::gguf::TensorInfo* output_head = nullptr;
   const vx::gguf::TensorInfo* ple_table = nullptr;
+  const vx::gguf::TensorInfo* rope_freqs = nullptr;  // Optional standard GGUF `rope_freqs.weight` (Llama 3.1/3.2/3.3)
   std::vector<LayerTensors> layers;
   std::vector<std::string> notes;
 };
@@ -160,6 +208,6 @@ DenseModelSpec make_preset_spec(std::string_view preset_name,
                                 uint32_t attn_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T4),
                                 uint32_t local_ffn_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T3P5),
                                 uint32_t head_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T4),
-                                uint32_t global_ffn_type = 0);
+                                uint32_t global_ffn_type = LayerSpec::kTypeInherit);
 
 }  // namespace axd::model

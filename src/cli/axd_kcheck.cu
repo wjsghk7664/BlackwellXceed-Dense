@@ -33,13 +33,18 @@ namespace axd::cli {
 namespace {
 
 double cosine_similarity(const std::vector<float>& a, const std::vector<float>& b) {
+  if (a.size() != b.size()) return 0.0;
   double ab = 0.0, aa = 0.0, bb = 0.0;
   for (size_t i = 0; i < a.size(); ++i) {
+    if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return 0.0;
     ab += static_cast<double>(a[i]) * b[i];
     aa += static_cast<double>(a[i]) * a[i];
     bb += static_cast<double>(b[i]) * b[i];
   }
-  return (aa > 1e-30 && bb > 1e-30) ? (ab / (std::sqrt(aa) * std::sqrt(bb))) : 1.0;
+  if (!std::isfinite(ab) || !std::isfinite(aa) || !std::isfinite(bb)) return 0.0;
+  if (aa <= 1e-30 && bb <= 1e-30) return 1.0;
+  if (aa <= 1e-30 || bb <= 1e-30) return 0.0;
+  return ab / (std::sqrt(aa) * std::sqrt(bb));
 }
 
 double kl_divergence_logits(const float* p_logits, const float* q_logits, int V) {
@@ -1624,6 +1629,268 @@ int run_gpu_kcheck(int device) {
         (void)cudaFree(d_ki); (void)cudaFree(d_vi);
         (void)cudaFree(d_ks); (void)cudaFree(d_vs);
       }
+    }
+  }
+
+  // ---- Suite 6: Standard GGML 28-Format Blackwell GPU Kernels (M=1 Warp GEMV + M=32 cuBLAS Strip) & Heterogeneous Dense ----
+  {
+    const uint32_t ggml_types[] = {
+        static_cast<uint32_t>(vx::GgmlType::F32),
+        static_cast<uint32_t>(vx::GgmlType::F16),
+        static_cast<uint32_t>(vx::GgmlType::BF16),
+        static_cast<uint32_t>(vx::GgmlType::Q4_0),
+        static_cast<uint32_t>(vx::GgmlType::Q4_1),
+        static_cast<uint32_t>(vx::GgmlType::Q5_0),
+        static_cast<uint32_t>(vx::GgmlType::Q5_1),
+        static_cast<uint32_t>(vx::GgmlType::Q8_0),
+        static_cast<uint32_t>(vx::GgmlType::Q8_1),
+        static_cast<uint32_t>(vx::GgmlType::Q1_0),
+        static_cast<uint32_t>(vx::GgmlType::Q2_0),
+        static_cast<uint32_t>(vx::GgmlType::Q2_K),
+        static_cast<uint32_t>(vx::GgmlType::Q3_K),
+        static_cast<uint32_t>(vx::GgmlType::Q4_K),
+        static_cast<uint32_t>(vx::GgmlType::Q5_K),
+        static_cast<uint32_t>(vx::GgmlType::Q6_K),
+        static_cast<uint32_t>(vx::GgmlType::Q8_K),
+        static_cast<uint32_t>(vx::GgmlType::IQ1_S),
+        static_cast<uint32_t>(vx::GgmlType::IQ1_M),
+        static_cast<uint32_t>(vx::GgmlType::IQ2_XXS),
+        static_cast<uint32_t>(vx::GgmlType::IQ2_XS),
+        static_cast<uint32_t>(vx::GgmlType::IQ2_S),
+        static_cast<uint32_t>(vx::GgmlType::IQ3_XXS),
+        static_cast<uint32_t>(vx::GgmlType::IQ3_S),
+        static_cast<uint32_t>(vx::GgmlType::IQ4_NL),
+        static_cast<uint32_t>(vx::GgmlType::IQ4_XS),
+        static_cast<uint32_t>(vx::GgmlType::TQ1_0),
+        static_cast<uint32_t>(vx::GgmlType::TQ2_0),
+    };
+    const int N_g = 64;   // Aligned multiple of 8 so M=32 exercises k_unpack_ggml_strip_f16 + cuBLAS Tensor Core
+    const int K_g = 512;
+    const int M_g = 32;
+    std::vector<float> xg_h(static_cast<size_t>(M_g) * K_g);
+    for (float& v : xg_h) v = nd(rng) * 3.0f;
+    std::vector<__half> xg_f16(xg_h.size());
+    for (size_t i = 0; i < xg_h.size(); ++i) xg_f16[i] = __float2half_rn(xg_h[i]);
+
+    float *dg_x = nullptr, *dg_y1 = nullptr, *dg_y32 = nullptr;
+    __half* dg_x16 = nullptr;
+    void* dg_scr = nullptr;
+    const size_t scr_bytes = static_cast<size_t>(K_g) * sizeof(__half) * 64;
+    (void)cudaMalloc(&dg_x, xg_h.size() * sizeof(float));
+    (void)cudaMalloc(&dg_x16, xg_f16.size() * sizeof(__half));
+    (void)cudaMalloc(&dg_y1, static_cast<size_t>(N_g) * sizeof(float));
+    (void)cudaMalloc(&dg_y32, static_cast<size_t>(M_g) * N_g * sizeof(float));
+    (void)cudaMalloc(&dg_scr, scr_bytes);
+    (void)cudaMemcpy(dg_x, xg_h.data(), xg_h.size() * sizeof(float), cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(dg_x16, xg_f16.data(), xg_f16.size() * sizeof(__half), cudaMemcpyHostToDevice);
+
+    auto fill_safe_ggml_weights = [&](uint32_t tp, std::vector<uint8_t>& w_raw, int nrows, int ncols, size_t rb) {
+      auto wr16 = [](uint8_t* p, uint16_t v) {
+        p[0] = static_cast<uint8_t>(v & 0xFFu);
+        p[1] = static_cast<uint8_t>(v >> 8);
+      };
+      auto wrf32 = [](uint8_t* p, float v) { std::memcpy(p, &v, sizeof(v)); };
+      std::uniform_real_distribution<float> ud_w(-0.5f, 0.5f);
+      std::uniform_real_distribution<float> ud_sc(0.005f, 0.03f);
+      std::uniform_real_distribution<float> ud_sc_k(0.0005f, 0.003f);
+      const auto gt = static_cast<vx::GgmlType>(tp);
+      if (gt == vx::GgmlType::F32) {
+        auto* fp = reinterpret_cast<float*>(w_raw.data());
+        for (size_t i = 0; i < static_cast<size_t>(nrows) * ncols; ++i) fp[i] = ud_w(rng);
+        return;
+      }
+      if (gt == vx::GgmlType::F16) {
+        for (size_t i = 0; i < static_cast<size_t>(nrows) * ncols; ++i) {
+          wr16(w_raw.data() + i * 2, vx::quant::fp32_to_fp16(ud_w(rng)));
+        }
+        return;
+      }
+      if (gt == vx::GgmlType::BF16) {
+        for (size_t i = 0; i < static_cast<size_t>(nrows) * ncols; ++i) {
+          wr16(w_raw.data() + i * 2, vx::quant::fp32_to_bf16(ud_w(rng)));
+        }
+        return;
+      }
+      for (uint8_t& b : w_raw) b = static_cast<uint8_t>(rng() & 0xFFu);
+      int blk_elems = 32;
+      switch (gt) {
+        case vx::GgmlType::Q1_0: blk_elems = 128; break;
+        case vx::GgmlType::Q2_0: blk_elems = 64; break;
+        case vx::GgmlType::Q2_K:
+        case vx::GgmlType::Q3_K:
+        case vx::GgmlType::Q4_K:
+        case vx::GgmlType::Q5_K:
+        case vx::GgmlType::Q6_K:
+        case vx::GgmlType::Q8_K:
+        case vx::GgmlType::IQ1_S:
+        case vx::GgmlType::IQ1_M:
+        case vx::GgmlType::IQ2_XXS:
+        case vx::GgmlType::IQ2_XS:
+        case vx::GgmlType::IQ2_S:
+        case vx::GgmlType::IQ3_XXS:
+        case vx::GgmlType::IQ3_S:
+        case vx::GgmlType::IQ4_XS:
+        case vx::GgmlType::TQ1_0:
+        case vx::GgmlType::TQ2_0: blk_elems = 256; break;
+        default: blk_elems = 32; break;
+      }
+      const int nblk = ncols / blk_elems;
+      const size_t blk_b = rb / static_cast<size_t>(nblk);
+      for (int r = 0; r < nrows; ++r) {
+        uint8_t* rowp = w_raw.data() + static_cast<size_t>(r) * rb;
+        for (int bi = 0; bi < nblk; ++bi) {
+          uint8_t* bp = rowp + static_cast<size_t>(bi) * blk_b;
+          switch (gt) {
+            case vx::GgmlType::Q4_0:
+            case vx::GgmlType::Q5_0:
+            case vx::GgmlType::Q8_0:
+            case vx::GgmlType::Q1_0:
+            case vx::GgmlType::Q2_0:
+            case vx::GgmlType::IQ4_NL:
+              wr16(bp, vx::quant::fp32_to_fp16(ud_sc(rng)));
+              break;
+            case vx::GgmlType::Q4_1:
+            case vx::GgmlType::Q5_1:
+            case vx::GgmlType::Q8_1:
+              wr16(bp, vx::quant::fp32_to_fp16(ud_sc(rng)));
+              wr16(bp + 2, vx::quant::fp32_to_fp16(ud_sc(rng)));
+              break;
+            case vx::GgmlType::Q2_K:
+              wr16(bp + 80, vx::quant::fp32_to_fp16(ud_sc_k(rng)));
+              wr16(bp + 82, vx::quant::fp32_to_fp16(ud_sc_k(rng)));
+              break;
+            case vx::GgmlType::Q3_K:
+              wr16(bp + 108, vx::quant::fp32_to_fp16(ud_sc_k(rng)));
+              break;
+            case vx::GgmlType::Q4_K:
+            case vx::GgmlType::Q5_K:
+              wr16(bp, vx::quant::fp32_to_fp16(ud_sc_k(rng)));
+              wr16(bp + 2, vx::quant::fp32_to_fp16(ud_sc_k(rng)));
+              break;
+            case vx::GgmlType::Q6_K:
+              wr16(bp + 208, vx::quant::fp32_to_fp16(ud_sc_k(rng)));
+              break;
+            case vx::GgmlType::Q8_K:
+              wrf32(bp, ud_sc_k(rng));
+              break;
+            case vx::GgmlType::IQ1_S:
+            case vx::GgmlType::IQ2_XXS:
+            case vx::GgmlType::IQ2_XS:
+            case vx::GgmlType::IQ2_S:
+            case vx::GgmlType::IQ3_XXS:
+            case vx::GgmlType::IQ3_S:
+            case vx::GgmlType::IQ4_XS:
+              wr16(bp, vx::quant::fp32_to_fp16(ud_sc_k(rng)));
+              break;
+            case vx::GgmlType::IQ1_M: {
+              const uint16_t h16 = vx::quant::fp32_to_fp16(ud_sc_k(rng));
+              bp[49] = static_cast<uint8_t>((bp[49] & 0x0Fu) | ((h16 & 0x000Fu) << 4));
+              bp[51] = static_cast<uint8_t>((bp[51] & 0x0Fu) | (h16 & 0x00F0u));
+              bp[53] = static_cast<uint8_t>((bp[53] & 0x0Fu) | ((h16 >> 4) & 0x00F0u));
+              bp[55] = static_cast<uint8_t>((bp[55] & 0x0Fu) | ((h16 >> 8) & 0x00F0u));
+              break;
+            }
+            case vx::GgmlType::TQ1_0:
+              wr16(bp + 52, vx::quant::fp32_to_fp16(ud_sc(rng)));
+              break;
+            case vx::GgmlType::TQ2_0:
+              wr16(bp + 64, vx::quant::fp32_to_fp16(ud_sc(rng)));
+              break;
+            default:
+              break;
+          }
+        }
+      }
+    };
+
+    int ggml_pass_cnt = 0;
+    int ggml_total_cnt = 0;
+    for (uint32_t tp : ggml_types) {
+      ++ggml_total_cnt;
+      const size_t rb = vx::quant::row_bytes(tp, K_g);
+      std::vector<uint8_t> w_raw(static_cast<size_t>(N_g) * rb);
+      fill_safe_ggml_weights(tp, w_raw, N_g, K_g, rb);
+      std::vector<float> y_ref32(static_cast<size_t>(M_g) * N_g, 0.0f);
+      std::vector<float> row_dq(static_cast<size_t>(K_g));
+      for (int r = 0; r < N_g; ++r) {
+        vx::quant::dequant_row(tp, w_raw.data() + static_cast<size_t>(r) * rb, K_g, row_dq.data());
+        for (int m = 0; m < M_g; ++m) {
+          double acc = 0.0;
+          for (int k = 0; k < K_g; ++k) acc += static_cast<double>(row_dq[k]) * xg_h[static_cast<size_t>(m) * K_g + k];
+          y_ref32[static_cast<size_t>(m) * N_g + r] = static_cast<float>(acc);
+        }
+      }
+      uint8_t* dg_w = nullptr;
+      (void)cudaMalloc(&dg_w, w_raw.size() + 64);
+      (void)cudaMemset(dg_w + w_raw.size(), 0, 64);
+      (void)cudaMemcpy(dg_w, w_raw.data(), w_raw.size(), cudaMemcpyHostToDevice);
+
+      kern::gpu::launch_dense_linear_cuda(nullptr, tp, dg_w, rb, N_g, K_g, dg_x, K_g, nullptr, nullptr, nullptr,
+                                          1, dg_y1, N_g, false, /*exact_fp32=*/true, /*allow_tc=*/true,
+                                          dg_x16, /*force_wmma_fp16=*/true, dg_scr, scr_bytes, false);
+      kern::gpu::launch_dense_linear_cuda(nullptr, tp, dg_w, rb, N_g, K_g, dg_x, K_g, nullptr, nullptr, nullptr,
+                                          M_g, dg_y32, N_g, false, /*exact_fp32=*/false, /*allow_tc=*/true,
+                                          dg_x16, /*force_wmma_fp16=*/true, dg_scr, scr_bytes, false);
+      (void)cudaDeviceSynchronize();
+
+      std::vector<float> h_y1(N_g), h_y32(static_cast<size_t>(M_g) * N_g);
+      (void)cudaMemcpy(h_y1.data(), dg_y1, h_y1.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      (void)cudaMemcpy(h_y32.data(), dg_y32, h_y32.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      (void)cudaFree(dg_w);
+
+      std::vector<float> y_ref1(y_ref32.begin(), y_ref32.begin() + N_g);
+      const double c1 = cosine_similarity(y_ref1, h_y1);
+      const double c32 = cosine_similarity(y_ref32, h_y32);
+      const bool ok_t = (c1 > 0.99999) && (c32 > 0.9999);
+      if (ok_t) {
+        ++ggml_pass_cnt;
+      } else {
+        ++failures;
+        std::printf(" [FAIL] Standard GGML %-8s (N=%d, K=%d): M=1 cos=%.7f | M=32 cos=%.7f\n",
+                    std::string(vx::ggml_type_name(tp)).c_str(), N_g, K_g, c1, c32);
+      }
+    }
+    (void)cudaFree(dg_x); (void)cudaFree(dg_x16); (void)cudaFree(dg_y1); (void)cudaFree(dg_y32); (void)cudaFree(dg_scr);
+    std::printf(" [%s] Standard GGML GPU Kernels (M=1 Warp GEMV + M=32 cuBLAS Strip): %d/%d formats passed\n",
+                (ggml_pass_cnt == ggml_total_cnt) ? "PASS" : "FAIL", ggml_pass_cnt, ggml_total_cnt);
+
+    // End-to-End Heterogeneous Mixed-Quant Dense Model (Q4_K/Q6_K/IQ4_XS/Q8_0/BF16, head_dim=80 Linear & head_dim=128 YaRN)
+    for (int mode = 0; mode < 2; ++mode) {
+      const int hd = (mode == 0) ? 80 : 128;
+      const auto rscale = (mode == 0) ? model::RopeScalingType::Linear : model::RopeScalingType::Yarn;
+      const auto syn_het = ref::make_synthetic_heterogeneous_dense(2, 256, 512, 64, hd, rscale);
+      plan::SplitPlan hp{};
+      hp.attn_layers_in_vram = syn_het.spec.n_layer;
+      hp.pinned_head_vram_bytes = syn_het.spec.bytes_head + syn_het.spec.bytes_norms;
+      hp.layers.resize(2);
+      for (int l = 0; l < 2; ++l) {
+        hp.layers[l].layer_idx = l;
+        hp.layers[l].attn_in_vram = true;
+        hp.layers[l].ffn_unit_neurons = 256;
+        hp.layers[l].total_ffn_blocks128 = 2;
+        hp.layers[l].vram_ffn_blocks128 = 2;
+      }
+      ref::GoldenCpuReference het_gold(syn_het, 64, /*kv_int8=*/true);
+      engine::EngineConfig hcfg;
+      hcfg.device = device;
+      hcfg.max_context = 64;
+      engine::HybridDenseEngine het_eng(syn_het, hp, hcfg);
+
+      const std::vector<int32_t> htoks = {2, 9, 17, 25, 33, 41, 17, 25, 55, 11};
+      std::vector<float> rl(64), gl(64), pl(64);
+      double max_kl_h = 0.0;
+      for (int32_t tk : htoks) {
+        het_gold.forward_token(tk, rl.data());
+        (void)het_eng.decode_one(tk, gl.data());
+        max_kl_h = std::max(max_kl_h, kl_divergence_logits(rl.data(), gl.data(), 64));
+      }
+      het_eng.reset_kv();
+      (void)het_eng.prefill(htoks, pl.data());
+      const double pf_kl_h = kl_divergence_logits(rl.data(), pl.data(), 64);
+      const bool ok_het = (max_kl_h < 2e-3) && (pf_kl_h < 2e-3);
+      if (!ok_het) ++failures;
+      std::printf(" [%s] Heterogeneous Mixed-GGUF Dense (head_dim=%d, %s RoPE): decode_KL=%.2e, prefill_KL=%.2e\n",
+                  ok_het ? "PASS" : "FAIL", hd, (mode == 0) ? "Linear" : "YaRN", max_kl_h, pf_kl_h);
     }
   }
 

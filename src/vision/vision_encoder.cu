@@ -856,7 +856,8 @@ struct VisionEncoder::Impl {
       out.rb = vx::quant::row_bytes(ti.type, out.K);
       out.scale2 = load_scale2_opt(mf, tname);
       auto host_buf = prepare_weight_host(mf, ti, out.is_qp);
-      VXD_VIS_CK(cudaMalloc(&out.d_ptr, host_buf.size()));
+      VXD_VIS_CK(cudaMalloc(&out.d_ptr, host_buf.size() + 64));
+      VXD_VIS_CK(cudaMemset(out.d_ptr + host_buf.size(), 0, 64));
       VXD_VIS_CK(cudaMemcpy(out.d_ptr, host_buf.data(), host_buf.size(), cudaMemcpyHostToDevice));
       placement.total_weight_bytes += host_buf.size();
       placement.vram_weight_bytes += host_buf.size();
@@ -1050,7 +1051,8 @@ struct VisionEncoder::Impl {
     uint64_t vram_pool_bytes = 0;
     for (int l = 0; l < vram_layers; ++l) vram_pool_bytes += layer_layouts[static_cast<size_t>(l)].slab_bytes;
     if (vram_pool_bytes > 0) {
-      VXD_VIS_CK(cudaMalloc(&d_vram_layer_pool, vram_pool_bytes));
+      VXD_VIS_CK(cudaMalloc(&d_vram_layer_pool, vram_pool_bytes + 64));
+      VXD_VIS_CK(cudaMemset(d_vram_layer_pool + vram_pool_bytes, 0, 64));
       uint64_t off = 0;
       for (int l = 0; l < vram_layers; ++l) {
         d_layer_slab[static_cast<size_t>(l)] = d_vram_layer_pool + off;
@@ -1062,7 +1064,8 @@ struct VisionEncoder::Impl {
     const int ram_layers = spec.n_layer - vram_layers;
     if (ram_layers > 0) {
       for (int pp = 0; pp < 2; ++pp) {
-        VXD_VIS_CK(cudaMalloc(&d_pingpong_slab[pp], max_layer_slab_bytes));
+        VXD_VIS_CK(cudaMalloc(&d_pingpong_slab[pp], max_layer_slab_bytes + 64));
+        VXD_VIS_CK(cudaMemset(d_pingpong_slab[pp] + max_layer_slab_bytes, 0, 64));
       }
       placement.pingpong_vram_bytes = 2ull * max_layer_slab_bytes;
     }

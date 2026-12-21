@@ -27,6 +27,7 @@
 #include "kern/arch_policy.cuh"
 #include "kern/cublas_loader.h"
 #include "kern/fitq_sp.cuh"
+#include "kern/gpu_ggml_dequant_sm120.cuh"
 #include "kern/gpu_mxfp8_gemm_sm120.cuh"
 #include "kern/gpu_nvfp4_sm120.cuh"
 #include "kern/gpu_nvfp4_w4a4_sm120.cuh"
@@ -3553,6 +3554,16 @@ inline void launch_dense_linear_segs_cuda(cudaStream_t stream, uint32_t type,
         }
       }
       if (all_ok) return;
+    }
+  }
+  if (ggml_gpu::is_standard_ggml_gpu_type(type)) {
+    if (!exact_fp32 && allow_tc && M >= 16 && d_w_unpack_scratch != nullptr) {
+      drain_prefill_overlap_if_pending(stream, d_w_unpack_scratch);
+    }
+    if (ggml_gpu::dispatch_ggml_standard_linear_sm120(
+            stream, type, d_w, rb, N, K, d_x, ldx, d_x_rot_f16, M, out_segs, accumulate,
+            exact_fp32, allow_tc, d_w_unpack_scratch, unpack_scratch_bytes)) {
+      return;
     }
   }
   const int grid = (N + 7) / 8;

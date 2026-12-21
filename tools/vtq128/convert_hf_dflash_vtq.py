@@ -129,7 +129,11 @@ def main():
         raise ValueError("Missing dflash_config.target_layer_ids in config.json")
 
     rms_eps = float(cfg.get("rms_norm_eps", 1e-6))
-    rope_theta = float(cfg.get("rope_theta", cfg.get("rope_parameters", {}).get("rope_theta", 1000000.0)))
+    rope_theta = float(
+        cfg.get("rope_theta")
+        or (cfg.get("rope_parameters") or {}).get("rope_theta")
+        or 1000000.0
+    )
     swa_win = int(cfg.get("sliding_window") or 0)
     softcap = float(dcfg.get("final_logit_softcapping", cfg.get("final_logit_softcapping") or 0.0))
     in_emb_scale = float(dcfg.get("input_embedding_scale", cfg.get("input_embedding_scale", 0.0)))

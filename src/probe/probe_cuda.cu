@@ -217,7 +217,7 @@ std::string arch_mismatch_message(int cc_major, int cc_minor) {
 #ifndef CX_BRAND_NAME
 #define CX_BRAND_NAME "CUDAXceed"
 #endif
-  msg += "; rebuild " CX_BRAND_NAME " with -DBXD_CUDA_ARCH=120a-real for Blackwell sm_120a (or matching sm_XX for this GPU)";
+  msg += "; rebuild " CX_BRAND_NAME " with -DBXD_CUDA_ARCH=120a-real (RTX 50xx/PRO 6000) or 121a-real (DGX Spark GB10)";
   return msg;
 }
 
@@ -688,6 +688,20 @@ void probe_gpus(Result& r, const Options& o) {
         (void)cudaGetLastError();
         g.vram_free = 0;
         g.error += (g.error.empty() ? "" : "; ") + std::string("cudaMemGetInfo failed: ") + cudaGetErrorString(se);
+      }
+    }
+    // On unified-memory integrated GPUs (e.g. DGX Spark GB10 sm_121a), cudaMemGetInfo / NVML
+    // may exclude reclaimable Linux page cache (Buffers + Cached) and report artificially low free
+    // memory right after reading a GGUF file. Use host MemAvailable (capped to vram_total) as floor.
+    if (g.integrated || (g.cc_major == 12 && g.cc_minor == 1)) {
+      if (g.vram_total == 0 && r.mem.total > 0) g.vram_total = r.mem.total;
+      if (r.mem.available > 0) {
+        const uint64_t avail_cap = (g.vram_total > 0) ? std::min<uint64_t>(g.vram_total, r.mem.available)
+                                                      : r.mem.available;
+        if (avail_cap > g.vram_free) {
+          g.vram_free = avail_cap;
+          have_free = true;
+        }
       }
     }
     if (g.error.empty() && !compiled_arch_list_supports(g.cc_major, g.cc_minor)) {

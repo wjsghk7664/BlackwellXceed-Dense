@@ -40,6 +40,7 @@ struct RawDenseWeights {
   RawTensor token_embd;
   std::vector<float> output_norm;
   RawTensor output_head;
+  std::vector<float> rope_freqs;  // Optional per-frequency-pair divisors from standard GGUF `rope_freqs.weight`
   std::vector<RawLayerWeights> layers;
 };
 
@@ -50,7 +51,13 @@ RawDenseWeights make_synthetic_gemma4_fitq(int n_layer, int n_embd, int n_ff, in
 
 RawDenseWeights make_synthetic_muse_glimmer_fitq(int n_layer, int n_embd, int n_ff, int n_vocab,
                                                  uint32_t fitq_type, int swa_window = 8, bool use_gpu_encoder = true,
-                                                 uint32_t ffn_type_override = 0);
+                                                 uint32_t ffn_type_override = model::LayerSpec::kTypeInherit);
+
+// Synthetic heterogeneous standard-GGUF Dense model (mixed Q4_K / Q6_K / Q8_0 / BF16 / F16 per-tensor quants,
+// configurable head_dim, n_ff, and RoPE scaling mode) for universal Dense parity verification.
+RawDenseWeights make_synthetic_heterogeneous_dense(
+    int n_layer, int n_embd, int n_ff, int n_vocab, int head_dim = 128,
+    model::RopeScalingType rope_scaling = model::RopeScalingType::None);
 
 // Golden single-token FP32 CPU reference runner with exact KV cache (supports Muse Glimmer & Gemma 4).
 class GoldenCpuReference {

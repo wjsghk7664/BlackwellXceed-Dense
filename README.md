@@ -5,15 +5,15 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/tag/v0.1.1"><img src="https://img.shields.io/badge/release-v0.1.1-2563EB.svg" alt="Release v0.1.1" /></a>
-  <a href="#quick-start"><img src="https://img.shields.io/badge/CUDA-Blackwell%20sm__120a-0D9488.svg" alt="CUDA Blackwell sm_120a" /></a>
-  <a href="#pre-quantized-models-on-huggingface"><img src="https://img.shields.io/badge/HuggingFace-Win16G%20%7C%20Win12G%20NVFP4%2BVTQ-F59E0B.svg" alt="HF Models" /></a>
+  <a href="https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/tag/v0.2.0"><img src="https://img.shields.io/badge/release-v0.2.0-2563EB.svg" alt="Release v0.2.0" /></a>
+  <a href="#quick-start"><img src="https://img.shields.io/badge/CUDA-Blackwell%20sm__120a%20%7C%20sm__121a-0D9488.svg" alt="CUDA Blackwell sm_120a / sm_121a" /></a>
+  <a href="#pre-quantized-models-on-huggingface"><img src="https://img.shields.io/badge/Formats-NVFP4%20%7C%20VTQ%20%7C%2028%20GGUF-F59E0B.svg" alt="Quant Formats" /></a>
   <a href="#multimodal-vision-50l-qat-mxfp8--nvfp4"><img src="https://img.shields.io/badge/Vision-50L%20QAT%20MXFP8%20VLM-7C3AED.svg" alt="Vision" /></a>
   <a href="#rtx-5090-32gb-benchmarks-pure-nvfp4"><img src="https://img.shields.io/badge/DFlash--2-1,034.5%20tok%2Fs%20Lossless-059669.svg" alt="DFlash-2 1034.5 tok/s" /></a>
 </p>
 
-**BlackwellXceed-Dense (`bxd`)** is a native C++20/CUDA inference engine engineered for **NVIDIA Blackwell (`sm_120a`)** GPUs — from consumer **12 GB / 16 GB Windows WDDM** cards (`RTX 5070`, `RTX 5060 Ti`, `RTX 5080`) up to **32 GB+** flagships (`RTX 5090`, `RTX PRO 6000`).
-It runs **30B-class Dense VLMs (`Muse-Glimmer-1.5-30B`) + 5-layer `DFlash-2` speculative decoding + 50-layer Vision** with zero external driver-API/TMA dependencies on both **Windows MSVC** and **Linux**.
+**BlackwellXceed-Dense (`bxd`)** is a native C++20/CUDA inference engine engineered exclusively for **NVIDIA Blackwell (`sm_120a` & `sm_121a`)** GPUs — spanning consumer **12 GB / 16 GB Windows WDDM** cards (`RTX 5070`, `RTX 5060 Ti`, `RTX 5080`), **32 GB+** flagships (`RTX 5090`, `RTX PRO 6000`), and **NVIDIA DGX Spark (`GB10`, `sm_121a` ARM64 128 GB Unified Memory)**.
+It runs **universal Dense Transformer GGUF models** (`Muse-Glimmer`, `Gemma 2/3/4`, `Llama 3/3.1/3.2/3.3/4`, `Qwen 2/2.5/3`, `Mistral`/`Ministral`/`Devstral`/`Codestral`, `Phi-3/4`, `DeepSeek-R1-Distill`, `EXAONE`) across **all 28 standard GGML quant formats (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`, `IQ4_XS`, `BF16`, ...)** alongside Blackwell-native **`NVFP4`**, **`VTQ`**, **`MXFP4`**, and **`MXFP8`** fast paths — with zero external driver-API/TMA dependencies on **Windows MSVC**, **Linux x86_64**, and **Linux ARM64 (`aarch64`)**.
 
 **Jump to:** [Quick Start](#quick-start) · [Pre-Quantized Models](#pre-quantized-models-on-huggingface) · [Key Architecture](#key-architecture-highlights) · [VRAM & Context Ledger](#vram-ledger--max-int8-kv-capacity-0-offload) · [RTX 5090 Benchmarks](#rtx-5090-32gb-benchmarks-pure-nvfp4) · [RTX 5060 Ti Benchmarks](#rtx-5060-ti-16gb-benchmarks-16-gb--12-gb-tiers) · [Vision](#multimodal-vision-50l-qat-mxfp8--nvfp4)
 
@@ -36,13 +36,13 @@ For **24 GB / 32 GB+ GPUs (RTX 5090)**, repack Meta's official `NVFP4` weights d
 
 ## Quick Start
 
-### 1. Download Prebuilt Binary (`v0.1.1`) or Build from Source
+### 1. Download Prebuilt Binary (`v0.2.0`) or Build from Source
 
-#### Linux (`x86_64`, CUDA 12.8+, GCC 13)
+#### Linux (`x86_64`, RTX 50xx / PRO 6000 `sm_120a`, CUDA 12.8+, GCC 13)
 
 ```bash
 # Option A: Prebuilt Blackwell sm_120a binary
-curl -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.1.1/bxd-linux-x86_64-sm120a -o bxd
+curl -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.2.0/bxd-linux-x86_64-sm120a -o bxd
 chmod +x bxd
 export BXD=./bxd
 
@@ -57,11 +57,28 @@ export BXD=./build-cuda/bxd
 "$BXD" kcheck --device 0
 ```
 
-#### Windows (`x64`, MSVC + CUDA 12.8+, PowerShell)
+#### NVIDIA DGX Spark (`aarch64` / ARM64, GB10 `sm_121a` 128 GB Unified Memory, CUDA 12.9+)
+
+```bash
+# Option A: Prebuilt Blackwell sm_121a ARM64 binary
+curl -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.2.0/bxd-linux-aarch64-sm121a -o bxd
+chmod +x bxd
+export BXD=./bxd
+
+# Option B: Build from source (auto-detects aarch64 -> 121a-real on CUDA 12.9+)
+cmake -S . -B build-spark -DCMAKE_BUILD_TYPE=Release -DBXD_CUDA=ON -DBXD_WERROR=ON
+cmake --build build-spark -j
+export BXD=./build-spark/bxd
+
+# Run any standard Dense GGUF (e.g. Llama 3.3 70B / Qwen3-32B Q4_K_M / Gemma 3 / Phi-4)
+"$BXD" serve --model ./Llama-3.3-70B-Instruct-Q4_K_M.gguf --ctx 32768 --port 8080
+```
+
+#### Windows (`x64`, RTX 50xx `sm_120a`, MSVC + CUDA 12.8+, PowerShell)
 
 ```powershell
 # Option A: Prebuilt Windows x64 Blackwell sm_120a binary
-curl.exe -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.1.1/bxd-win64-sm120a.exe -o bxd.exe
+curl.exe -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.2.0/bxd-win64-sm120a.exe -o bxd.exe
 
 # Option B: Build from source
 cmake -S . -B build-cuda -DBXD_CUDA=ON -DBXD_CUDA_ARCH=120a-real -DBXD_WERROR=ON
@@ -143,7 +160,12 @@ BXD_W4A4_MODE=2 "$BXD" run \
 ### 3. `DFlash-2` Speculative Decoding, Tool Calling & Serving
 - **CUDA Graph SpecTree (`B=16`)**: Batch-invariant verification (`spec_mm=0/16`) and zero-barrier `k_flash_tree_attention_d128`.
 - **Strict Lossless Default (`relax=0.0`)**: Automatic domain router (`--reasoning-effort auto`), optional adaptive relax (`--relax 0.30 --relax-prose 0.10`), and Byte-Trie JSON Schema grammar.
-- **Full OpenAI / MCP Serving**: Tool calling (`tools`, `tool_choice`, `tool_calls`, `role: "tool"`, SSE streaming), `0%`-leak multi-segment reasoning separation, and full samplers (`top_p`, `top_k`, `min_p`, penalties).
+- **Full OpenAI / MCP Serving**: Tool calling (`tools`, `tool_choice`, `tool_calls`, `role: "tool"`, SSE streaming) for both Muse-Glimmer (`<atem:function_calls>`) and universal Dense models (Hermes/Qwen `<tool_call>`), `0%`-leak multi-segment & `<think>...</think>` reasoning separation, and full samplers (`top_p`, `top_k`, `min_p`, penalties).
+
+### 4. Universal Dense GGUF & DGX Spark (`sm_121a`) Support (`v0.2.0`)
+- **All 28 Standard GGML Quant Formats**: Direct Blackwell GPU execution (`k_ggml_gemv_sm120` decode + cuBLAS FP16-strip Tensor Core prefill) and CPU reference support for `F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q8_1`, `Q1_0`, `Q2_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`, `TQ1_0`, and `TQ2_0` — including heterogeneous mixed-quant GGUFs (`Q4_K_M`, `Q5_K_M`, `Q3_K_M`, dynamic mixes) with zero overhead on specialized `NVFP4`/`VTQ`/`MXFP` fast paths.
+- **Universal Dense Transformer Architectures**: Native GGUF loading for `Muse-Glimmer`, `Gemma 2/3/4`, `Llama 3/3.1/3.2/3.3/4`, `Qwen 2/2.5/3`, `Mistral`/`Ministral`/`Devstral`/`Codestral`, `Phi-3/4` (fused `attn_qkv` & fused `ffn_up`), `DeepSeek-R1-Distill`, and `EXAONE`, supporting `Linear` / `Llama-3` / `YaRN` RoPE scaling (`rope_freqs.weight` & metadata) and arbitrary `head_dim <= 512`. *(Dense-only: MoE, recurrent/SSM, and parallel-attention architectures without `ffn_norm` such as Cohere/Command-R are intentionally out of scope.)*
+- **NVIDIA DGX Spark (`GB10`, `sm_121a` ARM64)**: Native Linux `aarch64` build & release binary (`bxd-linux-aarch64-sm121a`), unified-memory planner (`dgx-spark-128g` with reclaimable page-cache sizing and 2 GiB OS headroom), and 256-elem K/I-quant alignment.
 
 ---
 
