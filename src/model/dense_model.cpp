@@ -303,7 +303,9 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
 
   const int default_swa = static_cast<int>(kv_int_or(mf, s.arch_str, "attention.sliding_window", is_muse ? 2048 : 0));
   const double default_rope_base = kv_float_or(mf, s.arch_str, "rope.freq_base", is_muse ? 500000.0 : 10000.0);
-  const double local_rope_base = kv_float_or(mf, s.arch_str, "rope.freq_base_swa", default_rope_base);
+  const double default_local_rope =
+      (s.family == Family::Gemma3 || s.family == Family::Gemma4) ? 10000.0 : default_rope_base;
+  const double local_rope_base = kv_float_or(mf, s.arch_str, "rope.freq_base_swa", default_local_rope);
   const float default_attn_softcap = static_cast<float>(kv_float_or(mf, s.arch_str, "attn_logit_softcapping", 0.0));
   const float default_qk_scale = static_cast<float>(kv_float_or(mf, s.arch_str, "attention.qk_scale_factor", is_muse ? 3.87 : 1.0));
   std::string rope_scaling_type_str;
@@ -555,16 +557,23 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
       ls.rope_dim = std::clamp(meta_rope_dim, 0, ls.head_dim);
     }
     ls.rope_proportional = (s.family == Family::Gemma4) && (ls.rope_dim > 0 && ls.rope_dim < ls.head_dim);
-    ls.rope_scaling_type = rope_sc_kind;
-    ls.rope_llama3_factor = rope_sc_factor;
+    // Gemma 3 / Gemma 4 local SWA layers use unscaled local RoPE (`freq_base_swa`); global RoPE scaling
+    // (e.g. Gemma 3 8x linear scaling) applies exclusively to full-attention global layers.
+    const bool apply_rope_scaling_layer = !((s.family == Family::Gemma3 || s.family == Family::Gemma4) && ls.is_sliding);
+    ls.rope_scaling_type = apply_rope_scaling_layer ? rope_sc_kind : RopeScalingType::None;
+    ls.rope_llama3_factor = apply_rope_scaling_layer ? rope_sc_factor : 1.0f;
     ls.rope_llama3_low_freq = rope_sc_low;
     ls.rope_llama3_high_freq = rope_sc_high;
     ls.rope_llama3_orig_ctx = rope_sc_orig_ctx;
     ls.rope_yarn_beta_fast = rope_yarn_beta_fast;
     ls.rope_yarn_beta_slow = rope_yarn_beta_slow;
-    ls.rope_yarn_mscale = rope_yarn_mscale;
+    ls.rope_yarn_mscale = apply_rope_scaling_layer ? rope_yarn_mscale : 1.0f;
 
     double default_scale = (s.family == Family::Gemma4) ? 1.0 : (1.0 / std::sqrt(static_cast<double>(ls.head_dim)));
+    if ((s.family == Family::Gemma2 || s.family == Family::Gemma3) &&
+        ls.head_dim == 128 && ls.n_head == 32 && (s.n_embd == 4608 || s.n_embd == 5376)) {
+      default_scale = 1.0 / std::sqrt(static_cast<double>(s.n_embd) / static_cast<double>(ls.n_head));
+    }
     if (const auto* qpas = find_arch_kv(mf, s.arch_str, "attention.query_pre_attn_scalar"); qpas && qpas->as_float() > 0.0) {
       default_scale = 1.0 / std::sqrt(qpas->as_float());
     }

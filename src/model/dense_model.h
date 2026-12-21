@@ -181,10 +181,10 @@ struct DenseModelSpec {
 };
 
 // Returns true when model-level `rope_freqs.weight` applies to layer `ls`.
-// Standard llama.cpp Gemma 4 GGUFs store global-attention-only `rope_freqs.weight` (never applied to local SWA layers).
+// Standard llama.cpp Gemma 3/4 GGUFs store global-attention-only `rope_freqs.weight` (never applied to local SWA layers).
 inline bool layer_uses_rope_freqs(const DenseModelSpec& spec, const LayerSpec& ls) {
   if (!spec.has_rope_freqs) return false;
-  if (spec.family == Family::Gemma4 && ls.is_sliding) return false;
+  if ((spec.family == Family::Gemma4 || spec.family == Family::Gemma3) && ls.is_sliding) return false;
   return true;
 }
 

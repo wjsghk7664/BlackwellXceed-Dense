@@ -1413,9 +1413,11 @@ struct DFlashDrafter::Impl {
     const int max_nb128 = (max_k + 127) / 128;
     bool any_fitq = false;
     bool any_vtq_or_bfp = false;
+    bool any_iq = false;
     auto scan_type = [&](uint32_t t) {
       if (vx::quant::fitq::is_fitq(static_cast<int>(t))) any_fitq = true;
       if (df_is_vtq(t) || df_needs_f16_act(t)) any_vtq_or_bfp = true;
+      if (kern::gpu::ggml_gpu::needs_iq_tables(t)) any_iq = true;
     };
     scan_type(w_fc.type);
     scan_type(target.shared_output_head().type);
@@ -1438,6 +1440,11 @@ struct DFlashDrafter::Impl {
       scan_type(lg.ffn_down.type);
       if (lg.has_attn_conv) scan_type(lg.w_attn_conv_proj.type);
       if (lg.has_ffn_conv) scan_type(lg.w_ffn_conv_proj.type);
+    }
+    if (any_iq) {
+      if (!kern::gpu::ggml_gpu::ensure_ggml_tables_uploaded(device)) {
+        vx::fail("DFlashDrafter: failed to upload GGML IQ lookup tables to device {}", device);
+      }
     }
     fitq_uses_wmma = kern::gpu::device_prefers_wmma_fp16();
     use_wmma_fp16 = fitq_uses_wmma || any_vtq_or_bfp;

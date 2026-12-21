@@ -429,6 +429,10 @@ def build_dense_model_kvs(model_dir: Path, cfg_raw: dict, tcfg: dict, arch: str,
             kvs.append(kv_f32(f"{arch}.rope.proportion", rope_prop))
         if arch == "gemma4":
             kvs.append(kv_f32(f"{arch}.attention.scale", 1.0))
+        else:
+            qpas = tcfg.get("query_pre_attn_scalar")
+            if qpas is not None and float(qpas) > 0.0:
+                kvs.append(kv_f32(f"{arch}.attention.query_pre_attn_scalar", float(qpas)))
 
     if softcap > 0.0:
         kvs.append(kv_f32(f"{arch}.final_logit_softcapping", softcap))

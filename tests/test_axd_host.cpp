@@ -946,7 +946,28 @@ void test_dflash_shared_act_state() {
                "Volta NVFP4 restores RawF16 after VtqRot64");
   }
 
-  std::printf(" [PASS] DFlash Mixed-Precision Shared Activation State Machine (NVFP4/VTQ/FITQ)\n");
+  // 4) Standard GGML types (Q8_0, Q6_K, Q4_K, BF16, IQ4_XS) consume unrotated RawF16 when M >= 16:
+  //    MUST recast RawF16 after VTQ/FITQ rotation, and reuse RawF16 after NVFP4 without extra cast!
+  {
+    const uint32_t kQ8 = static_cast<uint32_t>(vx::GgmlType::Q8_0);
+    const uint32_t kQ6K = static_cast<uint32_t>(vx::GgmlType::Q6_K);
+    const uint32_t kIQ4XS = static_cast<uint32_t>(vx::GgmlType::IQ4_XS);
+    DFlashSharedActState st{DFlashActF16Kind::VtqRot64, false};
+    const auto p_q8 = plan_dflash_shared_act(kQ8, true, false, false, st);
+    AXD_EXPECT(!p_q8.run_quant_act && p_q8.run_cast_raw_f16 && st.f16 == DFlashActF16Kind::RawF16,
+               "DFlash standard GGML Q8_0 recasts RawF16 after VTQ rotation");
+    const auto p_q6k = plan_dflash_shared_act(kQ6K, true, false, false, st);
+    AXD_EXPECT(!p_q6k.run_quant_act && !p_q6k.run_cast_raw_f16 && st.f16 == DFlashActF16Kind::RawF16,
+               "DFlash standard GGML Q6_K reuses existing RawF16 without redundant cast");
+    const auto p_vtq = plan_dflash_shared_act(kVTQ, true, false, false, st);
+    AXD_EXPECT(p_vtq.run_quant_act && p_vtq.quant_vtq_r64 && st.f16 == DFlashActF16Kind::VtqRot64,
+               "DFlash VTQ rotates back to VtqRot64");
+    const auto p_iq = plan_dflash_shared_act(kIQ4XS, true, false, false, st);
+    AXD_EXPECT(!p_iq.run_quant_act && p_iq.run_cast_raw_f16 && st.f16 == DFlashActF16Kind::RawF16,
+               "DFlash standard GGML IQ4_XS recasts RawF16 after VTQ rotation");
+  }
+
+  std::printf(" [PASS] DFlash Mixed-Precision Shared Activation State Machine (NVFP4/VTQ/FITQ/Standard GGML)\n");
 }
 
 void test_v011_planner_wddm_and_presets() {
@@ -2699,7 +2720,67 @@ void test_v020_pr3_p1_regressions() {
                "Round2 P1 #2: DGX Spark rejects model + drafter exceeding 116 GiB instead of silently zeroing drafter");
   }
 
-  std::printf(" [PASS] v0.2.0 PR #3 P1 Regressions (rope_freqs, BOOL[] SWA, Command-R reject, Phi-4/Qwen2.5 templates, Spark unified RAM, SWA>=ctx, F32 global FFN)\n");
+  // Self-audit P1: Gemma 3 standard GGUF local SWA layers MUST use default local rope_base=10000 and NEVER inherit
+  // global linear RoPE scaling (`factor=8.0`), while global layers apply `rope_base=1e6` + `factor=8.0`!
+  {
+    const fs::path g3path = fs::temp_directory_path() /
+                            vx::platform::utf8_path("bxd_gemma3_swa_rope_" + std::to_string(vx::platform::now_ns()) + ".gguf");
+    const uint32_t H = 64, FF = 128, V = 32;
+    std::mt19937 rng(8842);
+    std::vector<TDef> tensors;
+    tensors.push_back(make_f32("token_embd.weight", {H, V}, rng));
+    tensors.push_back(make_f32("output_norm.weight", {H}, rng, true, 1.0f));
+    for (int l = 0; l < 6; ++l) {
+      const std::string p = "blk." + std::to_string(l) + ".";
+      tensors.push_back(make_f32(p + "attn_norm.weight", {H}, rng, true, 1.0f));
+      tensors.push_back(make_f32(p + "attn_q.weight", {H, H}, rng));
+      tensors.push_back(make_f32(p + "attn_k.weight", {H, H}, rng));
+      tensors.push_back(make_f32(p + "attn_v.weight", {H, H}, rng));
+      tensors.push_back(make_f32(p + "attn_output.weight", {H, H}, rng));
+      tensors.push_back(make_f32(p + "ffn_norm.weight", {H}, rng, true, 1.0f));
+      tensors.push_back(make_f32(p + "ffn_gate.weight", {H, FF}, rng));
+      tensors.push_back(make_f32(p + "ffn_up.weight", {H, FF}, rng));
+      tensors.push_back(make_f32(p + "ffn_down.weight", {FF, H}, rng));
+    }
+    {
+      std::ofstream ofs(g3path, std::ios::binary | std::ios::trunc);
+      ofs.write("GGUF", 4);
+      write_u32_le(ofs, 3u);
+      write_u64_le(ofs, static_cast<uint64_t>(tensors.size()));
+      write_u64_le(ofs, 12u);
+      write_kv_str(ofs, "general.architecture", "gemma3");
+      write_kv_u32(ofs, "gemma3.block_count", 6u);
+      write_kv_u32(ofs, "gemma3.embedding_length", H);
+      write_kv_u32(ofs, "gemma3.feed_forward_length", FF);
+      write_kv_u32(ofs, "gemma3.attention.head_count", 2u);
+      write_kv_u32(ofs, "gemma3.attention.head_count_kv", 2u);
+      write_kv_u32(ofs, "gemma3.context_length", 131072u);
+      write_kv_f32(ofs, "gemma3.attention.layer_norm_rms_epsilon", 1e-6f);
+      write_kv_u32(ofs, "gemma3.attention.sliding_window", 1024u);
+      write_kv_f32(ofs, "gemma3.rope.freq_base", 1000000.0f);  // Intentionally omit `rope.freq_base_swa`!
+      write_kv_str(ofs, "gemma3.rope.scaling.type", "linear");
+      write_kv_f32(ofs, "gemma3.rope.scaling.factor", 8.0f);
+      finish_gguf(ofs, tensors);
+    }
+    {
+      const auto mf = vx::gguf::ModelFiles::open(vx::platform::path_to_utf8(g3path));
+      const auto bm = axd::model::bind_dense_gguf(mf);
+      AXD_EXPECT(bm.spec.layers[0].is_sliding &&
+                     std::fabs(bm.spec.layers[0].rope_base - 10000.0f) < 1e-3f &&
+                     bm.spec.layers[0].rope_scaling_type == axd::model::RopeScalingType::None &&
+                     std::fabs(bm.spec.layers[0].rope_llama3_factor - 1.0f) < 1e-6f,
+                 "Self-audit P1: Gemma 3 local SWA layer 0 defaults rope_base=10000 and disables global linear RoPE scaling");
+      AXD_EXPECT(!bm.spec.layers[5].is_sliding &&
+                     std::fabs(bm.spec.layers[5].rope_base - 1000000.0f) < 1e-1f &&
+                     bm.spec.layers[5].rope_scaling_type == axd::model::RopeScalingType::Linear &&
+                     std::fabs(bm.spec.layers[5].rope_llama3_factor - 8.0f) < 1e-6f,
+                 "Self-audit P1: Gemma 3 global layer 5 keeps rope_base=1e6 and linear factor=8.0");
+    }
+    std::error_code ec;
+    fs::remove(g3path, ec);
+  }
+
+  std::printf(" [PASS] v0.2.0 PR #3 P1 Regressions (rope_freqs, BOOL[] SWA, Command-R reject, Phi-4/Qwen2.5 templates, Spark unified RAM, SWA>=ctx, F32 global FFN, Gemma3 SWA RoPE)\n");
 }
 
 }  // namespace

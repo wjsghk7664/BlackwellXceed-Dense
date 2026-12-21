@@ -13,7 +13,7 @@
 //      decoded weights across up to 4 tokens per tile.
 //
 // Note: Zero function-local `constexpr` arrays in `__device__` code (safe under CUDA 12.8+ cicc -O3
-//       and MSVC 19.44). Per-TU `static __device__` IQ lookup tables allow `-rdc=false` parallel builds.
+//       and MSVC 19.44). Shared per-device `GgmlIqLutBlob*` avoids `static __device__` ODR/COMDAT issues.
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -90,15 +90,19 @@ template <> struct Fmt<T_IQ3_S> { static constexpr int BE = 256, BB = 110; };
 template <> struct Fmt<T_TQ1_0> { static constexpr int BE = 256, BB = 54; };
 template <> struct Fmt<T_TQ2_0> { static constexpr int BE = 256, BB = 66; };
 
-// Per-TU device LUTs for IQ formats (uploaded once per device before CUDA Graph capture).
-static __device__ uint64_t d_iq2xxs_grid[256];
-static __device__ uint64_t d_iq2xs_grid[512];
-static __device__ uint64_t d_iq2s_grid[1024];
-static __device__ uint32_t d_iq3xxs_grid[256];
-static __device__ uint32_t d_iq3s_grid[512];
-static __device__ uint8_t d_ksigns_iq2xs[128];
-static __device__ int8_t d_kvalues_iq4nl[16];
-static __device__ uint32_t d_iq1s_grid_gpu[2048];
+// Shared per-device IQ lookup table blob (allocated once per GPU via cudaMalloc and passed as a single
+// read-only pointer into IQ kernels — zero `static __device__` symbols, zero cross-TU ODR/COMDAT mismatch,
+// and 100% compatible with `-rdc=false` parallel builds and CUDA Graph capture).
+struct alignas(16) GgmlIqLutBlob {
+  uint64_t iq2xxs_grid[256];
+  uint64_t iq2xs_grid[512];
+  uint64_t iq2s_grid[1024];
+  uint32_t iq3xxs_grid[256];
+  uint32_t iq3s_grid[512];
+  uint32_t iq1s_grid_gpu[2048];
+  uint8_t ksigns_iq2xs[128];
+  int8_t kvalues_iq4nl[16];
+};
 
 inline bool is_standard_ggml_gpu_type(uint32_t t) {
   switch (static_cast<int>(t)) {
@@ -150,42 +154,62 @@ inline int standard_ggml_block_elems(uint32_t t) {
   }
 }
 
-inline bool ensure_ggml_tables_uploaded(int dev = -1, cudaStream_t stream = nullptr) {
-  static std::atomic<uint32_t> s_uploaded_mask{0};
+inline const GgmlIqLutBlob* get_or_upload_ggml_iq_luts(int dev = -1, cudaStream_t stream = nullptr) {
+  static std::atomic<const GgmlIqLutBlob*> s_dev_luts[32];
   static std::mutex s_mu;
   int cur_dev = 0;
   if (dev < 0) {
-    if (cudaGetDevice(&cur_dev) != cudaSuccess) return false;
+    if (cudaGetDevice(&cur_dev) != cudaSuccess) return nullptr;
     dev = cur_dev;
   }
-  if (dev < 0 || dev >= 32) return false;
-  const uint32_t bit = 1u << static_cast<unsigned>(dev);
-  if ((s_uploaded_mask.load(std::memory_order_acquire) & bit) != 0u) return true;
+  if (dev < 0 || dev >= 32) return nullptr;
+  if (const GgmlIqLutBlob* existing = s_dev_luts[dev].load(std::memory_order_acquire); existing != nullptr) {
+    return existing;
+  }
   if (stream != nullptr) {
     cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) {
-      return false;  // Cannot cudaMemcpyToSymbol during CUDA Graph capture; init() must pre-upload.
+      return nullptr;  // Cannot cudaMalloc/cudaMemcpy during CUDA Graph capture; init() must pre-upload.
     }
   }
   std::lock_guard<std::mutex> lk(s_mu);
-  if ((s_uploaded_mask.load(std::memory_order_acquire) & bit) != 0u) return true;
+  if (const GgmlIqLutBlob* existing = s_dev_luts[dev].load(std::memory_order_acquire); existing != nullptr) {
+    return existing;
+  }
   int prev_dev = -1;
   const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
   if (!have_prev || prev_dev != dev) {
-    if (cudaSetDevice(dev) != cudaSuccess) return false;
+    if (cudaSetDevice(dev) != cudaSuccess) return nullptr;
   }
-  bool ok = true;
-  ok = ok && (cudaMemcpyToSymbol(d_iq2xxs_grid, vx::quant::iq2xxs_grid, sizeof(vx::quant::iq2xxs_grid)) == cudaSuccess);
-  ok = ok && (cudaMemcpyToSymbol(d_iq2xs_grid, vx::quant::iq2xs_grid, sizeof(vx::quant::iq2xs_grid)) == cudaSuccess);
-  ok = ok && (cudaMemcpyToSymbol(d_iq2s_grid, vx::quant::iq2s_grid, sizeof(vx::quant::iq2s_grid)) == cudaSuccess);
-  ok = ok && (cudaMemcpyToSymbol(d_iq3xxs_grid, vx::quant::iq3xxs_grid, sizeof(vx::quant::iq3xxs_grid)) == cudaSuccess);
-  ok = ok && (cudaMemcpyToSymbol(d_iq3s_grid, vx::quant::iq3s_grid, sizeof(vx::quant::iq3s_grid)) == cudaSuccess);
-  ok = ok && (cudaMemcpyToSymbol(d_ksigns_iq2xs, vx::quant::ksigns_iq2xs, sizeof(vx::quant::ksigns_iq2xs)) == cudaSuccess);
-  ok = ok && (cudaMemcpyToSymbol(d_kvalues_iq4nl, vx::quant::kvalues_iq4nl, sizeof(vx::quant::kvalues_iq4nl)) == cudaSuccess);
-  ok = ok && (cudaMemcpyToSymbol(d_iq1s_grid_gpu, vx::quant::iq1s_grid_gpu, sizeof(vx::quant::iq1s_grid_gpu)) == cudaSuccess);
+  GgmlIqLutBlob h_blob{};
+  std::memcpy(h_blob.iq2xxs_grid, vx::quant::iq2xxs_grid, sizeof(vx::quant::iq2xxs_grid));
+  std::memcpy(h_blob.iq2xs_grid, vx::quant::iq2xs_grid, sizeof(vx::quant::iq2xs_grid));
+  std::memcpy(h_blob.iq2s_grid, vx::quant::iq2s_grid, sizeof(vx::quant::iq2s_grid));
+  std::memcpy(h_blob.iq3xxs_grid, vx::quant::iq3xxs_grid, sizeof(vx::quant::iq3xxs_grid));
+  std::memcpy(h_blob.iq3s_grid, vx::quant::iq3s_grid, sizeof(vx::quant::iq3s_grid));
+  std::memcpy(h_blob.iq1s_grid_gpu, vx::quant::iq1s_grid_gpu, sizeof(vx::quant::iq1s_grid_gpu));
+  std::memcpy(h_blob.ksigns_iq2xs, vx::quant::ksigns_iq2xs, sizeof(vx::quant::ksigns_iq2xs));
+  std::memcpy(h_blob.kvalues_iq4nl, vx::quant::kvalues_iq4nl, sizeof(vx::quant::kvalues_iq4nl));
+
+  GgmlIqLutBlob* d_blob = nullptr;
+  bool ok = (cudaMalloc(&d_blob, sizeof(GgmlIqLutBlob)) == cudaSuccess);
+  if (ok) {
+    ok = (cudaMemcpy(d_blob, &h_blob, sizeof(GgmlIqLutBlob), cudaMemcpyHostToDevice) == cudaSuccess);
+    if (!ok) {
+      (void)cudaFree(d_blob);
+      d_blob = nullptr;
+    }
+  }
   if (have_prev && prev_dev != dev) (void)cudaSetDevice(prev_dev);
-  if (ok) s_uploaded_mask.fetch_or(bit, std::memory_order_release);
-  return ok;
+  if (ok && d_blob != nullptr) {
+    s_dev_luts[dev].store(d_blob, std::memory_order_release);
+    return d_blob;
+  }
+  return nullptr;
+}
+
+inline bool ensure_ggml_tables_uploaded(int dev = -1, cudaStream_t stream = nullptr) {
+  return get_or_upload_ggml_iq_luts(dev, stream) != nullptr;
 }
 
 __device__ __forceinline__ float f16f(uint32_t bits) {
@@ -230,9 +254,9 @@ struct Words {
 };
 
 template <int T>
-__device__ __forceinline__ void deq32(const uint8_t* b, int g, float (&y)[32]);
+__device__ __forceinline__ void deq32(const uint8_t* b, int g, float (&y)[32], const GgmlIqLutBlob* __restrict__ luts);
 
-template <> __device__ __forceinline__ void deq32<T_F32>(const uint8_t* b, int, float (&y)[32]) {
+template <> __device__ __forceinline__ void deq32<T_F32>(const uint8_t* b, int, float (&y)[32], const GgmlIqLutBlob*) {
   if ((reinterpret_cast<uintptr_t>(b) & 15u) == 0u) {
     const float4* p = reinterpret_cast<const float4*>(b);
 #pragma unroll
@@ -251,7 +275,7 @@ template <> __device__ __forceinline__ void deq32<T_F32>(const uint8_t* b, int, 
   }
 }
 
-template <> __device__ __forceinline__ void deq32<T_F16>(const uint8_t* b, int, float (&y)[32]) {
+template <> __device__ __forceinline__ void deq32<T_F16>(const uint8_t* b, int, float (&y)[32], const GgmlIqLutBlob*) {
   if ((reinterpret_cast<uintptr_t>(b) & 15u) == 0u) {
     const uint4* p = reinterpret_cast<const uint4*>(b);
 #pragma unroll
@@ -275,7 +299,7 @@ template <> __device__ __forceinline__ void deq32<T_F16>(const uint8_t* b, int, 
   }
 }
 
-template <> __device__ __forceinline__ void deq32<T_BF16>(const uint8_t* b, int, float (&y)[32]) {
+template <> __device__ __forceinline__ void deq32<T_BF16>(const uint8_t* b, int, float (&y)[32], const GgmlIqLutBlob*) {
   if ((reinterpret_cast<uintptr_t>(b) & 15u) == 0u) {
     const uint4* p = reinterpret_cast<const uint4*>(b);
 #pragma unroll
@@ -300,7 +324,7 @@ template <> __device__ __forceinline__ void deq32<T_BF16>(const uint8_t* b, int,
   }
 }
 
-template <> __device__ __forceinline__ void deq32<T_Q4_0>(const uint8_t* b, int, float (&y)[32]) {
+template <> __device__ __forceinline__ void deq32<T_Q4_0>(const uint8_t* b, int, float (&y)[32], const GgmlIqLutBlob*) {
   Words<1> h;
   h.load(b);
   Words<4> w;
@@ -314,7 +338,7 @@ template <> __device__ __forceinline__ void deq32<T_Q4_0>(const uint8_t* b, int,
   }
 }
 
-template <> __device__ __forceinline__ void deq32<T_Q4_1>(const uint8_t* b, int, float (&y)[32]) {
+template <> __device__ __forceinline__ void deq32<T_Q4_1>(const uint8_t* b, int, float (&y)[32], const GgmlIqLutBlob*) {
   Words<5> w;
   w.load(b);
   const float d = f16f(w.u16(0)), m = f16f(w.u16(2));
@@ -326,7 +350,7 @@ template <> __device__ __forceinline__ void deq32<T_Q4_1>(const uint8_t* b, int,
   }
 }
 
-template <> __device__ __forceinline__ void deq32<T_Q5_0>(const uint8_t* b, int, float (&y)[32]) {
+template <> __device__ __forceinline__ void deq32<T_Q5_0>(const uint8_t* b, int, float (&y)[32], const GgmlIqLutBlob*) {
   Words<1> h;
   h.load(b);
   Words<5> w;
@@ -343,7 +367,7 @@ template <> __device__ __forceinline__ void deq32<T_Q5_0>(const uint8_t* b, int,
   }
 }
 
-template <> __device__ __forceinline__ void deq32<T_Q5_1>(const uint8_t* b, int, float (&y)[32]) {
+template <> __device__ __forceinline__ void deq32<T_Q5_1>(const uint8_t* b, int, float (&y)[32], const GgmlIqLutBlob*) {
   Words<6> w;
   w.load(b);
   const float d = f16f(w.u16(0)), m = f16f(w.u16(2));
@@ -358,7 +382,7 @@ template <> __device__ __forceinline__ void deq32<T_Q5_1>(const uint8_t* b, int,
   }
 }
 
-template <> __device__ __forceinline__ void deq32<T_Q8_0>(const uint8_t* b, int, float (&y)[32]) {
+template <> __device__ __forceinline__ void deq32<T_Q8_0>(const uint8_t* b, int, float (&y)[32], const GgmlIqLutBlob*) {
   Words<1> h;
   h.load(b);
   Words<8> w;
@@ -368,7 +392,7 @@ template <> __device__ __forceinline__ void deq32<T_Q8_0>(const uint8_t* b, int,
   for (int j = 0; j < 32; ++j) y[j] = fm(static_cast<float>(static_cast<int8_t>(w.byte(j))), d);
 }
 
-template <> __device__ __forceinline__ void deq32<T_Q8_1>(const uint8_t* b, int, float (&y)[32]) {
+template <> __device__ __forceinline__ void deq32<T_Q8_1>(const uint8_t* b, int, float (&y)[32], const GgmlIqLutBlob*) {
   Words<9> w;
   w.load(b);
   const float d = f16f(w.u16(0));
@@ -376,7 +400,7 @@ template <> __device__ __forceinline__ void deq32<T_Q8_1>(const uint8_t* b, int,
   for (int j = 0; j < 32; ++j) y[j] = fm(static_cast<float>(static_cast<int8_t>(w.byte(4 + j))), d);
 }
 
-template <> __device__ __forceinline__ void deq32<T_Q1_0>(const uint8_t* b, int g, float (&y)[32]) {
+template <> __device__ __forceinline__ void deq32<T_Q1_0>(const uint8_t* b, int g, float (&y)[32], const GgmlIqLutBlob*) {
   Words<1> h;
   h.load(b);
   const float d = f16f(h.u16(0)), neg_d = -d;
@@ -387,7 +411,7 @@ template <> __device__ __forceinline__ void deq32<T_Q1_0>(const uint8_t* b, int 
   for (int j = 0; j < 32; ++j) y[j] = ((bits >> j) & 1u) ? d : neg_d;
 }
 
-template <> __device__ __forceinline__ void deq32<T_Q2_0>(const uint8_t* b, int g, float (&y)[32]) {
+template <> __device__ __forceinline__ void deq32<T_Q2_0>(const uint8_t* b, int g, float (&y)[32], const GgmlIqLutBlob*) {
   Words<1> h;
   h.load(b);
   const float d = f16f(h.u16(0));
@@ -410,7 +434,7 @@ __device__ __forceinline__ void scale_min_k4(int j, const uint32_t (&s)[3], uint
   }
 }
 
-template <> __device__ __forceinline__ void deq32<T_Q2_K>(const uint8_t* b, int g, float (&y)[32]) {
+template <> __device__ __forceinline__ void deq32<T_Q2_K>(const uint8_t* b, int g, float (&y)[32], const GgmlIqLutBlob*) {
   const int n = g >> 2, j = g & 3, shift = 2 * j;
   Words<1> sc, dm;
   sc.load(b + 8 * n + 2 * j);
@@ -428,7 +452,7 @@ template <> __device__ __forceinline__ void deq32<T_Q2_K>(const uint8_t* b, int 
   }
 }
 
-template <> __device__ __forceinline__ void deq32<T_Q3_K>(const uint8_t* b, int g, float (&y)[32]) {
+template <> __device__ __forceinline__ void deq32<T_Q3_K>(const uint8_t* b, int g, float (&y)[32], const GgmlIqLutBlob*) {
   const int n = g >> 2, j = g & 3, shift = 2 * j;
   const uint32_t m = 1u << g;
   Words<8> hm, qs;
@@ -451,7 +475,7 @@ template <> __device__ __forceinline__ void deq32<T_Q3_K>(const uint8_t* b, int 
   }
 }
 
-template <> __device__ __forceinline__ void deq32<T_Q4_K>(const uint8_t* b, int g, float (&y)[32]) {
+template <> __device__ __forceinline__ void deq32<T_Q4_K>(const uint8_t* b, int g, float (&y)[32], const GgmlIqLutBlob*) {
   Words<4> hdr;
   hdr.load(b);
   const uint32_t w0 = hdr.w[0];
@@ -473,7 +497,7 @@ template <> __device__ __forceinline__ void deq32<T_Q4_K>(const uint8_t* b, int 
   }
 }
 
-template <> __device__ __forceinline__ void deq32<T_Q5_K>(const uint8_t* b, int g, float (&y)[32]) {
+template <> __device__ __forceinline__ void deq32<T_Q5_K>(const uint8_t* b, int g, float (&y)[32], const GgmlIqLutBlob*) {
   Words<4> hdr;
   hdr.load(b);
   const uint32_t w0 = hdr.w[0];
@@ -499,7 +523,7 @@ template <> __device__ __forceinline__ void deq32<T_Q5_K>(const uint8_t* b, int 
   }
 }
 
-template <> __device__ __forceinline__ void deq32<T_Q6_K>(const uint8_t* b, int g, float (&y)[32]) {
+template <> __device__ __forceinline__ void deq32<T_Q6_K>(const uint8_t* b, int g, float (&y)[32], const GgmlIqLutBlob*) {
   const int n = g >> 2, qq = g & 3;
   Words<8> ql, qh;
   ql.load(b + 64 * n + 32 * (qq & 1));
@@ -519,7 +543,7 @@ template <> __device__ __forceinline__ void deq32<T_Q6_K>(const uint8_t* b, int 
   }
 }
 
-template <> __device__ __forceinline__ void deq32<T_Q8_K>(const uint8_t* b, int g, float (&y)[32]) {
+template <> __device__ __forceinline__ void deq32<T_Q8_K>(const uint8_t* b, int g, float (&y)[32], const GgmlIqLutBlob*) {
   Words<1> dw;
   dw.load(b);
   const float d = __uint_as_float(dw.u32(0));
@@ -529,7 +553,7 @@ template <> __device__ __forceinline__ void deq32<T_Q8_K>(const uint8_t* b, int 
   for (int l = 0; l < 32; ++l) y[l] = fm(d, static_cast<float>(static_cast<int8_t>(qs.byte(l))));
 }
 
-template <> __device__ __forceinline__ void deq32<T_IQ1_S>(const uint8_t* b, int ib, float (&y)[32]) {
+template <> __device__ __forceinline__ void deq32<T_IQ1_S>(const uint8_t* b, int ib, float (&y)[32], const GgmlIqLutBlob* __restrict__ luts) {
   Words<1> dw, qsw, qhw;
   dw.load(b);
   qsw.load(b + 2 + 4 * ib);
@@ -541,7 +565,7 @@ template <> __device__ __forceinline__ void deq32<T_IQ1_S>(const uint8_t* b, int
 #pragma unroll
   for (int il = 0; il < 4; ++il) {
     const uint32_t idx = qsw.byte(il) | (((qh >> (3 * il)) & 7u) << 8);
-    const uint32_t gr = d_iq1s_grid_gpu[idx];
+    const uint32_t gr = __ldg(&luts->iq1s_grid_gpu[idx]);
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
       const uint32_t nib = (gr >> (((j & 3) * 8) + ((j >> 2) * 4))) & 0xfu;
@@ -550,7 +574,7 @@ template <> __device__ __forceinline__ void deq32<T_IQ1_S>(const uint8_t* b, int
   }
 }
 
-template <> __device__ __forceinline__ void deq32<T_IQ1_M>(const uint8_t* b, int ib, float (&y)[32]) {
+template <> __device__ __forceinline__ void deq32<T_IQ1_M>(const uint8_t* b, int ib, float (&y)[32], const GgmlIqLutBlob* __restrict__ luts) {
   Words<1> qsw, qhw, sc_ib;
   qsw.load(b + 4 * ib);
   qhw.load(b + 32 + 2 * ib);
@@ -568,7 +592,7 @@ template <> __device__ __forceinline__ void deq32<T_IQ1_M>(const uint8_t* b, int
     const uint32_t qhb = qhw.byte(il >> 1);
     const float delta = (qhb & (0x08u << (4 * (il & 1)))) ? (-1.0f - 0.125f) : (-1.0f + 0.125f);
     const uint32_t idx = qsw.byte(il) | (((qhb >> (4 * (il & 1))) & 7u) << 8);
-    const uint32_t gr = d_iq1s_grid_gpu[idx];
+    const uint32_t gr = __ldg(&luts->iq1s_grid_gpu[idx]);
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
       const uint32_t nib = (gr >> (((j & 3) * 8) + ((j >> 2) * 4))) & 0xfu;
@@ -577,7 +601,7 @@ template <> __device__ __forceinline__ void deq32<T_IQ1_M>(const uint8_t* b, int
   }
 }
 
-template <> __device__ __forceinline__ void deq32<T_IQ2_XXS>(const uint8_t* b, int ib, float (&y)[32]) {
+template <> __device__ __forceinline__ void deq32<T_IQ2_XXS>(const uint8_t* b, int ib, float (&y)[32], const GgmlIqLutBlob* __restrict__ luts) {
   Words<1> h;
   h.load(b);
   const float d = f16f(h.u16(0));
@@ -587,14 +611,14 @@ template <> __device__ __forceinline__ void deq32<T_IQ2_XXS>(const uint8_t* b, i
   const float db = fm(fm(d, 0.5f + static_cast<float>(a1 >> 28)), 0.25f);
 #pragma unroll
   for (int l = 0; l < 4; ++l) {
-    const uint64_t gr = d_iq2xxs_grid[w.byte(l)];
-    const uint32_t signs = d_ksigns_iq2xs[(a1 >> (7 * l)) & 127u];
+    const uint64_t gr = __ldg(&luts->iq2xxs_grid[w.byte(l)]);
+    const uint32_t signs = __ldg(&luts->ksigns_iq2xs[(a1 >> (7 * l)) & 127u]);
 #pragma unroll
     for (int j = 0; j < 8; ++j) y[8 * l + j] = neg_if(fm(db, static_cast<float>((gr >> (8 * j)) & 0xffu)), signs, j);
   }
 }
 
-template <> __device__ __forceinline__ void deq32<T_IQ2_XS>(const uint8_t* b, int ib, float (&y)[32]) {
+template <> __device__ __forceinline__ void deq32<T_IQ2_XS>(const uint8_t* b, int ib, float (&y)[32], const GgmlIqLutBlob* __restrict__ luts) {
   Words<1> h;
   h.load(b);
   const float d = f16f(h.u16(0));
@@ -608,15 +632,15 @@ template <> __device__ __forceinline__ void deq32<T_IQ2_XS>(const uint8_t* b, in
 #pragma unroll
   for (int l = 0; l < 4; ++l) {
     const uint32_t q = w.u16(2 * l);
-    const uint64_t gr = d_iq2xs_grid[q & 511u];
-    const uint32_t signs = d_ksigns_iq2xs[q >> 9];
+    const uint64_t gr = __ldg(&luts->iq2xs_grid[q & 511u]);
+    const uint32_t signs = __ldg(&luts->ksigns_iq2xs[q >> 9]);
     const float db = (l < 2) ? db0 : db1;
 #pragma unroll
     for (int j = 0; j < 8; ++j) y[8 * l + j] = neg_if(fm(db, static_cast<float>((gr >> (8 * j)) & 0xffu)), signs, j);
   }
 }
 
-template <> __device__ __forceinline__ void deq32<T_IQ2_S>(const uint8_t* b, int ib, float (&y)[32]) {
+template <> __device__ __forceinline__ void deq32<T_IQ2_S>(const uint8_t* b, int ib, float (&y)[32], const GgmlIqLutBlob* __restrict__ luts) {
   Words<1> h;
   h.load(b);
   const float d = f16f(h.u16(0));
@@ -631,14 +655,14 @@ template <> __device__ __forceinline__ void deq32<T_IQ2_S>(const uint8_t* b, int
 #pragma unroll
   for (int l = 0; l < 4; ++l) {
     const float dl = (l < 2) ? db0 : db1;
-    const uint64_t gr = d_iq2s_grid[qs.byte(l) | ((qh << (8 - 2 * l)) & 0x300u)];
+    const uint64_t gr = __ldg(&luts->iq2s_grid[qs.byte(l) | ((qh << (8 - 2 * l)) & 0x300u)]);
     const uint32_t signs = sg.byte(l);
 #pragma unroll
     for (int j = 0; j < 8; ++j) y[8 * l + j] = neg_if(fm(dl, static_cast<float>((gr >> (8 * j)) & 0xffu)), signs, j);
   }
 }
 
-template <> __device__ __forceinline__ void deq32<T_IQ3_XXS>(const uint8_t* b, int ib, float (&y)[32]) {
+template <> __device__ __forceinline__ void deq32<T_IQ3_XXS>(const uint8_t* b, int ib, float (&y)[32], const GgmlIqLutBlob* __restrict__ luts) {
   Words<1> h;
   h.load(b);
   const float d = f16f(h.u16(0));
@@ -650,8 +674,9 @@ template <> __device__ __forceinline__ void deq32<T_IQ3_XXS>(const uint8_t* b, i
   const float db = fm(fm(d, 0.5f + static_cast<float>(aux32 >> 28)), 0.5f);
 #pragma unroll
   for (int l = 0; l < 4; ++l) {
-    const uint32_t signs = d_ksigns_iq2xs[(aux32 >> (7 * l)) & 127u];
-    const uint32_t g1 = d_iq3xxs_grid[qs.byte(2 * l)], g2 = d_iq3xxs_grid[qs.byte(2 * l + 1)];
+    const uint32_t signs = __ldg(&luts->ksigns_iq2xs[(aux32 >> (7 * l)) & 127u]);
+    const uint32_t g1 = __ldg(&luts->iq3xxs_grid[qs.byte(2 * l)]);
+    const uint32_t g2 = __ldg(&luts->iq3xxs_grid[qs.byte(2 * l + 1)]);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       y[8 * l + j] = neg_if(fm(db, static_cast<float>((g1 >> (8 * j)) & 0xffu)), signs, j);
@@ -660,7 +685,7 @@ template <> __device__ __forceinline__ void deq32<T_IQ3_XXS>(const uint8_t* b, i
   }
 }
 
-template <> __device__ __forceinline__ void deq32<T_IQ3_S>(const uint8_t* b, int g, float (&y)[32]) {
+template <> __device__ __forceinline__ void deq32<T_IQ3_S>(const uint8_t* b, int g, float (&y)[32], const GgmlIqLutBlob* __restrict__ luts) {
   Words<1> h;
   h.load(b);
   const float d = f16f(h.u16(0));
@@ -674,8 +699,8 @@ template <> __device__ __forceinline__ void deq32<T_IQ3_S>(const uint8_t* b, int
   const float db = fm(d, static_cast<float>(1 + 2 * static_cast<int>((g & 1) ? (s >> 4) : (s & 0xfu))));
 #pragma unroll
   for (int l = 0; l < 4; ++l) {
-    const uint32_t g1 = d_iq3s_grid[qs.byte(2 * l) | ((qh << (8 - 2 * l)) & 256u)];
-    const uint32_t g2 = d_iq3s_grid[qs.byte(2 * l + 1) | ((qh << (7 - 2 * l)) & 256u)];
+    const uint32_t g1 = __ldg(&luts->iq3s_grid[qs.byte(2 * l) | ((qh << (8 - 2 * l)) & 256u)]);
+    const uint32_t g2 = __ldg(&luts->iq3s_grid[qs.byte(2 * l + 1) | ((qh << (7 - 2 * l)) & 256u)]);
     const uint32_t signs = sg.byte(l);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -685,7 +710,7 @@ template <> __device__ __forceinline__ void deq32<T_IQ3_S>(const uint8_t* b, int
   }
 }
 
-template <> __device__ __forceinline__ void deq32<T_IQ4_NL>(const uint8_t* b, int, float (&y)[32]) {
+template <> __device__ __forceinline__ void deq32<T_IQ4_NL>(const uint8_t* b, int, float (&y)[32], const GgmlIqLutBlob* __restrict__ luts) {
   Words<1> h;
   h.load(b);
   Words<4> w;
@@ -694,12 +719,12 @@ template <> __device__ __forceinline__ void deq32<T_IQ4_NL>(const uint8_t* b, in
 #pragma unroll
   for (int j = 0; j < 16; ++j) {
     const uint32_t q = w.byte(j);
-    y[j] = fm(d, static_cast<float>(d_kvalues_iq4nl[q & 0xfu]));
-    y[j + 16] = fm(d, static_cast<float>(d_kvalues_iq4nl[q >> 4]));
+    y[j] = fm(d, static_cast<float>(__ldg(&luts->kvalues_iq4nl[q & 0xfu])));
+    y[j + 16] = fm(d, static_cast<float>(__ldg(&luts->kvalues_iq4nl[q >> 4])));
   }
 }
 
-template <> __device__ __forceinline__ void deq32<T_IQ4_XS>(const uint8_t* b, int ib, float (&y)[32]) {
+template <> __device__ __forceinline__ void deq32<T_IQ4_XS>(const uint8_t* b, int ib, float (&y)[32], const GgmlIqLutBlob* __restrict__ luts) {
   Words<2> hdr;
   hdr.load(b);
   const uint32_t w0 = hdr.w[0], w1 = hdr.w[1];
@@ -716,13 +741,13 @@ template <> __device__ __forceinline__ void deq32<T_IQ4_XS>(const uint8_t* b, in
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const uint32_t qb = (v >> (8 * i)) & 0xffu;
-      y[4 * k + i] = fm(dl, static_cast<float>(d_kvalues_iq4nl[qb & 0xfu]));
-      y[4 * k + i + 16] = fm(dl, static_cast<float>(d_kvalues_iq4nl[qb >> 4]));
+      y[4 * k + i] = fm(dl, static_cast<float>(__ldg(&luts->kvalues_iq4nl[qb & 0xfu])));
+      y[4 * k + i + 16] = fm(dl, static_cast<float>(__ldg(&luts->kvalues_iq4nl[qb >> 4])));
     }
   }
 }
 
-template <> __device__ __forceinline__ void deq32<T_TQ1_0>(const uint8_t* b, int g, float (&y)[32]) {
+template <> __device__ __forceinline__ void deq32<T_TQ1_0>(const uint8_t* b, int g, float (&y)[32], const GgmlIqLutBlob*) {
   const float d = f16f(static_cast<uint32_t>(b[52]) | (static_cast<uint32_t>(b[53]) << 8));
   const uint32_t pow3_lut = 0x511b0903u;  // bytes: 3, 9, 27, 81 (scalar, zero local constexpr array)
 #pragma unroll
@@ -746,7 +771,7 @@ template <> __device__ __forceinline__ void deq32<T_TQ1_0>(const uint8_t* b, int
   }
 }
 
-template <> __device__ __forceinline__ void deq32<T_TQ2_0>(const uint8_t* b, int g, float (&y)[32]) {
+template <> __device__ __forceinline__ void deq32<T_TQ2_0>(const uint8_t* b, int g, float (&y)[32], const GgmlIqLutBlob*) {
   Words<8> qs;
   qs.load(b + 32 * (g >> 2));
   Words<1> dw;
@@ -765,7 +790,7 @@ template <int T, typename OutSegT>
 __global__ void __launch_bounds__(256) k_ggml_gemv_sm120(
     const uint8_t* __restrict__ weight, size_t rb, int N, int K,
     const float* __restrict__ x, int ldx, int M,
-    OutSegT out_segs, bool accumulate) {
+    OutSegT out_segs, bool accumulate, const GgmlIqLutBlob* __restrict__ luts) {
   static constexpr int kGPerBlk = Fmt<T>::BE >> 5;
   const int warp = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -785,7 +810,7 @@ __global__ void __launch_bounds__(256) k_ggml_gemv_sm120(
       const int blk = g / kGPerBlk;
       const int sub = g % kGPerBlk;
       float w[32];
-      deq32<T>(w_row + static_cast<size_t>(blk) * Fmt<T>::BB, sub, w);
+      deq32<T>(w_row + static_cast<size_t>(blk) * Fmt<T>::BB, sub, w, luts);
       const int col = g << 5;
 
       if (x_vec4) {
@@ -854,7 +879,7 @@ __global__ void __launch_bounds__(256) k_ggml_gemv_sm120(
 template <int T>
 __global__ void __launch_bounds__(256) k_unpack_ggml_strip_f16(
     const uint8_t* __restrict__ w_strip, size_t rb, int n_strip, int K,
-    __half* __restrict__ dst_f16) {
+    __half* __restrict__ dst_f16, const GgmlIqLutBlob* __restrict__ luts) {
   static constexpr int kGPerBlk = Fmt<T>::BE >> 5;
   const int ng = K >> 5;
   const int total_groups = n_strip * ng;
@@ -867,7 +892,7 @@ __global__ void __launch_bounds__(256) k_unpack_ggml_strip_f16(
     const int blk = g / kGPerBlk;
     const int sub = g % kGPerBlk;
     float w[32];
-    deq32<T>(w_strip + static_cast<size_t>(r) * rb + static_cast<size_t>(blk) * Fmt<T>::BB, sub, w);
+    deq32<T>(w_strip + static_cast<size_t>(r) * rb + static_cast<size_t>(blk) * Fmt<T>::BB, sub, w, luts);
 
     uint4* dst_u4 = reinterpret_cast<uint4*>(dst_f16 + static_cast<size_t>(r) * K + (g << 5));
 #pragma unroll
@@ -892,7 +917,8 @@ inline void dispatch_ggml_typed_sm120(cudaStream_t stream,
                                       const float* d_x, int ldx, const __half* d_x_f16,
                                       int M, const OutSegT& out_segs, bool accumulate,
                                       bool exact_fp32, bool allow_tc,
-                                      void* d_w_unpack_scratch, size_t unpack_scratch_bytes) {
+                                      void* d_w_unpack_scratch, size_t unpack_scratch_bytes,
+                                      const GgmlIqLutBlob* luts) {
   if (!exact_fp32 && allow_tc && M >= 16 && d_x_f16 != nullptr && d_w_unpack_scratch != nullptr &&
       unpack_scratch_bytes >= static_cast<size_t>(K) * sizeof(__half) * 64) {
     bool segs_aligned = true;
@@ -921,7 +947,7 @@ inline void dispatch_ggml_typed_sm120(cudaStream_t stream,
             const int n_strip = std::min(max_rows, seg_rows - r0);
             const int up_grid = std::min(2048, (n_strip * ng + 255) / 256);
             const uint8_t* w_sub = d_w + static_cast<size_t>(seg_start + r0) * rb;
-            k_unpack_ggml_strip_f16<T><<<up_grid, 256, 0, stream>>>(w_sub, rb, n_strip, K, d_w_f16);
+            k_unpack_ggml_strip_f16<T><<<up_grid, 256, 0, stream>>>(w_sub, rb, n_strip, K, d_w_f16, luts);
             if (!dynamic_cublas().gemm_f16_tn_f32(stream, n_strip, M, K, out_segs.scale[s],
                                                   d_w_f16, K, d_x_f16, K, beta, seg_y + r0, seg_ldy)) {
               all_ok = false;
@@ -934,7 +960,7 @@ inline void dispatch_ggml_typed_sm120(cudaStream_t stream,
     }
   }
   const int grid = (N + 7) / 8;
-  k_ggml_gemv_sm120<T, OutSegT><<<grid, 256, 0, stream>>>(d_w, rb, N, K, d_x, ldx, M, out_segs, accumulate);
+  k_ggml_gemv_sm120<T, OutSegT><<<grid, 256, 0, stream>>>(d_w, rb, N, K, d_x, ldx, M, out_segs, accumulate, luts);
 }
 
 template <typename OutSegT>
@@ -946,13 +972,16 @@ inline bool dispatch_ggml_standard_linear_sm120(cudaStream_t stream, uint32_t ty
                                                 void* d_w_unpack_scratch, size_t unpack_scratch_bytes) {
   const int be = standard_ggml_block_elems(type);
   if (be <= 0 || (K & 31) != 0 || (K % be) != 0) return false;
+  const GgmlIqLutBlob* luts = nullptr;
   if (needs_iq_tables(type)) {
-    (void)ensure_ggml_tables_uploaded(-1, stream);
+    luts = get_or_upload_ggml_iq_luts(-1, stream);
+    if (luts == nullptr) return false;
   }
 #define BXD_GGML_CASE(TT)                                                                                      \
   case TT:                                                                                                     \
     dispatch_ggml_typed_sm120<TT, OutSegT>(stream, d_w, rb, N, K, d_x, ldx, d_x_f16, M, out_segs, accumulate, \
-                                           exact_fp32, allow_tc, d_w_unpack_scratch, unpack_scratch_bytes);    \
+                                           exact_fp32, allow_tc, d_w_unpack_scratch, unpack_scratch_bytes,     \
+                                           luts);                                                              \
     return true;
   switch (static_cast<int>(type)) {
     BXD_GGML_CASE(T_F32)
