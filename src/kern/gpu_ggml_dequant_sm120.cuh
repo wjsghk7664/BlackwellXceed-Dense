@@ -194,7 +194,8 @@ inline const GgmlIqLutBlob* get_or_upload_ggml_iq_luts(int dev = -1, cudaStream_
   GgmlIqLutBlob* d_blob = nullptr;
   bool ok = (cudaMalloc(&d_blob, sizeof(GgmlIqLutBlob)) == cudaSuccess);
   if (ok) {
-    ok = (cudaMemcpy(d_blob, &h_blob, sizeof(GgmlIqLutBlob), cudaMemcpyHostToDevice) == cudaSuccess);
+    ok = (cudaMemcpy(d_blob, &h_blob, sizeof(GgmlIqLutBlob), cudaMemcpyHostToDevice) == cudaSuccess) &&
+         (cudaStreamSynchronize(nullptr) == cudaSuccess);
     if (!ok) {
       (void)cudaFree(d_blob);
       d_blob = nullptr;
@@ -254,7 +255,7 @@ struct Words {
 };
 
 template <int T>
-__device__ __forceinline__ void deq32(const uint8_t* b, int g, float (&y)[32], const GgmlIqLutBlob* __restrict__ luts);
+__device__ __forceinline__ void deq32(const uint8_t* b, int g, float (&y)[32], const GgmlIqLutBlob* luts);
 
 template <> __device__ __forceinline__ void deq32<T_F32>(const uint8_t* b, int, float (&y)[32], const GgmlIqLutBlob*) {
   if ((reinterpret_cast<uintptr_t>(b) & 15u) == 0u) {
@@ -553,7 +554,7 @@ template <> __device__ __forceinline__ void deq32<T_Q8_K>(const uint8_t* b, int 
   for (int l = 0; l < 32; ++l) y[l] = fm(d, static_cast<float>(static_cast<int8_t>(qs.byte(l))));
 }
 
-template <> __device__ __forceinline__ void deq32<T_IQ1_S>(const uint8_t* b, int ib, float (&y)[32], const GgmlIqLutBlob* __restrict__ luts) {
+template <> __device__ __forceinline__ void deq32<T_IQ1_S>(const uint8_t* b, int ib, float (&y)[32], const GgmlIqLutBlob* luts) {
   Words<1> dw, qsw, qhw;
   dw.load(b);
   qsw.load(b + 2 + 4 * ib);
@@ -574,7 +575,7 @@ template <> __device__ __forceinline__ void deq32<T_IQ1_S>(const uint8_t* b, int
   }
 }
 
-template <> __device__ __forceinline__ void deq32<T_IQ1_M>(const uint8_t* b, int ib, float (&y)[32], const GgmlIqLutBlob* __restrict__ luts) {
+template <> __device__ __forceinline__ void deq32<T_IQ1_M>(const uint8_t* b, int ib, float (&y)[32], const GgmlIqLutBlob* luts) {
   Words<1> qsw, qhw, sc_ib;
   qsw.load(b + 4 * ib);
   qhw.load(b + 32 + 2 * ib);
@@ -601,7 +602,7 @@ template <> __device__ __forceinline__ void deq32<T_IQ1_M>(const uint8_t* b, int
   }
 }
 
-template <> __device__ __forceinline__ void deq32<T_IQ2_XXS>(const uint8_t* b, int ib, float (&y)[32], const GgmlIqLutBlob* __restrict__ luts) {
+template <> __device__ __forceinline__ void deq32<T_IQ2_XXS>(const uint8_t* b, int ib, float (&y)[32], const GgmlIqLutBlob* luts) {
   Words<1> h;
   h.load(b);
   const float d = f16f(h.u16(0));
@@ -618,7 +619,7 @@ template <> __device__ __forceinline__ void deq32<T_IQ2_XXS>(const uint8_t* b, i
   }
 }
 
-template <> __device__ __forceinline__ void deq32<T_IQ2_XS>(const uint8_t* b, int ib, float (&y)[32], const GgmlIqLutBlob* __restrict__ luts) {
+template <> __device__ __forceinline__ void deq32<T_IQ2_XS>(const uint8_t* b, int ib, float (&y)[32], const GgmlIqLutBlob* luts) {
   Words<1> h;
   h.load(b);
   const float d = f16f(h.u16(0));
@@ -640,7 +641,7 @@ template <> __device__ __forceinline__ void deq32<T_IQ2_XS>(const uint8_t* b, in
   }
 }
 
-template <> __device__ __forceinline__ void deq32<T_IQ2_S>(const uint8_t* b, int ib, float (&y)[32], const GgmlIqLutBlob* __restrict__ luts) {
+template <> __device__ __forceinline__ void deq32<T_IQ2_S>(const uint8_t* b, int ib, float (&y)[32], const GgmlIqLutBlob* luts) {
   Words<1> h;
   h.load(b);
   const float d = f16f(h.u16(0));
@@ -662,7 +663,7 @@ template <> __device__ __forceinline__ void deq32<T_IQ2_S>(const uint8_t* b, int
   }
 }
 
-template <> __device__ __forceinline__ void deq32<T_IQ3_XXS>(const uint8_t* b, int ib, float (&y)[32], const GgmlIqLutBlob* __restrict__ luts) {
+template <> __device__ __forceinline__ void deq32<T_IQ3_XXS>(const uint8_t* b, int ib, float (&y)[32], const GgmlIqLutBlob* luts) {
   Words<1> h;
   h.load(b);
   const float d = f16f(h.u16(0));
@@ -685,7 +686,7 @@ template <> __device__ __forceinline__ void deq32<T_IQ3_XXS>(const uint8_t* b, i
   }
 }
 
-template <> __device__ __forceinline__ void deq32<T_IQ3_S>(const uint8_t* b, int g, float (&y)[32], const GgmlIqLutBlob* __restrict__ luts) {
+template <> __device__ __forceinline__ void deq32<T_IQ3_S>(const uint8_t* b, int g, float (&y)[32], const GgmlIqLutBlob* luts) {
   Words<1> h;
   h.load(b);
   const float d = f16f(h.u16(0));
@@ -710,7 +711,7 @@ template <> __device__ __forceinline__ void deq32<T_IQ3_S>(const uint8_t* b, int
   }
 }
 
-template <> __device__ __forceinline__ void deq32<T_IQ4_NL>(const uint8_t* b, int, float (&y)[32], const GgmlIqLutBlob* __restrict__ luts) {
+template <> __device__ __forceinline__ void deq32<T_IQ4_NL>(const uint8_t* b, int, float (&y)[32], const GgmlIqLutBlob* luts) {
   Words<1> h;
   h.load(b);
   Words<4> w;
@@ -724,7 +725,7 @@ template <> __device__ __forceinline__ void deq32<T_IQ4_NL>(const uint8_t* b, in
   }
 }
 
-template <> __device__ __forceinline__ void deq32<T_IQ4_XS>(const uint8_t* b, int ib, float (&y)[32], const GgmlIqLutBlob* __restrict__ luts) {
+template <> __device__ __forceinline__ void deq32<T_IQ4_XS>(const uint8_t* b, int ib, float (&y)[32], const GgmlIqLutBlob* luts) {
   Words<2> hdr;
   hdr.load(b);
   const uint32_t w0 = hdr.w[0], w1 = hdr.w[1];
