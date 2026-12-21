@@ -483,6 +483,7 @@ struct HybridDenseEngine::Impl {
   float* d_h_buf = nullptr;
   float* d_gate_router_act = nullptr;
   float* d_ffn_accum = nullptr;
+  bool ffn_accum_aliased = false;
   float* d_logits = nullptr;
   int32_t* d_argmax = nullptr;
   float* d_argmax_pval = nullptr;
@@ -536,6 +537,7 @@ struct HybridDenseEngine::Impl {
   uint16_t* d_tap_bf16 = nullptr;
   size_t d_tap_alloc_bytes = 0;
   PrefillTapCallback on_prefill_tap_chunk;
+  int prefill_tap_min_pos = 0;
 
   std::unique_ptr<kern::cpu::CpuFfnPool> cpu_pool;
 
@@ -705,7 +707,7 @@ struct HybridDenseEngine::Impl {
       const int est_max_k = std::max({spec.n_embd, est_max_q, est_max_ff});
       const uint64_t est_nb128 = static_cast<uint64_t>((est_max_k + 127) / 128);
       const uint64_t act_per_tok =
-          static_cast<uint64_t>(spec.n_embd) * 4ull * 4ull +
+          static_cast<uint64_t>(spec.n_embd) * 3ull * 4ull +
           static_cast<uint64_t>(est_max_q) * (est_attn_gate ? 3ull : 2ull) * 4ull +
           static_cast<uint64_t>(est_max_kv) * 2ull * 4ull +
           static_cast<uint64_t>(est_max_ff) * 2ull * 4ull +
@@ -741,6 +743,7 @@ struct HybridDenseEngine::Impl {
         }
       }
     }
+    stats.max_batch = max_batch;
 
     // Host token embedding table copy + GPU output norm & head
     embd_type = rw.token_embd.type;
@@ -1291,7 +1294,15 @@ struct HybridDenseEngine::Impl {
                               cudaHostAllocMapped));
       AXD_CU_CK(cudaHostGetDevicePointer(&d_gate_act_mapped, h_gate_act_pin, 0));
     }
-    AXD_CU_CK(cudaMalloc(&d_ffn_accum, mb * spec.n_embd * sizeof(float)));
+    if (max_n_cpu == 0 && max_dma_slab_bytes == 0) {
+      // Zero-offload Full-VRAM path: `d_proj_tmp` (Attention) and `d_ffn_accum` (FFN) have strictly disjoint lifetimes
+      // on `compute_stream` -> share buffer (saves 84-104 MiB VRAM at max_batch=4096!).
+      d_ffn_accum = d_proj_tmp;
+      ffn_accum_aliased = true;
+    } else {
+      AXD_CU_CK(cudaMalloc(&d_ffn_accum, mb * spec.n_embd * sizeof(float)));
+      ffn_accum_aliased = false;
+    }
     AXD_CU_CK(cudaMalloc(&d_logits, static_cast<size_t>(kMaxSpecWindow) * spec.n_vocab * sizeof(float)));
     AXD_CU_CK(cudaMalloc(&d_argmax, static_cast<size_t>(kMaxSpecWindow) * sizeof(int32_t)));
     AXD_CU_CK(cudaMalloc(&d_argmax_pval,
@@ -1544,7 +1555,14 @@ struct HybridDenseEngine::Impl {
     cf(d_x); cf(d_x_norm); cf(d_q); d_attn_out = nullptr;
     cf(d_k_raw); cf(d_v_raw); cf(d_attn_gate);
     cf(d_proj_tmp); cf(d_gate_buf); d_up_buf = nullptr; d_h_buf = nullptr;
-    cf(d_gate_router_act); cf(d_ffn_accum); cf(d_logits); cf(d_argmax);
+    cf(d_gate_router_act);
+    if (ffn_accum_aliased) {
+      d_ffn_accum = nullptr;
+      ffn_accum_aliased = false;
+    } else {
+      cf(d_ffn_accum);
+    }
+    cf(d_logits); cf(d_argmax);
     cf(d_argmax_pval); cf(d_argmax_pidx);
     cf(d_top20_s1_val); cf(d_top20_s1_idx); cf(d_top20_val); cf(d_top20_idx);
     chf(h_top20_val_pin); chf(h_top20_idx_pin);
@@ -2757,7 +2775,8 @@ struct HybridDenseEngine::Impl {
           }
         }
 
-        if (d_tap_bf16 != nullptr && !tap_layer_ids.empty()) {
+        if (d_tap_bf16 != nullptr && !tap_layer_ids.empty() &&
+            (!is_prefill_chunk || prefill_tap_min_pos <= 0 || (prefix_before + M > prefill_tap_min_pos))) {
           const int num_taps = static_cast<int>(tap_layer_ids.size());
           const int tap_tot = M * spec.n_embd;
           for (int ts = 0; ts < num_taps; ++ts) {
@@ -3022,10 +3041,14 @@ int32_t HybridDenseEngine::prefill(std::span<const int32_t> prompt_tokens,
                         chunk_spans);
     impl_->seq_len += chunk;
     impl_->max_seq_since_reset = std::max(impl_->max_seq_since_reset, impl_->seq_len);
-    if (impl_->on_prefill_tap_chunk && impl_->d_tap_bf16 != nullptr) {
+    if (impl_->on_prefill_tap_chunk && impl_->d_tap_bf16 != nullptr &&
+        (impl_->prefill_tap_min_pos <= 0 || (chunk_start_pos + chunk > impl_->prefill_tap_min_pos))) {
       AXD_CU_CK(cudaStreamSynchronize(impl_->compute_stream));
       const size_t tap_row_elems = impl_->tap_layer_ids.size() * static_cast<size_t>(impl_->spec.n_embd);
-      for (int sub = 0; sub < chunk; sub += kPrefillChunkSize) {
+      const int start_sub = (impl_->prefill_tap_min_pos > chunk_start_pos)
+                                ? (impl_->prefill_tap_min_pos - chunk_start_pos)
+                                : 0;
+      for (int sub = start_sub; sub < chunk; sub += kPrefillChunkSize) {
         const int n_sub = std::min(kPrefillChunkSize, chunk - sub);
         impl_->on_prefill_tap_chunk(impl_->d_tap_bf16 + static_cast<size_t>(sub) * tap_row_elems,
                                     chunk_start_pos + sub, n_sub);
@@ -3223,12 +3246,14 @@ void HybridDenseEngine::commit_tree_path(std::span<const int32_t> accepted_nodes
 }
 
 void HybridDenseEngine::configure_target_taps(std::span<const int32_t> layer_ids,
-                                              PrefillTapCallback on_prefill_chunk) {
+                                              PrefillTapCallback on_prefill_chunk,
+                                              int min_prefill_tap_pos) {
   AXD_CU_CK(cudaSetDevice(impl_->cfg.device));
   const bool same_layers =
       (layer_ids.size() == impl_->tap_layer_ids.size()) &&
       std::equal(layer_ids.begin(), layer_ids.end(), impl_->tap_layer_ids.begin());
   impl_->on_prefill_tap_chunk = std::move(on_prefill_chunk);
+  impl_->prefill_tap_min_pos = std::max(0, min_prefill_tap_pos);
   if (same_layers && (layer_ids.empty() || impl_->d_tap_bf16 != nullptr)) {
     return;
   }

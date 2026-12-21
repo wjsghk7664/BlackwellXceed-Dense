@@ -115,13 +115,19 @@ LoadedPrompt load_prompt_case(const std::string& path) {
 
   const auto root = axd::server::JsonValue::parse(raw);
   if (!root.is_object()) vx::fail("Prompt JSON '{}' root must be an object", path);
-  const auto* pval = root.find("p");
-  if (!pval || !pval->is_string()) pval = root.find("prompt");
+  const axd::server::JsonValue* item = &root;
+  if (const auto* items = root.find("items"); items && items->is_array() && !items->arr.empty() && items->arr[0].is_object()) {
+    item = &items->arr[0];
+  }
+  const auto* pval = item->find("p");
+  if (!pval || !pval->is_string()) pval = item->find("prompt");
   if (!pval || !pval->is_string()) vx::fail("Prompt JSON '{}' has no string \"p\" field", path);
   lp.text = pval->str;
 
-  if (const auto* js = root.find("json_schema"); js && js->is_object()) {
+  if (const auto* js = item->find("json_schema"); js && js->is_object()) {
     lp.json_schema = js->dump();
+  } else if (const auto* js_root = root.find("json_schema"); js_root && js_root->is_object()) {
+    lp.json_schema = js_root->dump();
   }
   return lp;
 }
@@ -1152,10 +1158,18 @@ int cmd_run(int argc, char** argv) {
   }
 
   uint64_t vision_vram_reserve = 0;
-  if (!mmproj_path.empty() && vision_mode == axd::vision::VisionOffloadMode::Vram) {
+  if (!mmproj_path.empty()) {
     std::error_code ec;
     const auto mm_sz = std::filesystem::file_size(vx::platform::utf8_path(mmproj_path), ec);
-    if (!ec && mm_sz > 0) vision_vram_reserve = mm_sz + (256ull * 1024 * 1024);
+    if (vision_mode == axd::vision::VisionOffloadMode::Vram) {
+      if (!ec && mm_sz > 0) vision_vram_reserve = mm_sz + (256ull * 1024 * 1024);
+    } else {
+      // Reserve fixed tensors + ping-pong slab + chunk scratch + transient image activations (including 4K images!)
+      // so `HybridDenseEngine` max_batch/unpack promotion never starves Stream/Hybrid/Auto vision encoding!
+      vision_vram_reserve = (bound.spec.family == axd::model::Family::MuseGlimmer)
+                                ? (384ull * 1024 * 1024)
+                                : (320ull * 1024 * 1024);
+    }
   }
 
   axd::plan::PlanOptions popts;
@@ -1176,10 +1190,14 @@ int cmd_run(int argc, char** argv) {
   ecfg.max_context = max_ctx;
   ecfg.cpu_threads = threads;
   ecfg.reserved_vram_after_engine = drafter_vram_reserve + vision_vram_reserve;
-  if (!mmproj_path.empty() && vision_mode != axd::vision::VisionOffloadMode::Stream && vision_vram_reserve == 0) {
+  if (!mmproj_path.empty() && vision_mode != axd::vision::VisionOffloadMode::Stream &&
+      vision_mode != axd::vision::VisionOffloadMode::Vram) {
     std::error_code ec;
     const auto mm_sz = std::filesystem::file_size(vx::platform::utf8_path(mmproj_path), ec);
-    if (!ec && mm_sz > 0) ecfg.reserved_vram_after_engine += std::min<uint64_t>(mm_sz + (128ull << 20), 512ull << 20);
+    if (!ec && mm_sz > 0) {
+      const uint64_t desired_vis = std::min<uint64_t>(mm_sz + (128ull << 20), 512ull << 20);
+      if (desired_vis > vision_vram_reserve) ecfg.reserved_vram_after_engine += (desired_vis - vision_vram_reserve);
+    }
   }
   if (const char* ef = getenv_bxd_vxd("BXD_EXACT_FP32", "VXD_EXACT_FP32"); ef && std::atoi(ef) != 0) {
     ecfg.exact_fp32_fitq = true;
@@ -1193,8 +1211,9 @@ int cmd_run(int argc, char** argv) {
   mf_holder.reset();
   auto& target_eng = *target_eng_ptr;
   const auto t_load1 = std::chrono::steady_clock::now();
-  std::printf("[ENGINE] Ready in %.2f s (pf_pinned=%d/%d, i8_unpacked=%d/%d)\n",
+  std::printf("[ENGINE] Ready in %.2f s (max_batch=%d, pf_pinned=%d/%d, i8_unpacked=%d/%d)\n",
               std::chrono::duration<double>(t_load1 - t_load0).count(),
+              target_eng.stats().max_batch,
               target_eng.stats().pf_pinned_layers, bound.spec.n_layer,
               target_eng.stats().unpacked_i8_layers, bound.spec.n_layer);
 
@@ -1602,10 +1621,18 @@ int cmd_serve(int argc, char** argv) {
   }
 
   uint64_t vision_vram_reserve = 0;
-  if (!mmproj_path.empty() && vision_mode == axd::vision::VisionOffloadMode::Vram) {
+  if (!mmproj_path.empty()) {
     std::error_code ec;
     const auto mm_sz = std::filesystem::file_size(vx::platform::utf8_path(mmproj_path), ec);
-    if (!ec && mm_sz > 0) vision_vram_reserve = mm_sz + (256ull * 1024 * 1024);
+    if (vision_mode == axd::vision::VisionOffloadMode::Vram) {
+      if (!ec && mm_sz > 0) vision_vram_reserve = mm_sz + (256ull * 1024 * 1024);
+    } else {
+      // Reserve fixed tensors + ping-pong slab + chunk scratch + transient image activations (including 4K images!)
+      // so `HybridDenseEngine` max_batch/unpack promotion never starves Stream/Hybrid/Auto vision encoding!
+      vision_vram_reserve = (bound.spec.family == axd::model::Family::MuseGlimmer)
+                                ? (384ull * 1024 * 1024)
+                                : (320ull * 1024 * 1024);
+    }
   }
 
   axd::plan::PlanOptions popts;
@@ -1626,10 +1653,14 @@ int cmd_serve(int argc, char** argv) {
   ecfg.max_context = max_ctx;
   ecfg.cpu_threads = threads;
   ecfg.reserved_vram_after_engine = drafter_vram_reserve + vision_vram_reserve;
-  if (!mmproj_path.empty() && vision_mode != axd::vision::VisionOffloadMode::Stream && vision_vram_reserve == 0) {
+  if (!mmproj_path.empty() && vision_mode != axd::vision::VisionOffloadMode::Stream &&
+      vision_mode != axd::vision::VisionOffloadMode::Vram) {
     std::error_code ec;
     const auto mm_sz = std::filesystem::file_size(vx::platform::utf8_path(mmproj_path), ec);
-    if (!ec && mm_sz > 0) ecfg.reserved_vram_after_engine += std::min<uint64_t>(mm_sz + (128ull << 20), 512ull << 20);
+    if (!ec && mm_sz > 0) {
+      const uint64_t desired_vis = std::min<uint64_t>(mm_sz + (128ull << 20), 512ull << 20);
+      if (desired_vis > vision_vram_reserve) ecfg.reserved_vram_after_engine += (desired_vis - vision_vram_reserve);
+    }
   }
   if (const char* ef = getenv_bxd_vxd("BXD_EXACT_FP32", "VXD_EXACT_FP32"); ef && std::atoi(ef) != 0) {
     ecfg.exact_fp32_fitq = true;
@@ -1642,8 +1673,9 @@ int cmd_serve(int argc, char** argv) {
   mf_holder.reset();
   auto& target_eng = *target_eng_ptr;
   const auto t_load1 = std::chrono::steady_clock::now();
-  std::printf("[ENGINE] Ready in %.2f s (pf_pinned=%d/%d, i8_unpacked=%d/%d)\n",
+  std::printf("[ENGINE] Ready in %.2f s (max_batch=%d, pf_pinned=%d/%d, i8_unpacked=%d/%d)\n",
               std::chrono::duration<double>(t_load1 - t_load0).count(),
+              target_eng.stats().max_batch,
               target_eng.stats().pf_pinned_layers, bound.spec.n_layer,
               target_eng.stats().unpacked_i8_layers, bound.spec.n_layer);
 

@@ -369,6 +369,9 @@ class StopSequenceFilter {
   bool hit_ = false;
 };
 
+// Resolves default `max_tokens` for OpenAI endpoints & Playground (`4096`, overridable via `BXD_DEFAULT_MAX_TOKENS`).
+int resolve_default_max_tokens();
+
 #if defined(AXD_HAVE_CUDA)
 
 // Expands each single `vision_spec.image_token_id` (`<|patch|>`) placeholder in `raw_prompt_ids` into

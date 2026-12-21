@@ -1443,6 +1443,7 @@ struct DFlashDrafter::Impl {
   int proposal_top_k_val = 16;
   int committed_len = 0;
   int max_committed_since_reset = 0;
+  int min_valid_pos = 0;
   float eff_embd_scale = 1.0f;
   bool use_wmma_fp16 = false;
   bool fitq_uses_wmma = false;
@@ -2135,10 +2136,28 @@ uint64_t DFlashDrafter::draft_calls() const { return impl_->calls; }
 void DFlashDrafter::reset_kv() {
   impl_->committed_len = 0;
   impl_->max_committed_since_reset = 0;
+  impl_->min_valid_pos = 0;
 }
 
 void DFlashDrafter::truncate_kv(int new_len) {
   impl_->committed_len = std::clamp(new_len, 0, impl_->committed_len);
+}
+
+bool DFlashDrafter::all_layers_swa() const {
+  if (impl_->layers.empty()) return false;
+  for (const auto& lg : impl_->layers) {
+    if (!lg.is_sliding || lg.swa_ring_cap <= 0) return false;
+  }
+  return true;
+}
+
+int DFlashDrafter::swa_tail_keep_tokens() const {
+  if (!all_layers_swa()) return 0;
+  int cap = impl_->layers[0].swa_ring_cap;
+  for (const auto& lg : impl_->layers) {
+    cap = std::min(cap, lg.swa_ring_cap);
+  }
+  return std::max(cap, impl_->spec.sliding_window);
 }
 
 bool DFlashDrafter::can_reuse_kv_prefix(int prefix_len) const {
@@ -2147,8 +2166,12 @@ bool DFlashDrafter::can_reuse_kv_prefix(int prefix_len) const {
   }
   for (int l = 0; l < impl_->spec.n_layer; ++l) {
     const auto& lg = impl_->layers[static_cast<size_t>(l)];
-    if (!lg.is_sliding) continue;
-    const int overwritten_end = std::max(0, impl_->max_committed_since_reset - lg.swa_ring_cap);
+    if (!lg.is_sliding) {
+      if (impl_->min_valid_pos > 0) return false;
+      continue;
+    }
+    const int overwritten_end = std::max(impl_->min_valid_pos,
+                                         std::max(0, impl_->max_committed_since_reset - lg.swa_ring_cap));
     const int oldest_needed = std::max(0, prefix_len - impl_->spec.sliding_window + 1);
     if (overwritten_end > oldest_needed) return false;
   }
@@ -2160,6 +2183,11 @@ void DFlashDrafter::ingest_contiguous_taps(const uint16_t* d_taps_bf16, int star
   const auto t0 = std::chrono::steady_clock::now();
   AXD_DF_CK(cudaSetDevice(impl_->device));
 
+  if (start_pos > impl_->committed_len) {
+    // All-SWA tail-only prefill skipped positions `[committed_len, start_pos)`: record exact valid floor
+    // so subsequent prefix-cache checks never reuse a truncated prefix whose SWA window reads skipped slots!
+    impl_->min_valid_pos = std::max(impl_->min_valid_pos, start_pos);
+  }
   for (int off = 0; off < num_tokens; off += kIngestChunk) {
     const int chunk = std::min(kIngestChunk, num_tokens - off);
     impl_->ingest_chunk_internal(d_taps_bf16, nullptr, off, start_pos + off, chunk);

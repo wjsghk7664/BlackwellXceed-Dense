@@ -530,7 +530,23 @@ void probe_gpus(Result& r, const Options& o) {
     g.cc_minor = p.minor;
     g.sm_count = p.multiProcessorCount;
     g.vram_total = p.totalGlobalMem;
-    g.integrated = (p.integrated != 0);
+    // Prefer ABI-immune cudaDeviceGetAttribute queries over cudaDeviceProp struct offsets so mixed
+    // CUDA 12.x/13.x runtime/header installs can never misclassify discrete RTX GPUs as integrated UMA.
+    int attr_val = 0;
+    if (cudaDeviceGetAttribute(&attr_val, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess && attr_val > 0) {
+      g.cc_major = attr_val;
+    }
+    if (cudaDeviceGetAttribute(&attr_val, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess && attr_val >= 0) {
+      g.cc_minor = attr_val;
+    }
+    if (cudaDeviceGetAttribute(&attr_val, cudaDevAttrMultiProcessorCount, d) == cudaSuccess && attr_val > 0) {
+      g.sm_count = attr_val;
+    }
+    if (cudaDeviceGetAttribute(&attr_val, cudaDevAttrIntegrated, d) == cudaSuccess) {
+      g.integrated = (attr_val != 0);
+    } else {
+      g.integrated = (p.integrated != 0);
+    }
     int attr_clk_khz = 0;
     if (cudaDeviceGetAttribute(&attr_clk_khz, cudaDevAttrClockRate, d) == cudaSuccess && attr_clk_khz > 0) {
       g.sm_clock_max_mhz = attr_clk_khz / 1000;

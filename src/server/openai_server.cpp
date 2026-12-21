@@ -3132,6 +3132,19 @@ std::string StopSequenceFilter::flush() {
   return out;
 }
 
+int resolve_default_max_tokens() {
+  const char* s = std::getenv("BXD_DEFAULT_MAX_TOKENS");
+  if (!s || !*s) s = std::getenv("VXD_DEFAULT_MAX_TOKENS");
+  if (s && *s) {
+    char* endp = nullptr;
+    const long v = std::strtol(s, &endp, 10);
+    if (endp != s && (*endp == '\0' || std::isspace(static_cast<unsigned char>(*endp))) && v >= 1) {
+      return static_cast<int>(std::min<long>(v, 1048576l));
+    }
+  }
+  return 4096;
+}
+
 #if defined(AXD_HAVE_CUDA)
 
 namespace {
@@ -3491,7 +3504,7 @@ details textarea{width:100%;min-height:64px;font-family:ui-monospace,Consolas,mo
   </div>
   <div class="controls">
     <label>Temp <input id="temp" type="number" step="0.1" min="0" max="2" value="0.0" style="width:58px"/></label>
-    <label>MaxTok <input id="maxTok" type="number" step="64" min="16" max="32768" value="512" style="width:74px"/></label>
+    <label>MaxTok <input id="maxTok" type="number" step="64" min="16" max="32768" value="4096" style="width:74px"/></label>
     <label>Reasoning <select id="reasonSel"><option value="auto" selected>auto</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option><option value="none">none</option></select></label>
     <label>Key <input id="apiKey" type="password" placeholder="optional" style="width:92px"/></label>
     <button class="sec" id="clearBtn">New Chat</button>
@@ -3523,6 +3536,11 @@ const sendBtn = document.getElementById("sendBtn");
 fetch("/health").then(r=>r.json()).then(d=>{
   if(d.model){ modelId = d.model; document.getElementById("modelBadge").textContent = modelId; }
   if(d.max_context){ document.getElementById("maxTok").max = String(d.max_context); }
+  if(d.default_max_tokens){
+    const mt = document.getElementById("maxTok");
+    const cap = d.max_context ? Math.min(d.default_max_tokens, Math.max(16, d.max_context - 64)) : d.default_max_tokens;
+    mt.value = String(cap);
+  }
   const imgEl = document.getElementById("imgFile");
   if(imgEl && !d.vision){ imgEl.style.display = "none"; }
 }).catch(()=>{ document.getElementById("modelBadge").textContent = "offline"; });
@@ -3576,7 +3594,7 @@ sendBtn.onclick = async () => {
       messages: history,
       stream: true,
       temperature: parseFloat(document.getElementById("temp").value || "0"),
-      max_tokens: parseInt(document.getElementById("maxTok").value || "512", 10),
+      max_tokens: parseInt(document.getElementById("maxTok").value || "4096", 10),
       reasoning_effort: document.getElementById("reasonSel").value || "auto"
     };
     const rawSchema = document.getElementById("schemaBox").value.trim();
@@ -3849,7 +3867,7 @@ bool parse_sampling_params(const JsonValue& body,
     }
   }
 
-  max_tokens_out = 512;
+  max_tokens_out = resolve_default_max_tokens();
   const JsonValue* mt = body.find("max_completion_tokens");
   if (!mt || mt->is_null()) mt = body.find("max_tokens");
   if (mt && !mt->is_null()) {
@@ -4213,6 +4231,7 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
     jw.begin_object();
     jw.key("status").value("ok");
     jw.key("model").value(cfg_.model_id);
+    jw.key("default_max_tokens").value(resolve_default_max_tokens());
     jw.key("family").value(model::family_name(target_.spec().family));
     jw.key("dflash").value(dflash_drafter_ != nullptr);
     jw.key("vision").value(vision_encoder_ != nullptr);
@@ -4436,7 +4455,7 @@ void OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
   }
 
   spec::SpecConfig scfg;
-  int max_tokens = 512;
+  int max_tokens = resolve_default_max_tokens();
   std::string samp_err;
   if (!parse_sampling_params(body, scfg, max_tokens, samp_err)) {
     send_json_error(csock, 400, "Bad Request", samp_err);
@@ -5121,7 +5140,7 @@ void OpenAIServer::handle_text_completions(uintptr_t sock_handle, const std::str
 
   const bool stream = body.find("stream") ? body.find("stream")->as_bool(false) : false;
   spec::SpecConfig scfg;
-  int max_tokens = 256;
+  int max_tokens = resolve_default_max_tokens();
   std::string samp_err;
   if (!parse_sampling_params(body, scfg, max_tokens, samp_err)) {
     send_json_error(csock, 400, "Bad Request", samp_err);

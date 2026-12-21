@@ -111,6 +111,8 @@ class DFlashDrafter {
   void reset_kv();
   void truncate_kv(int new_len);
   bool can_reuse_kv_prefix(int prefix_len) const;
+  bool all_layers_swa() const;
+  int swa_tail_keep_tokens() const;
 
   void ingest_contiguous_taps(const uint16_t* d_taps_bf16, int start_pos, int num_tokens);
 

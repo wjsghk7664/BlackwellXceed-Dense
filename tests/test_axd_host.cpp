@@ -3135,6 +3135,43 @@ void test_v030_gemma4_blackwell_presets() {
   std::printf(" [PASS] v0.3.0 Gemma 4 31B Consumer Blackwell Presets (Win16G-DFlash 16K/32K, Win12G-DFlash 32K, 5090/Spark 256K)\n");
 }
 
+void test_v030_community_ergonomics_and_defaults() {
+  auto set_env_var = [](const char* k, const char* v) {
+#if defined(_WIN32)
+    (void)_putenv_s(k, v ? v : "");
+#else
+    if (v && *v) (void)setenv(k, v, 1);
+    else (void)unsetenv(k);
+#endif
+  };
+  const char* prev_bxd = std::getenv("BXD_DEFAULT_MAX_TOKENS");
+  const char* prev_vxd = std::getenv("VXD_DEFAULT_MAX_TOKENS");
+  const std::string saved_bxd = prev_bxd ? std::string(prev_bxd) : std::string();
+  const std::string saved_vxd = prev_vxd ? std::string(prev_vxd) : std::string();
+
+  set_env_var("BXD_DEFAULT_MAX_TOKENS", nullptr);
+  set_env_var("VXD_DEFAULT_MAX_TOKENS", nullptr);
+  AXD_EXPECT(axd::server::resolve_default_max_tokens() == 4096,
+             "OpenAI server default max_tokens is 4096 when unset (prevents thinking truncation)");
+
+  set_env_var("BXD_DEFAULT_MAX_TOKENS", "8192");
+  AXD_EXPECT(axd::server::resolve_default_max_tokens() == 8192,
+             "BXD_DEFAULT_MAX_TOKENS overrides default max_tokens cleanly");
+
+  set_env_var("BXD_DEFAULT_MAX_TOKENS", "invalid");
+  AXD_EXPECT(axd::server::resolve_default_max_tokens() == 4096,
+             "Invalid BXD_DEFAULT_MAX_TOKENS falls back safely to 4096");
+
+  set_env_var("BXD_DEFAULT_MAX_TOKENS", "99999999");
+  AXD_EXPECT(axd::server::resolve_default_max_tokens() == 1048576,
+             "Huge BXD_DEFAULT_MAX_TOKENS clamps cleanly at 1048576");
+
+  set_env_var("BXD_DEFAULT_MAX_TOKENS", saved_bxd.empty() ? nullptr : saved_bxd.c_str());
+  set_env_var("VXD_DEFAULT_MAX_TOKENS", saved_vxd.empty() ? nullptr : saved_vxd.c_str());
+
+  std::printf(" [PASS] v0.3.0 Community Ergonomics (Default max_tokens=4096 + BXD_DEFAULT_MAX_TOKENS override/clamp)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -3160,6 +3197,7 @@ int main() {
     test_v020_pr3_p1_regressions();
     test_v030_gemma4_chat_reasoning_and_tools();
     test_v030_gemma4_blackwell_presets();
+    test_v030_community_ergonomics_and_defaults();
 #if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();

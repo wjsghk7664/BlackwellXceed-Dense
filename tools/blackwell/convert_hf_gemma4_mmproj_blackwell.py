@@ -6,9 +6,14 @@ for `google/gemma-4-31B-it`, `nvidia/Gemma-4-31B-IT-NVFP4`, and compatible Gemma
 Produces a compact `gemma4_vision` GGUF consumable directly by `bxd vision-check`, `bxd run`,
 and `bxd serve --mmproj`:
   - `--quant f16`   (default, ~1.07 GiB): 100% lossless FP16 weights + FP32 norms/standardization.
+  - `--quant mxfp8` (~687 MiB):           Near-lossless MXFP8 (type=70, 33 B / 32 elems, cos > 0.9995,
+                                          190-TFLOPS Blackwell `sm_120a` native `mxf8f6f4` GEMM) on all
+                                          K=1152 projections (`attn_qkv`, `attn_out`, `ffn_gate_up`),
+                                          FP16 on `ffn_down` (K=4304 % 32 != 0), `mm.projection`,
+                                          `v.patch_embd`, and `v.position_embd`.
   - `--quant nvfp4` (~566 MiB):           NVFP4 (type=40, 36 B / 64 elems + `.scale2`) on all
-                                          K=1152 projections (`attn_qkv`, `attn_out`, `ffn_gate_up`,
-                                          `mm.projection`), FP16 on `ffn_down` (K=4304 % 64 != 0),
+                                          K=1152 projections (`attn_qkv`, `attn_out`, `ffn_gate_up`),
+                                          FP16 on `ffn_down` (K=4304 % 64 != 0), `mm.projection`,
                                           `v.patch_embd`, and `v.position_embd`.
 
 Copyright 2026 BlackwellXceed-Dense Contributors
@@ -29,10 +34,41 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "vtq128"))
 
 from convert_hf_dense_blackwell import (  # noqa: E402
     GGML_NVFP4,
+    _VALID_UE4M3,
     quantize_raw_to_ggml_nvfp4_chunked,
     raw_strip_to_f32,
     read_raw,
 )
+
+GGML_MXFP8 = 70  # 32 elems / 33 B: [1B UE8M0 exp][32B signed FP8 E4M3FN]
+
+
+def quantize_f32_to_mxfp8(arr: np.ndarray) -> bytes:
+    """Exact IEEE MXFP8 block quantizer (32 elems -> 1B UE8M0 + 32B E4M3FN)."""
+    nrows, ncols = arr.shape
+    assert ncols % 32 == 0
+    nb = ncols // 32
+    x = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0).reshape(nrows, nb, 32)
+    amax = np.max(np.abs(x), axis=2)  # [nrows, nb]
+    # Choose power-of-two scale d = 2^(e - 127) >= amax / 448.0 so scaled values fit in [-448, +448].
+    safe_amax = np.maximum(amax, np.float32(1e-38))
+    exp_i = np.ceil(np.log2(safe_amax / np.float32(448.0))).astype(np.int32) + 127
+    exp_i = np.where(amax > 0.0, np.clip(exp_i, 0, 254), 127)
+    e_u8 = exp_i.astype(np.uint8)
+    d = np.where(e_u8 == 0, np.float32(2.0 ** -127), np.ldexp(np.float32(1.0), exp_i - 127)).astype(np.float32)
+    inv_d = np.where(amax > 0.0, np.float32(1.0) / d, np.float32(0.0))[:, :, None]
+    scaled = x * inv_d
+    sgn = (scaled < 0.0).astype(np.uint8) << 7
+    a = np.abs(scaled)
+    idx = np.clip(np.searchsorted(_VALID_UE4M3, a), 0, 126)
+    idx_lo = np.maximum(idx - 1, 0)
+    choose_lo = np.abs(_VALID_UE4M3[idx_lo] - a) < np.abs(_VALID_UE4M3[idx] - a)
+    mag_u8 = np.where(choose_lo, idx_lo, idx).astype(np.uint8)
+    q_u8 = (sgn | mag_u8).astype(np.uint8)
+    out = np.empty((nrows, nb, 33), dtype=np.uint8)
+    out[:, :, 0] = e_u8
+    out[:, :, 1:] = q_u8
+    return out.tobytes()
 from convert_hf_muse_glimmer_mmproj_vtq import (  # noqa: E402
     GGML_F16,
     GGML_F32,
@@ -59,7 +95,7 @@ def main():
     ap = argparse.ArgumentParser(description="BlackwellXceed-Dense Gemma 4 27L Vision mmproj Converter")
     ap.add_argument("hf_dir", help="Input HF Gemma 4 directory (google/gemma-4-31B-it or nvidia/Gemma-4-31B-IT-NVFP4)")
     ap.add_argument("out_gguf", help="Output gemma4_vision mmproj GGUF path")
-    ap.add_argument("--quant", default="f16", choices=["f16", "nvfp4"], help="Layer projection precision (f16 or nvfp4)")
+    ap.add_argument("--quant", default="f16", choices=["f16", "mxfp8", "nvfp4"], help="Layer projection precision (f16, mxfp8, or nvfp4)")
     ap.add_argument("--name", default="", help="Optional GGUF general.name override")
     args = ap.parse_args()
 
@@ -154,7 +190,7 @@ def main():
             "dst_nbytes": dst_nbytes,
         })
 
-    def add_concat_matrix(hf_names: list[str], gguf_name: str, use_nvfp4: bool):
+    def add_concat_matrix(hf_names: list[str], gguf_name: str, quant_mode: str):
         ncols = int(tensors[hf_names[0]][4][1])
         nrows = 0
         for n in hf_names:
@@ -162,8 +198,7 @@ def main():
             if int(shape[1]) != ncols:
                 raise ValueError(f"Column mismatch on {n}: {shape[1]} != {ncols}")
             nrows += int(shape[0])
-        can_nvfp4 = use_nvfp4 and (ncols % 64 == 0)
-        if can_nvfp4:
+        if quant_mode == "nvfp4" and (ncols % 64 == 0):
             dst_nbytes = nrows * (ncols // 64) * 36
             plan.append({
                 "kind": "concat_nvfp4",
@@ -183,6 +218,18 @@ def main():
                 "dst_type": GGML_F32,
                 "dst_nbytes": 4,
             })
+        elif quant_mode == "mxfp8" and (ncols % 32 == 0):
+            dst_nbytes = nrows * (ncols // 32) * 33
+            plan.append({
+                "kind": "concat_mxfp8",
+                "hf_names": hf_names,
+                "gguf_name": gguf_name,
+                "gguf_shape": [ncols, nrows],
+                "nrows": nrows,
+                "ncols": ncols,
+                "dst_type": GGML_MXFP8,
+                "dst_nbytes": dst_nbytes,
+            })
         else:
             plan.append({
                 "kind": "concat_f16",
@@ -195,7 +242,7 @@ def main():
                 "dst_nbytes": nrows * ncols * 2,
             })
 
-    use_nvfp4 = (args.quant == "nvfp4")
+    layer_quant = args.quant
 
     # Fixed vision tensors
     vt_prefix = "model.vision_tower." if "model.vision_tower.patch_embedder.input_proj.weight" in tensors else "vision_tower."
@@ -206,7 +253,7 @@ def main():
     if standardize:
         add_plain(vt_prefix + "std_bias", "v.std_bias", "F32")
         add_plain(vt_prefix + "std_scale", "v.std_scale", "F32")
-    add_concat_matrix([ev_prefix + "embedding_projection.weight"], "mm.projection.weight", use_nvfp4=False)
+    add_concat_matrix([ev_prefix + "embedding_projection.weight"], "mm.projection.weight", quant_mode="f16")
 
     for l in range(n_layer):
         lp = f"{vt_prefix}encoder.layers.{l}."
@@ -226,11 +273,11 @@ def main():
         wu = pick_tensor(tensors, lp + "mlp.up_proj.linear.weight", lp + "mlp.up_proj.weight")
         wd = pick_tensor(tensors, lp + "mlp.down_proj.linear.weight", lp + "mlp.down_proj.weight")
 
-        add_concat_matrix([wq, wk, wv], gp + "attn_qkv.weight", use_nvfp4=use_nvfp4)
-        add_concat_matrix([wo], gp + "attn_out.weight", use_nvfp4=use_nvfp4)
-        add_concat_matrix([wg, wu], gp + "ffn_gate_up.weight", use_nvfp4=use_nvfp4)
-        # Gemma 4 Vision intermediate_size=4304 is not divisible by 64, so down_proj always stays F16.
-        add_concat_matrix([wd], gp + "ffn_down.weight", use_nvfp4=use_nvfp4)
+        add_concat_matrix([wq, wk, wv], gp + "attn_qkv.weight", quant_mode=layer_quant)
+        add_concat_matrix([wo], gp + "attn_out.weight", quant_mode=layer_quant)
+        add_concat_matrix([wg, wu], gp + "ffn_gate_up.weight", quant_mode=layer_quant)
+        # Gemma 4 Vision intermediate_size=4304 is not divisible by 32/64, so down_proj always stays F16.
+        add_concat_matrix([wd], gp + "ffn_down.weight", quant_mode=layer_quant)
 
     cur_off = 0
     for p in plan:
@@ -302,6 +349,13 @@ def main():
                         cat.tobytes(), "F32", p["nrows"], p["ncols"], strip_rows=1024, max_workers=8
                     )
                     scale2_map[p["gguf_name"]] = sc2
+                elif kind == "concat_mxfp8":
+                    parts = []
+                    for nm in p["hf_names"]:
+                        raw, dtype, shape = read_raw(tensors, nm, file_cache)
+                        parts.append(raw_strip_to_f32(raw, dtype, int(shape[0]), int(shape[1])))
+                    cat = np.ascontiguousarray(np.concatenate(parts, axis=0), dtype=np.float32)
+                    data = quantize_f32_to_mxfp8(cat)
                 elif kind == "pending_scale2":
                     sc2 = scale2_map[p["owner_gguf"]]
                     data = struct.pack("<f", sc2)

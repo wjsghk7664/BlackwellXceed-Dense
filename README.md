@@ -5,44 +5,46 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/tag/v0.2.0"><img src="https://img.shields.io/badge/release-v0.2.0-2563EB.svg" alt="Release v0.2.0" /></a>
+  <a href="https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/tag/v0.3.0"><img src="https://img.shields.io/badge/release-v0.3.0-2563EB.svg" alt="Release v0.3.0" /></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/CUDA-Blackwell%20sm__120a%20%7C%20sm__121a-0D9488.svg" alt="CUDA Blackwell sm_120a / sm_121a" /></a>
   <a href="#pre-quantized-models-on-huggingface"><img src="https://img.shields.io/badge/Formats-NVFP4%20%7C%20VTQ%20%7C%2028%20GGUF-F59E0B.svg" alt="Quant Formats" /></a>
-  <a href="#multimodal-vision-50l-qat-mxfp8--nvfp4"><img src="https://img.shields.io/badge/Vision-50L%20QAT%20MXFP8%20VLM-7C3AED.svg" alt="Vision" /></a>
-  <a href="#rtx-5090-32gb-benchmarks-pure-nvfp4"><img src="https://img.shields.io/badge/DFlash--2-1,034.5%20tok%2Fs%20Lossless-059669.svg" alt="DFlash-2 1034.5 tok/s" /></a>
+  <a href="#multimodal-vision-gemma-4-27l--muse-50l"><img src="https://img.shields.io/badge/Vision-Gemma%204%2027L%20%7C%20Muse%2050L-7C3AED.svg" alt="Vision" /></a>
+  <a href="#gemma-4-31b-dense-benchmarks-v030"><img src="https://img.shields.io/badge/DFlash-1,034.5%20%7C%20776.3%20tok%2Fs%20Lossless-059669.svg" alt="DFlash Lossless" /></a>
 </p>
 
 **BlackwellXceed-Dense (`bxd`)** is a native C++20/CUDA inference engine engineered exclusively for **NVIDIA Blackwell (`sm_120a` & `sm_121a`)** GPUs — spanning consumer **12 GB / 16 GB Windows WDDM** cards (`RTX 5070`, `RTX 5060 Ti`, `RTX 5080`), **32 GB+** flagships (`RTX 5090`, `RTX PRO 6000`), and **NVIDIA DGX Spark (`GB10`, `sm_121a` ARM64 128 GB Unified Memory)**.
-It runs **universal Dense Transformer GGUF models** (`Muse-Glimmer`, `Gemma 2/3/4`, `Llama 3/3.1/3.2/3.3/4`, `Qwen 2/2.5/3`, `Mistral`/`Ministral`/`Devstral`/`Codestral`, `Phi-3/4`, `DeepSeek-R1-Distill`, `EXAONE`) across **all 28 standard GGML quant formats (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`, `IQ4_XS`, `BF16`, ...)** alongside Blackwell-native **`NVFP4`**, **`VTQ`**, **`MXFP4`**, and **`MXFP8`** fast paths — with zero external driver-API/TMA dependencies on **Windows MSVC**, **Linux x86_64**, and **Linux ARM64 (`aarch64`)**.
+It delivers full-stack Blackwell acceleration (`NVFP4`, `VTQ`, `MXFP4`, `MXFP8`, lossless `DFlash`/`DFlash-2` speculative decoding, native Vision & Tool Calling) for **`Google Gemma 4 31B Dense`** (`v0.3.0`) and **`Meta Muse-Glimmer-1.5-30B`**, plus **universal Dense Transformer GGUF models** (`Gemma 2/3/4`, `Llama 3/3.1/3.2/3.3/4`, `Qwen 2/2.5/3`, `Mistral`/`Ministral`/`Devstral`/`Codestral`, `Phi-3/4`, `DeepSeek-R1-Distill`, `EXAONE`) across **all 28 standard GGML quant formats (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`, `IQ4_XS`, `BF16`, ...)** — with zero external driver-API/TMA dependencies on **Windows MSVC**, **Linux x86_64**, and **Linux ARM64 (`aarch64`)**.
 
-**Jump to:** [Quick Start](#quick-start) · [Pre-Quantized Models](#pre-quantized-models-on-huggingface) · [Key Architecture](#key-architecture-highlights) · [VRAM & Context Ledger](#vram-ledger--max-int8-kv-capacity-0-offload) · [RTX 5090 Benchmarks](#rtx-5090-32gb-benchmarks-pure-nvfp4) · [RTX 5060 Ti Benchmarks](#rtx-5060-ti-16gb-benchmarks-16-gb--12-gb-tiers) · [Vision](#multimodal-vision-50l-qat-mxfp8--nvfp4)
+**Jump to:** [Quick Start](#quick-start) · [Pre-Quantized Models](#pre-quantized-models-on-huggingface) · [Key Architecture](#key-architecture-highlights) · [Gemma 4 31B Benchmarks (`v0.3.0`)](#gemma-4-31b-dense-benchmarks-v030) · [Muse-Glimmer VRAM & Benchmarks](#muse-glimmer-15-30b-vram-ledger--benchmarks) · [Multimodal Vision](#multimodal-vision-gemma-4-27l--muse-50l)
 
 ---
 
 ## Pre-Quantized Models on HuggingFace
 
-Consumer 12 GB / 16 GB **`NVFP4+VTQ`** bundles are pre-converted on HuggingFace (main GGUF + `DFlash-2` drafter + 50L `MXFP8+NVFP4` Vision `mmproj`).
-For **24 GB / 32 GB+ GPUs (RTX 5090)**, repack Meta's official `NVFP4` weights directly on CPU in **~28 seconds** (no GPU needed).
+Consumer 12 GB / 16 GB **`NVFP4+VTQ`** bundles for Muse-Glimmer 30B are pre-converted on HuggingFace (main GGUF + `DFlash-2` drafter + 50L `MXFP8+NVFP4` Vision `mmproj`).
+For **Gemma 4 31B Dense** and **32 GB+ `Pure NVFP4`** checkpoints, convert directly from HuggingFace (`nvidia/Gemma-4-31B-IT-NVFP4` or `google/gemma-4-31B-it` + `z-lab/gemma-4-31B-it-dflash`) using `tools/blackwell/`.
 
 | Target GPU Tier | Weight Recipe | Source / HuggingFace Repository | Main Size | Notes |
 | :--- | :--- | :--- | ---: | :--- |
-| **RTX 5090 32GB** *(24GB+ / Linux 16GB AR)* | **Pure `NVFP4`** (`4.50 bpw`) | CPU repack [`meta-models/Muse-Glimmer-1.5-30B-NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) (~28s) | **`14.61 GiB`** | 100% bit-exact Meta QAT; **`1,034.5 tok/s`** lossless |
-| **RTX 5060 Ti / 5080 16GB** *(Win WDDM)* ⭐ | **`Win16G`** (`NVFP4+VTQ`, `3.85 bpw`) | [`karwin7664/BX-Muse-Glimmer-1.5-30B-Win16G-NVFP4-VTQ`](https://huggingface.co/karwin7664/BX-Muse-Glimmer-1.5-30B-Win16G-NVFP4-VTQ) | **`12.48 GiB`** | NVFP4 Attn/Head + `VTQ_T3P5` FFN (`18.93 dB`); **`13.94 GiB`** w/ DF2 |
-| **RTX 5070 12GB** *(Win WDDM / Linux)* | **`Win12G` & `Win12G-DFlash`** | [`karwin7664/BX-Muse-Glimmer-1.5-30B-Win12G-NVFP4-VTQ`](https://huggingface.co/karwin7664/BX-Muse-Glimmer-1.5-30B-Win12G-NVFP4-VTQ) | **`10.43` / `9.53 GiB`** | `3.22 bpw` AR (`33.8 tok/s`) & `2.94 bpw` +DF2 `VTQ_T3` (`10.57 GiB`) |
-| **16 GB Uncensored** *(Win WDDM)* | **`Win16G` Uncensored** (`NVFP4+VTQ`) | [`karwin7664/BX-Muse-Glimmer-1.5-30B-Uncensored-Win16G-NVFP4-VTQ`](https://huggingface.co/karwin7664/BX-Muse-Glimmer-1.5-30B-Uncensored-Win16G-NVFP4-VTQ) | **`12.50 GiB`** | [`OpenUncensored`](https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored) via [`melkorvp`](https://huggingface.co/melkorvp/Muse-Glimmer-1.5-30B-Uncensored-NVFP4); `o_proj 1.00%` + DF2 + 50L Vision |
-| **12 GB Uncensored** *(Win WDDM / Linux)* | **`Win12G` Uncensored** | [`karwin7664/BX-Muse-Glimmer-1.5-30B-Uncensored-Win12G-NVFP4-VTQ`](https://huggingface.co/karwin7664/BX-Muse-Glimmer-1.5-30B-Uncensored-Win12G-NVFP4-VTQ) | **`10.44` / `9.54 GiB`** | Same uncensored base (`KL=0.017`, MMLU `87.7%`); includes DF2 `VTQ_T3` *(5090: repack `melkorvp --preset nvfp4`)* |
+| **Gemma 4 31B — RTX 5090 32GB** *(24GB+ / Spark)* | **Pure `NVFP4`** (`4.50 bpw`) | Convert [`nvidia/Gemma-4-31B-IT-NVFP4`](https://huggingface.co/nvidia/Gemma-4-31B-IT-NVFP4) (`--preset nvfp4`) | **`16.10 GiB`** | Bit-exact ModelOpt `NVFP4`; **`776.3 tok/s`** lossless, **`256K`** Full-VRAM |
+| **Gemma 4 31B — 16 GB / 12 GB** *(Win WDDM / Linux)* | **`Win16G-DFlash`** / **`Win12G-DFlash`** | Convert `--preset win16g-dflash` (`3.34 bpw`) / `win12g-dflash` (`2.87 bpw`) | **`11.95` / `10.24 GiB`** | 0% offload on 16GB (+DFlash `825`/`573 MiB` + 27L Vision stream); up to **`261.0 tok/s`** |
+| **Muse 30B — RTX 5090 32GB** *(24GB+ / Linux 16GB AR)* | **Pure `NVFP4`** (`4.50 bpw`) | CPU repack [`meta-models/Muse-Glimmer-1.5-30B-NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) (~28s) | **`14.61 GiB`** | 100% bit-exact Meta QAT; **`1,034.5 tok/s`** lossless |
+| **Muse 30B — RTX 5060 Ti / 5080 16GB** *(Win WDDM)* ⭐ | **`Win16G`** (`NVFP4+VTQ`, `3.85 bpw`) | [`karwin7664/BX-Muse-Glimmer-1.5-30B-Win16G-NVFP4-VTQ`](https://huggingface.co/karwin7664/BX-Muse-Glimmer-1.5-30B-Win16G-NVFP4-VTQ) | **`12.48 GiB`** | NVFP4 Attn/Head + `VTQ_T3P5` FFN (`18.93 dB`); **`13.94 GiB`** w/ DF2 |
+| **Muse 30B — RTX 5070 12GB** *(Win WDDM / Linux)* | **`Win12G` & `Win12G-DFlash`** | [`karwin7664/BX-Muse-Glimmer-1.5-30B-Win12G-NVFP4-VTQ`](https://huggingface.co/karwin7664/BX-Muse-Glimmer-1.5-30B-Win12G-NVFP4-VTQ) | **`10.43` / `9.53 GiB`** | `3.22 bpw` AR (`33.8 tok/s`) & `2.94 bpw` +DF2 `VTQ_T3` (`10.57 GiB`) |
+| **Muse 30B — 16 GB Uncensored** *(Win WDDM)* | **`Win16G` Uncensored** (`NVFP4+VTQ`) | [`karwin7664/BX-Muse-Glimmer-1.5-30B-Uncensored-Win16G-NVFP4-VTQ`](https://huggingface.co/karwin7664/BX-Muse-Glimmer-1.5-30B-Uncensored-Win16G-NVFP4-VTQ) | **`12.50 GiB`** | [`OpenUncensored`](https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored) via [`melkorvp`](https://huggingface.co/melkorvp/Muse-Glimmer-1.5-30B-Uncensored-NVFP4); `o_proj 1.00%` + DF2 + 50L Vision |
+| **Muse 30B — 12 GB Uncensored** *(Win WDDM / Linux)* | **`Win12G` Uncensored** | [`karwin7664/BX-Muse-Glimmer-1.5-30B-Uncensored-Win12G-NVFP4-VTQ`](https://huggingface.co/karwin7664/BX-Muse-Glimmer-1.5-30B-Uncensored-Win12G-NVFP4-VTQ) | **`10.44` / `9.54 GiB`** | Same uncensored base (`KL=0.017`, MMLU `87.7%`); includes DF2 `VTQ_T3` *(5090: repack `melkorvp --preset nvfp4`)* |
 
 ---
 
 ## Quick Start
 
-### 1. Download Prebuilt Binary (`v0.2.0`) or Build from Source
+### 1. Download Prebuilt Binary (`v0.3.0`) or Build from Source
 
 #### Linux (`x86_64`, RTX 50xx / PRO 6000 `sm_120a`, CUDA 12.8+, GCC 13)
 
 ```bash
 # Option A: Prebuilt Blackwell sm_120a binary
-curl -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.2.0/bxd-linux-x86_64-sm120a -o bxd
+curl -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.3.0/bxd-linux-x86_64-sm120a -o bxd
 chmod +x bxd
 export BXD=./bxd
 
@@ -61,7 +63,7 @@ export BXD=./build-cuda/bxd
 
 ```bash
 # Option A: Prebuilt Blackwell sm_121a ARM64 binary
-curl -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.2.0/bxd-linux-aarch64-sm121a -o bxd
+curl -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.3.0/bxd-linux-aarch64-sm121a -o bxd
 chmod +x bxd
 export BXD=./bxd
 
@@ -70,15 +72,15 @@ cmake -S . -B build-spark -DCMAKE_BUILD_TYPE=Release -DBXD_CUDA=ON -DBXD_WERROR=
 cmake --build build-spark -j
 export BXD=./build-spark/bxd
 
-# Run any standard Dense GGUF (e.g. Llama 3.3 70B / Qwen3-32B Q4_K_M / Gemma 3 / Phi-4)
-"$BXD" serve --model ./Llama-3.3-70B-Instruct-Q4_K_M.gguf --ctx 32768 --port 8080
+# Run Gemma 4 31B NVFP4 or any standard Dense GGUF (Llama 3.3 70B / Qwen3-32B Q4_K_M / Phi-4)
+"$BXD" serve --model ./gemma4-31b-nvfp4.gguf --drafter ./gemma4-31b-dflash-nvfp4.gguf --ctx 65536 --port 8080
 ```
 
 #### Windows (`x64`, RTX 50xx `sm_120a`, MSVC + CUDA 12.8+, PowerShell)
 
 ```powershell
 # Option A: Prebuilt Windows x64 Blackwell sm_120a binary
-curl.exe -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.2.0/bxd-win64-sm120a.exe -o bxd.exe
+curl.exe -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.3.0/bxd-win64-sm120a.exe -o bxd.exe
 
 # Option B: Build from source
 cmake -S . -B build-cuda -DBXD_CUDA=ON -DBXD_CUDA_ARCH=120a-real -DBXD_WERROR=ON
@@ -89,19 +91,41 @@ cmake --build build-cuda --config Release -j
 .\build-cuda\Release\bxd.exe kcheck --device 0
 ```
 
-### 2. Get Weights (Pre-Quantized Bundle or 28-Second CPU Repack)
+### 2. Convert & Prepare Models
+
+#### A. Google Gemma 4 31B Dense (`v0.3.0` — Main + DFlash + 27L Vision)
 
 ```bash
-# 16 GB consumer GPU (RTX 5060 Ti / 5080 16GB):
-hf download karwin7664/BX-Muse-Glimmer-1.5-30B-Win16G-NVFP4-VTQ --local-dir ./models_win16g
+hf download nvidia/Gemma-4-31B-IT-NVFP4 --local-dir ./hf_gemma4_31b
+hf download z-lab/gemma-4-31B-it-dflash --local-dir ./hf_gemma4_dflash
 
-# 12 GB consumer GPU (RTX 5070 12GB):
+# 32 GB GPU / DGX Spark (Pure NVFP4, 16.10 GiB — bit-exact ModelOpt copy):
+python3 tools/blackwell/convert_hf_dense_blackwell.py \
+  ./hf_gemma4_31b ./out/gemma4-31b-nvfp4.gguf --preset nvfp4
+
+# 16 GB Consumer GPU (Win16G-DFlash, 11.95 GiB) or 16 GB 64K / 12 GB (Win12G-DFlash, 10.24 GiB):
+python3 tools/blackwell/convert_hf_dense_blackwell.py \
+  ./hf_gemma4_31b ./out/gemma4-31b-win16g-dflash.gguf --preset win16g-dflash
+
+# DFlash Drafter (NVFP4 825 MiB | VTQ_T3 573 MiB for tighter 16GB/12GB budgets):
+python3 tools/blackwell/convert_hf_dflash_blackwell.py \
+  ./hf_gemma4_dflash ./out/gemma4-31b-dflash-nvfp4.gguf --mode NVFP4
+
+# 27-Layer Gemma 4 Vision mmproj (f16 1.07 GiB | mxfp8 687 MiB | nvfp4 566 MiB):
+python3 tools/blackwell/convert_hf_gemma4_mmproj_blackwell.py \
+  ./hf_gemma4_31b ./out/gemma4-vision-f16.gguf --quant f16
+```
+
+#### B. Meta Muse-Glimmer-1.5-30B (Pre-Quantized 16G/12G Bundles or 28s CPU Repack)
+
+```bash
+# 16 GB / 12 GB consumer GPU bundles:
+hf download karwin7664/BX-Muse-Glimmer-1.5-30B-Win16G-NVFP4-VTQ --local-dir ./models_win16g
 hf download karwin7664/BX-Muse-Glimmer-1.5-30B-Win12G-NVFP4-VTQ --local-dir ./models_win12g
 
-# 32 GB GPU (RTX 5090 — 100% bit-exact CPU repack in ~28s, zero GPU needed):
+# 32 GB GPU (RTX 5090 — 100% bit-exact CPU repack in ~28s):
 hf download meta-models/Muse-Glimmer-1.5-30B-NVFP4 --local-dir ./hf_muse_nvfp4
 hf download meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant --local-dir ./hf_dflash_nvfp4
-
 python3 tools/blackwell/convert_hf_muse_glimmer_blackwell.py \
   ./hf_muse_nvfp4 ./out/muse_glimmer_1_5_30b_blackwell_nvfp4.gguf --preset nvfp4
 python3 tools/blackwell/convert_hf_dflash_blackwell.py \
@@ -112,33 +136,26 @@ python3 tools/blackwell/convert_hf_mmproj_blackwell.py \
 
 ### 3. Run Inference, Prefill Benchmark & OpenAI Server
 
-> On Windows, replace `"$BXD"` with `.\bxd.exe` (prebuilt) or `.\build-cuda\Release\bxd.exe` (source build). For `Win16G` / `Win12G` bundles, point `--model`, `--drafter`, and `--mmproj` to the `.gguf` files inside `./models_win16g/` or `./models_win12g/`.
+> On Windows, replace `"$BXD"` with `.\bxd.exe` (prebuilt) or `.\build-cuda\Release\bxd.exe` (source build).
 
 ```bash
-# 1. Lossless DFlash-2 generation (T=0.0)
+# 1. Gemma 4 31B lossless DFlash generation (T=0.0)
 "$BXD" run \
-  --model ./out/muse_glimmer_1_5_30b_blackwell_nvfp4.gguf \
-  --drafter ./out/muse_glimmer_1_5_30b_dflash2_nvfp4.gguf \
+  --model ./out/gemma4-31b-nvfp4.gguf \
+  --drafter ./out/gemma4-31b-dflash-nvfp4.gguf \
   --ctx 32768 --max-tokens 512 --temp 0.0 --no-relax \
   --prompt "Implement binary search in Python."
 
-# 2. Adaptive Relax (faster prose & free JSON)
-"$BXD" run \
-  --model ./out/muse_glimmer_1_5_30b_blackwell_nvfp4.gguf \
-  --drafter ./out/muse_glimmer_1_5_30b_dflash2_nvfp4.gguf \
-  --ctx 32768 --max-tokens 512 --temp 0.0 --relax 0.30 --relax-prose 0.10 \
-  --prompt "Explain how a hash map resolves collisions."
-
-# 3. Pure Prefill benchmark (BXD_W4A4_MODE=1 default Zero-KLD | MODE=2 All 1-Term)
+# 2. Pure Prefill benchmark (BXD_W4A4_MODE=1 default Zero-KLD | MODE=2 All 1-Term)
 BXD_W4A4_MODE=2 "$BXD" run \
-  --model ./out/muse_glimmer_1_5_30b_blackwell_nvfp4.gguf \
-  --drafter none --prefill-only 4096 --prefill-only 16384 --prefill-only 65536 --reps 3
+  --model ./out/gemma4-31b-nvfp4.gguf \
+  --drafter none --prefill-only 4096 --prefill-only 16384 --prefill-only 32768 --reps 3
 
-# 4. OpenAI-compatible HTTP/SSE server + built-in Web UI (Text + Vision)
+# 3. OpenAI-compatible HTTP/SSE server + Web UI (Text + Native Tool Calling + 27L Vision)
 "$BXD" serve \
-  --model ./out/muse_glimmer_1_5_30b_blackwell_nvfp4.gguf \
-  --drafter ./out/muse_glimmer_1_5_30b_dflash2_nvfp4.gguf \
-  --mmproj ./out/muse_glimmer_1_5_vision_qat_mxfp8_nvfp4.gguf \
+  --model ./out/gemma4-31b-nvfp4.gguf \
+  --drafter ./out/gemma4-31b-dflash-nvfp4.gguf \
+  --mmproj ./out/gemma4-vision-f16.gguf \
   --ctx 32768 --host 0.0.0.0 --port 8080
 ```
 
@@ -146,30 +163,109 @@ BXD_W4A4_MODE=2 "$BXD" run \
 
 ## Key Architecture Highlights
 
-### 1. Pure QAT `NVFP4` & Hardware-Adaptive W4A4 Prefill
-- **Bit-Exact `NVFP4` (`4.50 bpw`, `NVFP4-SP`)**: Lossless CPU repack of NVIDIA ModelOpt / Meta QAT `NVFP4` weights (`weight` + `UE4M3` scales + `scale2`) in ~28 seconds.
+### 1. Gemma 4 31B Full-Stack & L2-Adaptive Blackwell Kernels (`v0.3.0`)
+- **Native Gemma 4 Hybrid Attention (`50L SWA1024 d=256` + `10L Global d=512 K==V`)**: Full `sm_120a` FlashPrefill and INT8-KV FlashDecode kernels for `d=256` and `d=512` (`k_eq_v` shared `W_k` with K-only partial RoPE + `v_norm`), `per_layer_scale`, `GeGLU` activation, and tied `embed_tokens`/`lm_head`.
+- **L2-Adaptive Head-Grouped FlashPrefill Grid**: Queries `cudaDevAttrL2CacheSize` at launch (`96 MB` on RTX 5090, `32 MB` on RTX 5060 Ti). When global KV fits in L2 it uses causal wave-balanced `grid(n_head_kv, n_q_tiles)`; when KV exceeds L2 it automatically switches to head-grouped `grid(n_q_tiles, n_head_kv)` to pin one KV head per SM wave (**`+8.0%` at `32K` on RTX 5090**, hitting **`10,026 tok/s`** at `4K` and **`4,899 tok/s`** at `32K`).
+- **`STS.128 + LDS.64 + LDSM.x4` Blackwell Decode**: Coalesced shared-memory dequantization across `NVFP4`, `VTQ`, and `FITQ` decode GEMVs.
+- **Native Gemma 4 Thinking, Tool Calling & 27L Vision**: Exact `<|think|>` reasoning extraction (`0%` leak in SSE/non-streaming), `<|call:fn{...}<call|>` / `<|response:` multi-turn OpenAI/MCP tool calling, and native 27-layer `gemma4_vision` encoder (`F16`, `MXFP8`, or `NVFP4`) with automatic `FULL-VRAM` / `RAM-STREAM` tiering.
+
+### 2. Pure QAT `NVFP4` & Hardware-Adaptive W4A4 Prefill
+- **Bit-Exact `NVFP4` (`4.50 bpw`, `NVFP4-SP`)**: Lossless copy of NVIDIA ModelOpt / Meta QAT `NVFP4` weights (`weight` + `UE4M3` scales + `scale2`).
 - **Live Per-SKU Micro-Autotuner**: Queries `(SM count, L2, max SMEM)` and runs a one-time ~3 ms autotune on Layer 0 comparing **Compact 2-CTA/SM** (`128×128` 1-Term / `64×128` 2-Term) vs **Large 1-CTA/SM 3-Stage Ring** (`128×256` 1-Term / `128×128` 2-Term, 512t).
-- **Memory & Fusion Pipeline**: L1 B-Cache (`cp.async.ca`) + L1-Bypass A (`cp.async.cg`), transposed 16B-coalesced `a_scales`, 1-pass `48 KiB` SMEM `SwiGLU+Quant`, and full-rate `f16_f16` FlashPrefill.
-  - **`BXD_W4A4_MODE=1` (Default Zero-KLD)**: 2-Term Residual NVFP4 Attention (`cos=0.999963`) + 1-Term NVFP4 MLP.
-  - **`BXD_W4A4_MODE=2` (All 1-Term)**: Peak prefill throughput — **`16,610 tok/s`** (`2K`), **`15,843 tok/s`** (`4K`), **`10,142 tok/s`** (`64K`) on RTX 5090.
+- **Memory & Fusion Pipeline**: L1 B-Cache (`cp.async.ca`) + L1-Bypass A (`cp.async.cg`), transposed 16B-coalesced `a_scales`, 1-pass `48 KiB` SMEM `SwiGLU/GeGLU+Quant`, and full-rate `f16_f16` FlashPrefill.
+  - **`BXD_W4A4_MODE=1` (Default Zero-KLD)**: 2-Term Residual NVFP4 Attention + 1-Term NVFP4 MLP.
+  - **`BXD_W4A4_MODE=2` (All 1-Term)**: Peak prefill throughput (`16,610 tok/s` Muse `2K`, `10,026 tok/s` Gemma 4 `4K` on RTX 5090).
 
-### 2. Consumer 16 GB & 12 GB Tiers (Windows WDDM Safe)
-- **`Win16G` (`NVFP4+VTQ`, `3.85 bpw`, `12.48 GiB`)**: Pairs bit-exact `NVFP4` Attention & `lm_head` with `VTQ_T3P5` FFN (`18.93 dB` SQNR) for `0%` offload on 16 GB Windows cards.
-- **`Win12G` / `Win12G-DFlash` (`3.22` / `2.94 bpw`)**: Packs Attention/FFN in `VTQ_T3`/`VTQ_T2P5` and `lm_head` in `VTQ_T3P5` (`NVFP4` `embed_tokens` in Host RAM) using native `sm_120a` Tensor Cores (`185T` MXFP8 strip prefill + FP16-accum `m16n8k16` decode) — up to **`295.3 tok/s`** lossless.
+### 3. `DFlash` / `DFlash-2` Speculative Decoding & `v0.3.0` Engine Upgrades
+- **CUDA Graph SpecTree (`B=16`) & Strict Lossless Default (`relax=0.0`)**: Batch-invariant verification (`spec_mm=0/16`), Byte-Trie JSON Schema grammar, and automatic domain routing (`--reasoning-effort auto`).
+- **All-SWA DFlash Tail-Only Prefill Ingest (`TAIL`, `v0.3.0`)**: When all drafter layers are SWA (e.g., Muse-Glimmer `DFlash-2`), skips tap extraction and drafter ingest for prompt prefixes strictly before `prompt_len - swa_ring_cap` (`+12–28%` long-context prefill) while tracking `min_valid_pos` for exact prefix-cache rollback safety.
+- **Zero-Offload Buffer Sharing (`SHARE`, `v0.3.0`)**: Aliases `d_ffn_accum` onto `d_proj_tmp` whenever CPU/DMA offload is `0%`, saving **`84–104 MiB`** at `max_batch=4096`.
+- **CUDA 12/13 Runtime ABI Guard & Serving Ergonomics (`v0.3.0`)**: CMake pins `CUDA::cudart_static` to the active toolkit's canonical `libcudart_static.a`, GPU probing uses ABI-immune `cudaDeviceGetAttribute` (preventing false Unified Memory classification on mixed CUDA 12/13 hosts), Vision 4K transient pixel/scratch buffers are staggered (`-45–96 MiB` peak), startup logs report the resolved `max_batch`, and OpenAI/Playground default `max_tokens` is raised to **`4096`** (`BXD_DEFAULT_MAX_TOKENS`).
 
-### 3. `DFlash-2` Speculative Decoding, Tool Calling & Serving
-- **CUDA Graph SpecTree (`B=16`)**: Batch-invariant verification (`spec_mm=0/16`) and zero-barrier `k_flash_tree_attention_d128`.
-- **Strict Lossless Default (`relax=0.0`)**: Automatic domain router (`--reasoning-effort auto`), optional adaptive relax (`--relax 0.30 --relax-prose 0.10`), and Byte-Trie JSON Schema grammar.
-- **Full OpenAI / MCP Serving**: Tool calling (`tools`, `tool_choice`, `tool_calls`, `role: "tool"`, SSE streaming) for both Muse-Glimmer (`<atem:function_calls>`) and universal Dense models (Hermes/Qwen `<tool_call>`), `0%`-leak multi-segment & `<think>...</think>` reasoning separation, and full samplers (`top_p`, `top_k`, `min_p`, penalties).
-
-### 4. Universal Dense GGUF & DGX Spark (`sm_121a`) Support (`v0.2.0`)
-- **All 28 Standard GGML Quant Formats**: Direct Blackwell GPU execution (`k_ggml_gemv_sm120` decode + cuBLAS FP16-strip Tensor Core prefill) and CPU reference support for `F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q8_1`, `Q1_0`, `Q2_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`, `TQ1_0`, and `TQ2_0` — including heterogeneous mixed-quant GGUFs (`Q4_K_M`, `Q5_K_M`, `Q3_K_M`, dynamic mixes) with zero overhead on specialized `NVFP4`/`VTQ`/`MXFP` fast paths.
-- **Universal Dense Transformer Architectures**: Native GGUF loading for `Muse-Glimmer`, `Gemma 2/3/4`, `Llama 3/3.1/3.2/3.3/4`, `Qwen 2/2.5/3`, `Mistral`/`Ministral`/`Devstral`/`Codestral`, `Phi-3/4` (fused `attn_qkv` & fused `ffn_up`), `DeepSeek-R1-Distill`, and `EXAONE`, supporting `Linear` / `Llama-3` / `YaRN` RoPE scaling (`rope_freqs.weight` & metadata) and arbitrary `head_dim <= 512`. *(Dense-only: MoE, recurrent/SSM, and parallel-attention architectures without `ffn_norm` such as Cohere/Command-R are intentionally out of scope.)*
-- **NVIDIA DGX Spark (`GB10`, `sm_121a` ARM64)**: Native Linux `aarch64` build & release binary (`bxd-linux-aarch64-sm121a`), unified-memory planner (`dgx-spark-128g` with reclaimable page-cache sizing and 2 GiB OS headroom), and 256-elem K/I-quant alignment.
+### 4. Universal Dense GGUF & DGX Spark (`sm_121a`) Support
+- **All 28 Standard GGML Quant Formats**: Direct Blackwell GPU execution (`k_ggml_gemv_sm120` decode + cuBLAS FP16-strip Tensor Core prefill) and CPU reference support across `F32`, `F16`, `BF16`, `Q4_0`–`Q8_K`, `IQ1_S`–`IQ4_XS`, `TQ1_0/2_0`, including mixed-quant GGUFs (`Q4_K_M`, `Q5_K_M`, `Q3_K_M`).
+- **Universal Dense Transformer Architectures**: Native GGUF loading for `Muse-Glimmer`, `Gemma 2/3/4`, `Llama 3/3.1/3.2/3.3/4`, `Qwen 2/2.5/3`, `Mistral`/`Ministral`/`Devstral`/`Codestral`, `Phi-3/4` (fused `attn_qkv`/`ffn_up`), `DeepSeek-R1-Distill`, and `EXAONE` (`Linear`/`Llama-3`/`YaRN` RoPE, `head_dim <= 512`).
+- **NVIDIA DGX Spark (`GB10`, `sm_121a` ARM64)**: Native Linux `aarch64` release binary (`bxd-linux-aarch64-sm121a`) and `dgx-spark-128g` unified-memory planner.
 
 ---
 
-## VRAM Ledger & Max INT8 KV Capacity (`0%` Offload)
+## Gemma 4 31B Dense Benchmarks (`v0.3.0`)
+
+### 1. Gemma 4 31B VRAM Ledger & Max INT8 KV Capacity (`0%` Offload)
+
+Gemma 4 31B (`50` Local SWA `win=1024, d=256` + `10` Global `d=512, K==V`) quantizes KV to symmetric **`INT8`**:
+- **Target 31B INT8 KV**: **`636.5 MiB`** fixed SWA + **`41.25 MiB / 1K tokens`** (`4K=802 MiB`, `16K=1.27 GiB`, `32K=1.91 GiB`, `64K=3.20 GiB`, `128K=5.78 GiB`, `256K=10.93 GiB` — saving **`209.1 GiB`** vs naive `220.0 GiB` FP16 KV at `256K`).
+- **Gemma 4 DFlash Drafter (5L, `B=16`)**: `NVFP4` (`825 MiB` file → `1,013 MiB` @ `16K`, `1,045 MiB` @ `32K`, `1,240 MiB` @ `128K`) or `VTQ_T3` (`573 MiB` file → `761 MiB` @ `16K`, `+2.03 MiB / 1K`).
+- **27L Vision Tower (`gemma4-vision-f16.gguf`, `1.07 GiB`)**: `FULL-VRAM` on 32 GB (`1,098 MiB`) or `RAM-STREAM` on 16 GB (`153 MiB` VRAM total).
+
+| GPU / OS Preset | Weight Recipe | Base VRAM (`ctx=4K`) | Max Context (`+ DFlash`, `0%` Offload) | Max Context (`Pure AR`, `0%` Offload) |
+| :--- | :--- | ---: | :--- | :--- |
+| **RTX 5090 32GB** *(Linux / Win)* | Pure `NVFP4` (`4.50 bpw`, `16.10G`) | **`18.09G`** *(DF NVFP4)* / `17.13G` *(AR)* | **`128K`** (`23.3G`) – **`256K`** (`28.7G`, `MB=1024` rec.) | **`256K`** (`27.28 / 30.41G`, needle PASS!) |
+| **DGX Spark 128GB** *(ARM64)* | Pure `NVFP4` (`4.50 bpw`, `16.10G`) | **`18.83G`** *(DF NVFP4)* / `17.86G` *(AR)* | **`256K`** (`29.48 / 116G`, +Vision Full-VRAM) | **`256K`** (`28.02 / 116G`) |
+| **16 GB (Win WDDM)** | `Win16G-DFlash` (`3.34 bpw`, `11.95G`) | **`13.71G`** *(DF `T3`)* / `13.95G` *(DF `NVFP4`)* | **`16K`** *(DF `T3`)* · **`8K`** *(DF `NVFP4`)* | **`32K`** (`14.12 / 14.22G`) |
+| **16 GB (Linux)** | `Win16G-DFlash` (`3.34 bpw`, `11.95G`) | **`13.71G`** *(DF `T3`)* / `13.95G` *(DF `NVFP4`)* | **`32K`** *(DF `T3`)* · **`24K`** *(DF `NVFP4`)* | **`48K`** (`14.76 / 14.98G`, 32K needle PASS!) |
+| **16 GB (Linux / Win)** *(Long-Ctx)* | `Win12G-DFlash` (`2.87 bpw`, `10.24G`) | **`12.00G`** *(DF `T3`)* / `12.25G` *(DF `NVFP4`)* | **`64K`** Linux *(DF `NVFP4`)* · **`48K`** Win *(DF `T3`)* | **`64K`** Win / **`80K`** Linux |
+| **12 GB (Win / Linux)** | `Win12G-DFlash` (`2.87 bpw`, `10.24G`) | `10.46G` *(Hybrid)* | 3-Way Hybrid (`75–85%` VRAM FFN + PCIe/AVX2) | 3-Way Hybrid (`86–96%` VRAM FFN) |
+
+### 2. RTX 5090 32GB — Gemma 4 31B Pure `NVFP4` (`16.10 GiB` + `DFlash NVFP4` + `27L Vision Full-VRAM`)
+
+Measured on **`1× NVIDIA GeForce RTX 5090 32GB`** (`170 SMs`, `575 W`, `1,534 GB/s` GDDR7, `T=0.0`, `--no-relax`, Best-of-3, `lossless=yes`, `0%` offload, `max_batch=4096`).
+
+<p align="center">
+  <img src="docs/bench_v0.3.0_gemma4_rtx5090_en.png" alt="BlackwellXceed-Dense v0.3.0 Gemma 4 31B RTX 5090 32GB Benchmark" width="760" />
+</p>
+
+- **Pure Prefill (`L2-Adaptive FlashPrefill`, Best-of-3)**:
+  - **`MODE=2` (All 1-Term Peak)**: `4K` **`10,026.2`** · `16K` **`7,068.3`** · `32K` **`4,899.2 tok/s`**
+  - **`MODE=1` (Default Zero-KLD)**: `4K` **`8,718.9`** · `16K` **`6,431.4`** · `32K` **`4,590.9 tok/s`**
+- **Long-Context Needles (`0%` Offload)**: `128K` (+DFlash `NVFP4`, `23.3 GiB`) `104,940 tok` @ **`1,844.1 tok/s` PASS** · `256K` (Pure AR, `27.3 GiB`) `204,489 tok` @ **`1,008.3 tok/s` PASS**.
+- **27L Vision `FULL-VRAM` (`1.07 GiB`, `free_after=7.15 GiB`) + DFlash**: `640×480` → `266 soft tok` in **`105.4 ms`**, **`258.17 tok/s`** (`E[τ]=4.56`, `lossless=yes`).
+- **Live `bxd serve` 5/5 OpenAI API E2E PASS**: Thinking `490.5 tok/s` (`0%` leak), 2-turn native Tool Calling, Vision Full-VRAM, Grammar JSON Schema, `default_max_tokens=4096`.
+
+| Domain (`sparkDash` EN + `sparkDash-KO`, `T=0.0`, `--no-relax`) | **Lossless DFlash `NVFP4`** (`E[τ]`) | Pure AR (`M=1`) | Speedup vs AR |
+| :--- | ---: | ---: | ---: |
+| **`sparkDash` EN — `structured_c1`** | **`776.32 tok/s`** (`13.42`) | `79.90 tok/s` | **9.7×** |
+| **`sparkDash` EN — `code_c1`** | **`545.17 tok/s`** (`9.44`) | `78.48 tok/s` | **6.9×** |
+| **`sparkDash` EN — `json_c1` (Free)** | **`378.20 tok/s`** (`6.54`) | `79.06 tok/s` | **4.8×** |
+| **`sparkDash` EN — `json_guided_c1`** *(Schema, lossless)* | **`324.42 tok/s`** (`6.22`) | `74.30 tok/s` | **4.4×** |
+| **`sparkDash` EN — `prose_c1`** | **`229.30 tok/s`** (`3.70`) | `79.65 tok/s` | **2.9×** |
+| **`sparkDash-KO` — `structured_c1`** | **`771.24 tok/s`** (`13.42`) | `79.24 tok/s` | **9.7×** |
+| **`sparkDash-KO` — `code_c1`** | **`576.35 tok/s`** (`10.20`) | `77.40 tok/s` | **7.4×** |
+| **`sparkDash-KO` — `json_c1` (Free)** | **`402.41 tok/s`** (`7.08`) | `77.45 tok/s` | **5.2×** |
+| **`sparkDash-KO` — `json_guided_c1`** *(Schema, lossless)* | **`368.86 tok/s`** (`7.50`) | `73.32 tok/s` | **5.0×** |
+| **`sparkDash-KO` — `prose_c1`** | **`150.09 tok/s`** (`2.52`) | `79.06 tok/s` | **1.9×** |
+
+### 3. RTX 5060 Ti 16GB — Gemma 4 31B `Win16G-DFlash` (`11.95 GiB`) & `Win12G-DFlash` (`10.24 GiB`)
+
+Measured on **`1× NVIDIA GeForce RTX 5060 Ti 16GB`** (`36 SMs`, `180 W`, `448 GB/s` GDDR7, `T=0.0`, `--no-relax`, Best-of-3, `lossless=yes`, `0%` offload).
+
+<p align="center">
+  <img src="docs/bench_v0.3.0_gemma4_rtx5060ti_en.png" alt="BlackwellXceed-Dense v0.3.0 Gemma 4 31B RTX 5060 Ti 16GB Benchmark" width="760" />
+</p>
+
+- **Pure Prefill (`Win16G-DFlash`, MXFP8 185T Strip, Best-of-3)**: `4K` **`1,134.8`** · `16K` **`875.5`** · `32K` **`678.4 tok/s`**.
+- **Long-Context Needles (`0%` Offload)**: `16K` (+DF `NVFP4`) **`811.3 tok/s` PASS** · `24K` (+DF `VTQ_T3`) **`685.9 tok/s` PASS** · `32K` (Pure AR) **`733.4 tok/s` PASS**.
+- **27L Vision `RAM-STREAM` (`153 MiB` VRAM, `free_after=254.7 MiB`) + DFlash**: `640×480` → `266 soft tok` in **`225.0 ms`**, **`93.72 tok/s`** (`E[τ]=4.57`, `lossless=yes`), live `bxd serve` 5/5 E2E PASS (`15.66 GiB` peak).
+- **`Win12G-DFlash` (`2.87 bpw`, `10.24 GiB` + DF `VTQ_T3` `573 MiB`)**: EN `structured` **`228.37`** (`E[τ]=11.59`) · `code` **`168.08`** (`8.23`) · `prose` **`78.75 tok/s`** (`3.54`, `lossless=yes`).
+
+| Domain (`sparkDash` EN + `sparkDash-KO`, `T=0.0`, `--no-relax`) | **`Win16G-DFlash` + DF `NVFP4`** (`E[τ]`) | Pure AR (`M=1`) | Speedup vs AR |
+| :--- | ---: | ---: | ---: |
+| **`sparkDash` EN — `structured_c1`** | **`249.41 tok/s`** (`13.42`) | `26.79 tok/s` | **9.3×** |
+| **`sparkDash` EN — `code_c1`** | **`170.61 tok/s`** (`8.79`) | `26.62 tok/s` | **6.4×** |
+| **`sparkDash` EN — `json_c1` (Free)** | **`116.46 tok/s`** (`6.22`) | `26.58 tok/s` | **4.4×** |
+| **`sparkDash` EN — `json_guided_c1`** *(Schema, lossless)* | **`124.32 tok/s`** (`6.89`) | `26.16 tok/s` | **4.8×** |
+| **`sparkDash` EN — `prose_c1`** | **`72.57 tok/s`** (`3.49`) | `26.63 tok/s` | **2.7×** |
+| **`sparkDash-KO` — `structured_c1`** | **`261.04 tok/s`** (`14.17`) | `26.56 tok/s` | **9.8×** |
+| **`sparkDash-KO` — `code_c1`** | **`188.17 tok/s`** (`10.20`) | `26.44 tok/s` | **7.1×** |
+| **`sparkDash-KO` — `json_c1` (Free)** | **`127.53 tok/s`** (`6.89`) | `26.44 tok/s` | **4.8×** |
+| **`sparkDash-KO` — `json_guided_c1`** *(Schema, lossless)* | **`128.67 tok/s`** (`7.29`) | `26.03 tok/s` | **4.9×** |
+| **`sparkDash-KO` — `prose_c1`** | **`51.77 tok/s`** (`2.50`) | `26.53 tok/s` | **2.0×** |
+
+---
+
+## Muse-Glimmer-1.5-30B VRAM Ledger & Benchmarks
+
+### 1. Muse-Glimmer-1.5-30B VRAM Ledger & Max INT8 KV Capacity (`0%` Offload)
 
 `bxd` keeps `embed_tokens` (`0.70 GiB`) in Host RAM (`0.00 GiB` VRAM, `O(1)` lookup) and quantizes target KV (`39` SWA `win=2048` + `13` Global layers) to symmetric **`INT8`**:
 
@@ -187,17 +283,13 @@ BXD_W4A4_MODE=2 "$BXD" run \
 
 > *Budgets verified via `bxd plan` (`rtx5090-32g`: `30.41 GiB`; `16g` Win/Linux: `14.22 / 14.98 GiB`; `12g` Win/Linux: `10.46 / 11.08 GiB`). For `256K–512K` or co-residency, cap activation workspace with `BXD_MAX_BATCH=1024` (or `512`).*
 
----
-
-## RTX 5090 32GB Benchmarks (Pure `NVFP4`)
+### 2. RTX 5090 32GB Benchmarks (Muse-Glimmer Pure `NVFP4`)
 
 Measured on **`1× NVIDIA GeForce RTX 5090 32GB`** (`170 SMs`, `600 W`, `1,534 GB/s` GDDR7, `T=0.0`, Best-of-3 excl. warmup, `sparkDash` EN + `sparkDash-KO`).
 
 <p align="center">
-  <img src="docs/bench_v0.1.0_rtx5090_en.png" alt="BlackwellXceed-Dense v0.1.0 RTX 5090 32GB Benchmark" width="760" />
+  <img src="docs/bench_v0.1.0_rtx5090_en.png" alt="BlackwellXceed-Dense RTX 5090 32GB Muse-Glimmer Benchmark" width="760" />
 </p>
-
-### 1. Pure Prefill (`2K – 64K`, Hardware-Adaptive Auto W4A4)
 
 | Context Length | `bxd` `MODE=1` *(Default Zero-KLD)* | `bxd` `MODE=2` *(All 1-Term)* |
 | ---: | ---: | ---: |
@@ -207,8 +299,6 @@ Measured on **`1× NVIDIA GeForce RTX 5090 32GB`** (`170 SMs`, `600 W`, `1,534 G
 | **`16K`** (`16,384`) | **`12,867.4 tok/s`** | **`14,059.4 tok/s`** |
 | **`32K`** (`32,768`) | **`11,491.7 tok/s`** | **`12,422.7 tok/s`** |
 | **`64K`** (`65,536`) | **`9,501.5 tok/s`** | **`10,141.5 tok/s`** |
-
-### 2. Pure AR & `DFlash-2` Speculative Decode (Pure `NVFP4`, `16.05 GiB` Full-VRAM)
 
 - **Pure AR (`M=1`, `--drafter none`)**: Structured **`93.00`** · Code **`94.36`** · Prose **`92.92 tok/s`**.
 - **50L Vision Encoder (`512×512`, Warm `--reps 3`)**: **`28.34 ms`** (`35.3 img/s`, `rms=0.999831`).
@@ -226,17 +316,13 @@ Measured on **`1× NVIDIA GeForce RTX 5090 32GB`** (`170 SMs`, `600 W`, `1,534 G
 | **`sparkDash-KO` — `json_guided_c1`** *(Schema)* | `to=user` | **`474.61 tok/s`** (`8.50`) | *(100% lossless grammar)* | **5.1×** |
 | **`sparkDash-KO` — `prose_c1`** | `to=self` | **`179.35 tok/s`** (`2.68`) | **`184.16 tok/s`** (`2.83`, `rel=16`) | **1.9× / 2.0×** |
 
----
-
-## RTX 5060 Ti 16GB Benchmarks (16 GB & 12 GB Tiers)
+### 3. RTX 5060 Ti 16GB Benchmarks (Muse-Glimmer 16 GB & 12 GB Tiers)
 
 Measured on **`1× NVIDIA GeForce RTX 5060 Ti 16GB`** (`36 SMs`, `180 W`, `448 GB/s` GDDR7, `T=0.0`, Best-of-3).
 
 <p align="center">
-  <img src="docs/bench_v0.1.0_rtx5060ti_en.png" alt="BlackwellXceed-Dense v0.1.0 RTX 5060 Ti 16GB Benchmark" width="760" />
+  <img src="docs/bench_v0.1.0_rtx5060ti_en.png" alt="BlackwellXceed-Dense RTX 5060 Ti 16GB Muse-Glimmer Benchmark" width="760" />
 </p>
-
-### 1. Pure Prefill (`4K / 16K / 32K`) & Pure AR (`M=1`)
 
 | Preset / Quantization | `4K` Prefill | `16K` Prefill | `32K` Prefill | Pure AR (`M=1`) | 50L Vision (`512×512`) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -244,8 +330,6 @@ Measured on **`1× NVIDIA GeForce RTX 5060 Ti 16GB`** (`36 SMs`, `180 W`, `448 G
 | **Pure `NVFP4` (`MODE=1` Zero-KLD)** | **`3,285.3 tok/s`** | **`2,935.4 tok/s`** | **`2,642.1 tok/s`** | `27.02 tok/s` | **`203.36 ms`** |
 | **`Win16G` (`NVFP4+VTQ`, `3.85 bpw`, `12.48 GiB`)** | **`1,699.0 tok/s`** | **`1,612.3 tok/s`** | **`1,529.6 tok/s`** | **`27.16 tok/s`** | **`203.36 ms`** |
 | **`Win12G` High-Q (`3.22 bpw`, `10.43 GiB`)** | **`1,634.6 tok/s`** | **`1,549.6 tok/s`** | **`1,473.7 tok/s`** | **`33.80 tok/s`** | **`203.36 ms`** |
-
-### 2. `DFlash-2` Speculative Decode — `Win16G` (`13.94 GiB`) & `Win12G-DFlash` (`10.57 GiB`)
 
 | Domain (`T=0.0`, `256 tok`) | `Win16G` Lossless (`E[τ]`) | `Win16G` Relax (`E[τ]`) | `Win12G-DFlash` Lossless (`E[τ]`) | `Win12G-DFlash` Relax (`E[τ]`) |
 | :--- | ---: | ---: | ---: | ---: |
@@ -262,22 +346,19 @@ Measured on **`1× NVIDIA GeForce RTX 5060 Ti 16GB`** (`36 SMs`, `180 W`, `448 G
 
 ---
 
-## Multimodal Vision (50L QAT `MXFP8` + `NVFP4`)
+## Multimodal Vision (Gemma 4 27L & Muse 50L)
 
-`bxd` bundles a zero-dependency C++/CUDA 50-layer Vision Tower (`1.61 GiB`) repacked bit-exact from Meta's QAT `MXFP8` + `NVFP4` checkpoint.
-It uses overflow-proof FP32-accum `d=96` Bidirectional FlashAttention (**`28.34 ms`** on RTX 5090, **`203.36 ms`** on RTX 5060 Ti at `512×512`) and supports `--image` in CLI and OpenAI `image_url` (`data:image/...;base64,...`) with automatic tiering (`--vision-mode auto|vram|hybrid|stream`).
+`bxd` bundles zero-dependency C++/CUDA vision towers for both **Gemma 4 (`27L`, `F16` `1.07 GiB` / `MXFP8` `687 MiB` / `NVFP4` `566 MiB`, variable aspect-ratio grid)** and **Muse-Glimmer (`50L` QAT `MXFP8+NVFP4`, `1.61 GiB`)**, supporting CLI `--image` and OpenAI `image_url` (`data:image/...;base64,...`) with automatic VRAM/RAM tiering (`--vision-mode auto|vram|hybrid|stream`).
 
 ```bash
-# Benchmark 50-layer Vision encoder (Warm Best-of-3)
-"$BXD" vision-check \
-  --mmproj ./out/muse_glimmer_1_5_vision_qat_mxfp8_nvfp4.gguf \
-  --image sample.png --reps 3
+# Benchmark Gemma 4 27L Vision encoder
+"$BXD" vision-check --mmproj ./out/gemma4-vision-f16.gguf --image sample.png --reps 3
 
-# Run Vision + Text with DFlash-2
+# Run Gemma 4 Vision + Text + DFlash
 "$BXD" run \
-  --model ./out/muse_glimmer_1_5_30b_blackwell_nvfp4.gguf \
-  --drafter ./out/muse_glimmer_1_5_30b_dflash2_nvfp4.gguf \
-  --mmproj ./out/muse_glimmer_1_5_vision_qat_mxfp8_nvfp4.gguf \
+  --model ./out/gemma4-31b-nvfp4.gguf \
+  --drafter ./out/gemma4-31b-dflash-nvfp4.gguf \
+  --mmproj ./out/gemma4-vision-f16.gguf \
   --image sample.png --prompt "Describe this image in detail."
 ```
 
@@ -292,6 +373,7 @@ It uses overflow-proof FP32-accum `d=96` Bidirectional FlashAttention (**`28.34 
 | `BXD_W4A4_GM` | positive int *(default: auto)* | Overrides L2-adaptive 2D CTA swizzle group size (`group_m`) |
 | `BXD_W4A4_VERBOSE` | `1` | Prints live per-SKU W4A4 autotuner timings on first prefill |
 | `BXD_MAX_BATCH` | `256`–`4096` *(default: auto)* | Caps prefill activation batch (multiple of 64) to save VRAM on `256K–512K` or co-residency |
+| `BXD_DEFAULT_MAX_TOKENS` | `1`–`1048576` *(default: `4096`)* | Default `max_tokens` for OpenAI `/v1/chat/completions`, `/v1/completions`, and built-in Playground when omitted |
 
 ---
 

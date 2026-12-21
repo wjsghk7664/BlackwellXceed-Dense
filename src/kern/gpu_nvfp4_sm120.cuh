@@ -407,6 +407,8 @@ __global__ void __launch_bounds__(128, 6) k_nvfp4_sp_tc_sm120(
     };
 
     const int shift_t4 = t4 * 8;
+    const int ldm_tok = (NP == 2) ? (((lane >> 4) & 1) * 8 + (lane & 7)) : (lane & 7);
+    const int ldm_k4 = ((lane >> 3) & 1) * 4;
 
     for (int b0 = b_start; b0 < b_end; b0 += kChunkBlks) {
       const int chunk_blks = min(kChunkBlks, b_end - b0);
@@ -463,8 +465,7 @@ __global__ void __launch_bounds__(128, 6) k_nvfp4_sp_tc_sm120(
           const float sc0_f32_lane = ue4m3_to_f32_dev(sc0_cur) * 4.0f;
           const float sc1_f32_lane = ue4m3_to_f32_dev(sc1_cur) * 4.0f;
 
-          const uint32_t* xp0_blk = sm.x_h2[g] + bl * 32;
-          const uint32_t* xp1_blk = (NP == 2) ? (sm.x_h2[8 + g] + bl * 32) : nullptr;
+          const uint32_t* x_ldm_blk = &sm.x_h2[ldm_tok][bl * 32 + ldm_k4];
 
 #pragma unroll
           for (int sb = 0; sb < 4; ++sb) {
@@ -481,28 +482,36 @@ __global__ void __launch_bounds__(128, 6) k_nvfp4_sp_tc_sm120(
             const uint32_t a1 = vx::gpu::cvt_e2m1x2_to_f16x2_u32(static_cast<uint8_t>((q1_lo >> shift_t4) & 0xFFu));
             const uint32_t a3 = vx::gpu::cvt_e2m1x2_to_f16x2_u32(static_cast<uint8_t>((q1_hi >> shift_t4) & 0xFFu));
 
-            const uint32_t b0_0 = xp0_blk[sb * 8 + t4];
-            const uint32_t b0_1 = xp0_blk[sb * 8 + t4 + 4];
-            uint32_t sub0_0 = 0u, sub0_1 = 0u;
-            vx::gpu::mma_m16n8k16_f16_f16(sub0_0, sub0_1, a0, a1, a2, a3, b0_0, b0_1);
-            const float2 f00 = __half22float2(*reinterpret_cast<const __half2*>(&sub0_0));
-            const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&sub0_1));
-            acc0[0] = __fmaf_rn(sc0_f, f00.x, acc0[0]);
-            acc0[1] = __fmaf_rn(sc0_f, f00.y, acc0[1]);
-            acc0[2] = __fmaf_rn(sc1_f, f01.x, acc0[2]);
-            acc0[3] = __fmaf_rn(sc1_f, f01.y, acc0[3]);
-
             if constexpr (NP == 2) {
-              const uint32_t b1_0 = xp1_blk[sb * 8 + t4];
-              const uint32_t b1_1 = xp1_blk[sb * 8 + t4 + 4];
+              uint32_t bf[4];
+              vx::gpu::ldmatrix_m8n8_x4_b16(bf, x_ldm_blk + sb * 8);
+              uint32_t sub0_0 = 0u, sub0_1 = 0u;
               uint32_t sub1_0 = 0u, sub1_1 = 0u;
-              vx::gpu::mma_m16n8k16_f16_f16(sub1_0, sub1_1, a0, a1, a2, a3, b1_0, b1_1);
+              vx::gpu::mma_m16n8k16_f16_f16(sub0_0, sub0_1, a0, a1, a2, a3, bf[0], bf[1]);
+              vx::gpu::mma_m16n8k16_f16_f16(sub1_0, sub1_1, a0, a1, a2, a3, bf[2], bf[3]);
+              const float2 f00 = __half22float2(*reinterpret_cast<const __half2*>(&sub0_0));
+              const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&sub0_1));
+              acc0[0] = __fmaf_rn(sc0_f, f00.x, acc0[0]);
+              acc0[1] = __fmaf_rn(sc0_f, f00.y, acc0[1]);
+              acc0[2] = __fmaf_rn(sc1_f, f01.x, acc0[2]);
+              acc0[3] = __fmaf_rn(sc1_f, f01.y, acc0[3]);
               const float2 f10 = __half22float2(*reinterpret_cast<const __half2*>(&sub1_0));
               const float2 f11 = __half22float2(*reinterpret_cast<const __half2*>(&sub1_1));
               acc1[0] = __fmaf_rn(sc0_f, f10.x, acc1[0]);
               acc1[1] = __fmaf_rn(sc0_f, f10.y, acc1[1]);
               acc1[2] = __fmaf_rn(sc1_f, f11.x, acc1[2]);
               acc1[3] = __fmaf_rn(sc1_f, f11.y, acc1[3]);
+            } else {
+              uint32_t bf[2];
+              vx::gpu::ldmatrix_m8n8_x2_b16(bf, x_ldm_blk + sb * 8);
+              uint32_t sub0_0 = 0u, sub0_1 = 0u;
+              vx::gpu::mma_m16n8k16_f16_f16(sub0_0, sub0_1, a0, a1, a2, a3, bf[0], bf[1]);
+              const float2 f00 = __half22float2(*reinterpret_cast<const __half2*>(&sub0_0));
+              const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&sub0_1));
+              acc0[0] = __fmaf_rn(sc0_f, f00.x, acc0[0]);
+              acc0[1] = __fmaf_rn(sc0_f, f00.y, acc0[1]);
+              acc0[2] = __fmaf_rn(sc1_f, f01.x, acc0[2]);
+              acc0[3] = __fmaf_rn(sc1_f, f01.y, acc0[3]);
             }
           }
           sc0_cur = sc0_nxt; sc1_cur = sc1_nxt;

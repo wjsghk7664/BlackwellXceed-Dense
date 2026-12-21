@@ -2682,6 +2682,23 @@ inline void launch_vtq_qp_tc_sm70_typed(cudaStream_t stream, const uint8_t* d_w_
                                cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_m16_sm70<VTYPE, OutSeg4, true, false>,
                                cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    // Opt into max SMEM carveout (100 KiB on sm_86/sm_89/sm_120) so `k_vtq_qp_tc_sm120` runs at 4 CTAs/SM!
+    (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_sm120<VTYPE, OutSeg4, 1, false, true>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_sm120<VTYPE, OutSeg4, 1, true, true>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_sm120<VTYPE, OutSeg4, 1, false, false>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_sm120<VTYPE, OutSeg4, 1, true, false>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_sm120<VTYPE, OutSeg4, 2, false, true>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_sm120<VTYPE, OutSeg4, 2, true, true>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_sm120<VTYPE, OutSeg4, 2, false, false>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_sm120<VTYPE, OutSeg4, 2, true, false>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     attrs_init = true;
   }
 
@@ -2718,7 +2735,8 @@ inline void launch_vtq_qp_tc_sm70_typed(cudaStream_t stream, const uint8_t* d_w_
     }
     if (mn == 1) {
       // Dedicated power-cool FP16x2->FP32 `M=1` kernel (`750-790 GB/s`, ZERO 300W Tensor Core throttle!):
-      int S1 = S;
+      // Start `S1` from 1 (not `S` computed for `n_tiles_64`) so `n_tiles_32` avoids unnecessary Split-K atomic overhead!
+      int S1 = 1;
       if (nb_split >= 2 && n_tiles_32 < 4 * sms) {
         const auto sc = get_volta_splitk_scratch();
         if (sc.d_ws && sc.d_cnt && N <= sc.max_rows) {
@@ -2748,7 +2766,7 @@ inline void launch_vtq_qp_tc_sm70_typed(cudaStream_t stream, const uint8_t* d_w_
         }
       }
     } else if (current_device_cc_major() >= 8) {
-      // Native Ampere / Ada / Hopper / Blackwell `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32`:
+      // Native Ampere / Ada / Hopper / Blackwell FP16-accum Tensor Core (`m16n8k16.f16`) for VTQ M=2..16:
       if (mn <= 8) {
         if (S <= 1) {
           if (aligned8) {
@@ -3256,6 +3274,30 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
     }
   }
   if (is_sp && (M == 1 || cc_maj >= 8)) {
+    static bool nvfp4_attrs_init = false;
+    if (!nvfp4_attrs_init) {
+      (void)cudaFuncSetAttribute(nvfp4_gpu::k_nvfp4_sp_m1_sm120<OutSeg4, false, true>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+      (void)cudaFuncSetAttribute(nvfp4_gpu::k_nvfp4_sp_m1_sm120<OutSeg4, true, true>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+      (void)cudaFuncSetAttribute(nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 1, false, true>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 1, true, true>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 1, false, false>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 1, true, false>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 2, false, true>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 2, true, true>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 2, false, false>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 2, true, false>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      nvfp4_attrs_init = true;
+    }
     const int sms = current_device_sms();
     const int n_tiles_64 = (N + 63) / 64;
     const int n_tiles_32 = (N + 31) / 32;

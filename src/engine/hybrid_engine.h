@@ -58,6 +58,7 @@ struct EngineStats {
   double decode_ms = 0.0;
   int pf_pinned_layers = 0;
   int unpacked_i8_layers = 0;
+  int max_batch = 512;
   double last_step_cpu_ms = 0.0;
   double last_step_xwait_ms = 0.0;
 };
@@ -123,7 +124,10 @@ class HybridDenseEngine {
   void commit_tree_path(std::span<const int32_t> accepted_nodes);
 
   // Configures 0-indexed target layer exit taps (e.g. `{1, 12, 23, 35, 46, 57}` for Gemma 4 31B DFlash).
-  void configure_target_taps(std::span<const int32_t> layer_ids, PrefillTapCallback on_prefill_chunk = {});
+  // When `min_prefill_tap_pos > 0`, prefill chunks strictly before `min_prefill_tap_pos` skip tap packing & sync.
+  void configure_target_taps(std::span<const int32_t> layer_ids,
+                             PrefillTapCallback on_prefill_chunk = {},
+                             int min_prefill_tap_pos = 0);
 
   // Device pointer to `[M, num_taps * n_embd]` BF16 (`uint16_t`) concatenated hidden states from the last step.
   const uint16_t* tap_buffer_bf16() const;

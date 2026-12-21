@@ -1656,7 +1656,11 @@ struct VisionEncoder::Impl {
         is_gemma4 ? (2 * spec.n_ff) : spec.n_ff,
         spec.out_hidden_size,
         spec.text_hidden_size}));
-    chunk_cap = (free_now > (768ull * 1024 * 1024)) ? 2048 : ((free_now > (320ull * 1024 * 1024)) ? 1024 : 512);
+    chunk_cap = (free_now > (768ull * 1024 * 1024))
+                    ? 2048
+                    : ((free_now > (320ull * 1024 * 1024))
+                           ? 1024
+                           : ((free_now > (192ull * 1024 * 1024)) ? 512 : 256));
     const size_t geglu_scratch_b = is_gemma4 ? (static_cast<size_t>(chunk_cap) * spec.n_ff * sizeof(float)) : 0ull;
     const size_t chunk_scratch_b =
         static_cast<size_t>(chunk_cap) * max_k_chunk * sizeof(__half) +
@@ -1966,7 +1970,6 @@ struct VisionEncoder::Impl {
     VXD_VIS_CK(cudaMalloc(&b.d_pixels, prep.pixel_values.size() * sizeof(float)));
     VXD_VIS_CK(cudaMalloc(&b.d_pixels_f16, prep.pixel_values.size() * sizeof(__half)));
     VXD_VIS_CK(cudaMalloc(&b.d_hidden, static_cast<size_t>(N) * D * sizeof(float)));
-    VXD_VIS_CK(cudaMalloc(&b.d_work, static_cast<size_t>(N) * D * sizeof(float)));
     VXD_VIS_CK(cudaMalloc(&b.d_pos_x, geo.pos_x.size() * sizeof(int32_t)));
     VXD_VIS_CK(cudaMalloc(&b.d_pos_y, geo.pos_y.size() * sizeof(int32_t)));
     VXD_VIS_CK(cudaMalloc(&b.d_rope_cos, geo.rope_cos.size() * sizeof(float)));
@@ -2002,10 +2005,11 @@ struct VisionEncoder::Impl {
           b.d_hidden, d_pos_embd, b.d_pos_x, b.d_pos_y, N, D, spec.position_embedding_size);
     }
 
-    // Free pixel buffers before allocating Q/K/V
+    // Free pixel buffers before allocating `d_work` + Q/K/V
     VXD_VIS_CK(cudaStreamSynchronize(compute_stream));
     (void)cudaFree(b.d_pixels);     b.d_pixels = nullptr;
     (void)cudaFree(b.d_pixels_f16); b.d_pixels_f16 = nullptr;
+    VXD_VIS_CK(cudaMalloc(&b.d_work, static_cast<size_t>(N) * D * sizeof(float)));
     VXD_VIS_CK(cudaMalloc(&b.d_q, static_cast<size_t>(N) * D * sizeof(__half)));
     VXD_VIS_CK(cudaMalloc(&b.d_k, static_cast<size_t>(N) * D * sizeof(__half)));
     VXD_VIS_CK(cudaMalloc(&b.d_v, static_cast<size_t>(N) * D * sizeof(__half)));
@@ -2224,7 +2228,6 @@ struct VisionEncoder::Impl {
 
     VXD_VIS_CK(cudaMalloc(&b.d_pixels, prep.pixel_values.size() * sizeof(float)));
     VXD_VIS_CK(cudaMalloc(&b.d_pixels_f16, prep.pixel_values.size() * sizeof(__half)));
-    VXD_VIS_CK(cudaMalloc(&b.d_hidden, static_cast<size_t>(N) * D * sizeof(float)));
     VXD_VIS_CK(cudaMalloc(&b.d_work, static_cast<size_t>(N) * D * sizeof(float)));
     VXD_VIS_CK(cudaMalloc(&b.d_interp_idx, geo.interp_indices.size() * sizeof(int32_t)));
     VXD_VIS_CK(cudaMalloc(&b.d_interp_w, geo.interp_weights.size() * sizeof(float)));
@@ -2273,10 +2276,11 @@ struct VisionEncoder::Impl {
           b.d_work, d_pos_embd, b.d_interp_idx, b.d_interp_w, N, D);
     }
 
-    // Free pixel buffers before allocating Q/K/V (~115 MiB peak transient VRAM reduction on 4K images).
+    // Free pixel buffers BEFORE allocating `d_hidden` + Q/K/V (~115 MiB + ~96 MiB peak transient reduction on 4K images).
     VXD_VIS_CK(cudaStreamSynchronize(compute_stream));
     (void)cudaFree(b.d_pixels);     b.d_pixels = nullptr;
     (void)cudaFree(b.d_pixels_f16); b.d_pixels_f16 = nullptr;
+    VXD_VIS_CK(cudaMalloc(&b.d_hidden, static_cast<size_t>(N) * D * sizeof(float)));
     VXD_VIS_CK(cudaMalloc(&b.d_q, static_cast<size_t>(N) * D * sizeof(__half)));
     VXD_VIS_CK(cudaMalloc(&b.d_k, static_cast<size_t>(N) * D * sizeof(__half)));
     VXD_VIS_CK(cudaMalloc(&b.d_v, static_cast<size_t>(N) * D * sizeof(__half)));
