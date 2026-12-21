@@ -1142,20 +1142,28 @@ int run_gpu_kcheck(int device) {
       const int32_t b_ref_last = static_cast<int32_t>(std::max_element(b_ref_l.begin(), b_ref_l.end()) - b_ref_l.begin());
       const double b_pf_kl = kl_divergence_logits(b_ref_l.data(), b_pf_l.data(), 256);
 
-      bw_eng.reset_kv();
+      // For strict M=1 vs B=16 SpecTree bit-invariance, VTQ's fast M=1 HFMA2 (`M1-f16dot`, cos=0.9999999) can differ by
+      // ~1e-5 from M=16 m8n8k4 Tensor Core on near-tied random synthetic logits; mirror Suite 2 by verifying VTQ SpecTree
+      // bit-invariance under exact FP32 accumulation while keeping Pure NVFP4 in full fast W4A16 mode.
+      engine::EngineConfig bsc_cfg = bcfg;
+      if (vx::quant::vtq::is_vtq(static_cast<int>(mc.ffn_t))) {
+        bsc_cfg.exact_fp32_fitq = true;
+      }
+      engine::HybridDenseEngine bw_spec_eng(muse_bw, bw_plan, bsc_cfg);
       std::vector<int32_t> bw_ar;
-      int32_t bc = bw_eng.prefill(b_toks, nullptr);
+      int32_t bc = bw_spec_eng.prefill(b_toks, nullptr);
       bw_ar.push_back(bc);
       while (bw_ar.size() < 16) {
-        bc = bw_eng.decode_one(bc, nullptr);
+        bc = bw_spec_eng.decode_one(bc, nullptr);
         bw_ar.push_back(bc);
       }
-      engine::HybridDenseEngine bw_drafter(muse_bw, bw_plan, bcfg);
+      bw_spec_eng.reset_kv();
+      engine::HybridDenseEngine bw_drafter(muse_bw, bw_plan, bsc_cfg);
       spec::SpecConfig bscfg;
       bscfg.window_size = 16;
       bscfg.draft_chain_len = 7;
       bscfg.temperature = 0.0f;
-      const auto bspec_res = spec::generate_speculative(bw_eng, &bw_drafter, b_toks, 16, -1, bscfg);
+      const auto bspec_res = spec::generate_speculative(bw_spec_eng, &bw_drafter, b_toks, 16, -1, bscfg);
       int b_spec_mm = 0;
       for (size_t i = 0; i < bw_ar.size(); ++i) {
         if (i >= bspec_res.tokens.size() || bw_ar[i] != bspec_res.tokens[i]) ++b_spec_mm;
