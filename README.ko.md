@@ -35,6 +35,21 @@
 | **Muse 30B — 16 GB 무검열** *(Win WDDM)* | **`Win16G` 무검열** (`NVFP4+VTQ`) | [`karwin7664/BX-Muse-Glimmer-1.5-30B-Uncensored-Win16G-NVFP4-VTQ`](https://huggingface.co/karwin7664/BX-Muse-Glimmer-1.5-30B-Uncensored-Win16G-NVFP4-VTQ) | **`12.50 GiB`** | [`OpenUncensored`](https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored)([`melkorvp`](https://huggingface.co/melkorvp/Muse-Glimmer-1.5-30B-Uncensored-NVFP4)) · `o_proj 1.00%` + DF2 + 50L 비전 |
 | **Muse 30B — 12 GB 무검열** *(Win WDDM / Linux)* | **`Win12G` 무검열** | [`karwin7664/BX-Muse-Glimmer-1.5-30B-Uncensored-Win12G-NVFP4-VTQ`](https://huggingface.co/karwin7664/BX-Muse-Glimmer-1.5-30B-Uncensored-Win12G-NVFP4-VTQ) | **`10.44` / `9.54 GiB`** | 동일 무검열 베이스(`KL=0.017`, MMLU `87.7%`) · DF2 `VTQ_T3` 포함 *(5090: `melkorvp --preset nvfp4`)* |
 
+### 멀티 모델 Dense `NVFP4` & `NVFP4+VTQ` 스위트 (공식 원본 & 비검열)
+
+아래 모든 저장소에 Blackwell 네이티브 **`NVFP4` `DFlash` / `Companion`** 투기 드래프터와 `SHA256SUMS.txt`가 번들되어 있습니다. `Llama-3.3-70B` 변환본에는 `tools/blackwell/convert_hf_dense_blackwell.py`의 **Constant-RMS Norm Absorption**이 적용되어 `37.48×` 프리놈 아웃라이어를 양자화 전 FP32 수학적 동치로 흡수했으며(사전 양자화 ModelOpt NVFP4 복사는 자동 우회), **단일 32 GB RTX 5090에서 70.6B `Win32G-NVFP4-VTQ` (`27.95 GiB`, `--preset nvfp4 --ffn-type VTQ_T3`) + `Llama-3.2-1B` (`671 MiB`) 100% 풀-VRAM 실행**을 지원합니다.
+
+| 모델군 | 변형 | 허깅페이스 저장소 | 양자화 티어 및 번들 드래프터 | 대상 Blackwell GPU 티어 |
+| :--- | :--- | :--- | :--- | :--- |
+| **Gemma 4 12B** | 공식 원본 | [`karwin7664/BX-Gemma-4-12B-it-NVFP4`](https://huggingface.co/karwin7664/BX-Gemma-4-12B-it-NVFP4) | 순수 `NVFP4` **`6.25 GiB`** + `DFlash NVFP4` `390 MiB` | **1× RTX 5070 12GB / 5060 Ti 16GB / 5080 / 5090** (100% 풀-VRAM + DFlash) |
+| **Gemma 4 12B** | 비검열 (Heretic) | [`karwin7664/BX-Gemma-4-12B-it-Uncensored-NVFP4`](https://huggingface.co/karwin7664/BX-Gemma-4-12B-it-Uncensored-NVFP4) | 순수 `NVFP4` **`6.25 GiB`** + `DFlash NVFP4` `390 MiB` | **1× RTX 5070 12GB / 5060 Ti 16GB / 5080 / 5090** (100% 풀-VRAM + DFlash) |
+| **Gemma 4 31B** | 공식 원본 | [`karwin7664/BX-Gemma-4-31B-it-NVFP4-VTQ`](https://huggingface.co/karwin7664/BX-Gemma-4-31B-it-NVFP4-VTQ) | 순수 `NVFP4` `16.10 GiB` · `Win16G` `13.98 GiB` + `DFlash NVFP4` `824 MiB` / `VTQ` `756 MiB` | **RTX 5090 32GB / DGX Spark** (`NVFP4`) & **RTX 5060 Ti / 5080 16GB** (`Win16G`) |
+| **Gemma 4 31B** | 비검열 (Heretic) | [`karwin7664/BX-Gemma-4-31B-it-Uncensored-NVFP4-VTQ`](https://huggingface.co/karwin7664/BX-Gemma-4-31B-it-Uncensored-NVFP4-VTQ) | 순수 `NVFP4` `16.10 GiB` · `Win16G` `13.98 GiB` + `DFlash NVFP4` `824 MiB` / `VTQ` `756 MiB` | **RTX 5090 32GB / DGX Spark** (`NVFP4`) & **RTX 5060 Ti / 5080 16GB** (`Win16G`) |
+| **Qwen3-32B** | 공식 원본 | [`karwin7664/BX-Qwen3-32B-NVFP4-VTQ`](https://huggingface.co/karwin7664/BX-Qwen3-32B-NVFP4-VTQ) | 순수 `NVFP4` `17.17 GiB` · `Win16G` **`13.14 GiB`** + `DFlash NVFP4` `1.35 GiB` + `0.6B` `326 MiB` | **RTX 5090 32GB** (`NVFP4`) & **RTX 5060 Ti / 5080 16GB** 풀-VRAM (`Win16G`) |
+| **Qwen3-32B** | 비검열 (Abliterated) | [`karwin7664/BX-Qwen3-32B-Uncensored-NVFP4-VTQ`](https://huggingface.co/karwin7664/BX-Qwen3-32B-Uncensored-NVFP4-VTQ) | 순수 `NVFP4` `17.17 GiB` · `Win16G` **`13.14 GiB`** + `DFlash NVFP4` `1.35 GiB` + `0.6B` `326 MiB` | **RTX 5090 32GB** (`NVFP4`) & **RTX 5060 Ti / 5080 16GB** 풀-VRAM (`Win16G`) |
+| **Llama-3.3-70B** | 공식 원본 | [`karwin7664/BX-Llama-3.3-70B-Instruct-NVFP4-VTQ`](https://huggingface.co/karwin7664/BX-Llama-3.3-70B-Instruct-NVFP4-VTQ) | 순수 `NVFP4` `36.97 GiB` · **`Win32G`** **`27.95 GiB`** + `Llama-3.2-1B NVFP4` `671 MiB` | **1× RTX 5090 32GB** 100% 풀-VRAM (`Win32G`) · **RTX PRO 6000 96GB / DGX Spark** (`NVFP4`) |
+| **Llama-3.3-70B** | 비검열 (Abliterated) | [`karwin7664/BX-Llama-3.3-70B-Instruct-Uncensored-NVFP4-VTQ`](https://huggingface.co/karwin7664/BX-Llama-3.3-70B-Instruct-Uncensored-NVFP4-VTQ) | 순수 `NVFP4` `36.97 GiB` · **`Win32G`** **`27.95 GiB`** + `Llama-3.2-1B NVFP4` `671 MiB` | **1× RTX 5090 32GB** 100% 풀-VRAM (`Win32G`) · **RTX PRO 6000 96GB / DGX Spark** (`NVFP4`) |
+
 ---
 
 ## 빠른 시작
