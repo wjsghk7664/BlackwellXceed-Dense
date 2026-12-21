@@ -82,6 +82,7 @@ jobs:
           if (-not (Test-Path "$cudaPath\bin\nvcc.exe")) { throw "nvcc.exe not found under $cudaPath" }
           "$cudaPath\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           "CUDA_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CUDA_PATH_V12_8=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "CUDAToolkit_ROOT=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Configure & Build Blackwell sm_120a (/WX)
@@ -89,17 +90,22 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           nvcc --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake -S . -B build-cuda `
+            -T "cuda=$env:CUDA_PATH" `
             -DBXD_CUDA=ON `
             -DBXD_CUDA_ARCH=120a-real `
             -DBXD_WERROR=ON
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build build-cuda --config Release --target bxd bxd-host-tests -j
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run Unit Tests
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           .\build-cuda\Release\bxd-host-tests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Stage Windows Binary
         shell: pwsh
