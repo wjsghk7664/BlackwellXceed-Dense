@@ -26,7 +26,7 @@ For **32 GB+ / DGX Spark `Pure NVFP4`** checkpoints, convert directly from Huggi
 
 | Target GPU Tier | Weight Recipe | Source / HuggingFace Repository | Main Size | Notes |
 | :--- | :--- | :--- | ---: | :--- |
-| **Gemma 4 31B — RTX 5090 32GB / Spark** *(24GB+)* | **Pure `NVFP4`** (`4.50 bpw`) | Convert [`nvidia/Gemma-4-31B-IT-NVFP4`](https://huggingface.co/nvidia/Gemma-4-31B-IT-NVFP4) (`--preset nvfp4`) | **`16.10 GiB`** | Bit-exact ModelOpt `NVFP4`; **`776.3 tok/s`** lossless, **`256K`** Full-VRAM |
+| **Gemma 4 31B — RTX 5090 32GB / Spark** *(24GB+)* | **Pure `NVFP4`** (`4.50 bpw`) | Convert [`nvidia/Gemma-4-31B-IT-NVFP4`](https://huggingface.co/nvidia/Gemma-4-31B-IT-NVFP4) (`--preset nvfp4`) | **`16.10 GiB`** | ModelOpt `NVFP4` copy + BF16 Attn/Embd → `NVFP4`; **`776.3 tok/s`** lossless, **`256K`** Full-VRAM |
 | **Gemma 4 31B — 16 GB Consumer** *(Win WDDM / Linux)* ⭐ | **`Win16G-DFlash`** (`NVFP4+VTQ`, `3.34 bpw`) | [`karwin7664/BX-Gemma-4-31B-Win16G-DFlash-VTQ`](https://huggingface.co/karwin7664/BX-Gemma-4-31B-Win16G-DFlash-VTQ) | **`11.95 GiB`** | 0% offload on 16GB (+DFlash `825`/`573 MiB` + 27L Vision `1.07 GiB`); **`261.0 tok/s`** |
 | **Gemma 4 31B — 12 GB / 16 GB 64K** *(Win / Linux)* | **`Win12G-DFlash`** (`NVFP4+VTQ`, `2.87 bpw`) | [`karwin7664/BX-Gemma-4-31B-Win12G-DFlash-VTQ`](https://huggingface.co/karwin7664/BX-Gemma-4-31B-Win12G-DFlash-VTQ) | **`10.24 GiB`** | Includes DFlash `VTQ_T3` (`573 MiB`) + 27L Vision `F16` (`1.07 GiB`); **`228.4 tok/s`** |
 | **Muse 30B — RTX 5090 32GB / DGX Spark** *(24GB+)* | **Pure `NVFP4`** (`4.50 bpw`) | CPU repack [`meta-models/Muse-Glimmer-1.5-30B-NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) (~28s) | **`14.61 GiB`** | 100% bit-exact Meta QAT; **`1,034.5 tok/s`** (5090) · **`172.6 tok/s`** (Spark) |
@@ -73,8 +73,8 @@ cmake -S . -B build-spark -DCMAKE_BUILD_TYPE=Release -DBXD_CUDA=ON -DBXD_WERROR=
 cmake --build build-spark -j
 export BXD=./build-spark/bxd
 
-# Run Gemma 4 31B NVFP4 or any standard Dense GGUF (Llama 3.3 70B / Qwen3-32B Q4_K_M / Phi-4)
-"$BXD" serve --model ./gemma4-31b-nvfp4.gguf --drafter ./gemma4-31b-dflash-nvfp4.gguf --ctx 65536 --port 8080
+# Run Gemma 4 31B NVFP4 (converted in Step 2A -> ./out/) or any standard Dense GGUF (Llama 3.3 70B / Qwen3-32B Q4_K_M / Phi-4)
+"$BXD" serve --model ./out/gemma4-31b-nvfp4.gguf --drafter ./out/gemma4-31b-dflash-nvfp4.gguf --mmproj ./out/gemma4-vision-f16.gguf --ctx 65536 --port 8080
 ```
 
 #### Windows (`x64`, RTX 50xx `sm_120a`, MSVC + CUDA 12.8+, PowerShell)
@@ -94,31 +94,30 @@ cmake --build build-cuda --config Release -j
 
 ### 2. Convert & Prepare Models
 
-#### A. Google Gemma 4 31B Dense (`v0.3.0` — Pre-Quantized 16G/12G Bundles or Pure `NVFP4` Repack)
+#### A. Google Gemma 4 31B Dense (`v0.3.0` — Pre-Quantized 16G/12G Bundles or Pure `NVFP4` Conversion)
 
 ```bash
-# Option 1: Download ready-to-run 16 GB / 12 GB consumer bundles (Main + DFlash + 27L Vision):
+# Option 1 (16 GB / 12 GB Consumer GPUs — zero conversion needed, includes Main + DFlash NVFP4 & VTQ_T3 + 27L Vision F16):
 hf download karwin7664/BX-Gemma-4-31B-Win16G-DFlash-VTQ --local-dir ./gemma4_win16g
+#   -> ./gemma4_win16g/{gemma4-31b-win16g-dflash.gguf, gemma4-31b-dflash-nvfp4.gguf, gemma4-31b-dflash-vtq-t3.gguf, gemma4-vision-f16.gguf}
 hf download karwin7664/BX-Gemma-4-31B-Win12G-DFlash-VTQ --local-dir ./gemma4_win12g
+#   -> ./gemma4_win12g/{gemma4-31b-win12g-dflash.gguf, gemma4-31b-dflash-nvfp4.gguf, gemma4-31b-dflash-vtq-t3.gguf, gemma4-vision-f16.gguf}
 
-# Option 2: Convert 32 GB GPU / DGX Spark Pure NVFP4 (16.10 GiB — bit-exact ModelOpt copy):
+# Option 2 (32 GB GPU / DGX Spark Pure NVFP4 — 16.10 GiB: copies ModelOpt NVFP4 blocks bit-identically + quantizes BF16 Attn/Embd to NVFP4):
 hf download nvidia/Gemma-4-31B-IT-NVFP4 --local-dir ./hf_gemma4_31b
 hf download z-lab/gemma-4-31B-it-DFlash --local-dir ./hf_gemma4_dflash
 
 python3 tools/blackwell/convert_hf_dense_blackwell.py \
   ./hf_gemma4_31b ./out/gemma4-31b-nvfp4.gguf --preset nvfp4
-
-# 16 GB Consumer GPU (Win16G-DFlash, 11.95 GiB) or 16 GB 64K / 12 GB (Win12G-DFlash, 10.24 GiB):
-python3 tools/blackwell/convert_hf_dense_blackwell.py \
-  ./hf_gemma4_31b ./out/gemma4-31b-win16g-dflash.gguf --preset win16g-dflash
-
-# DFlash Drafter (NVFP4 825 MiB | VTQ_T3 573 MiB for tighter 16GB/12GB budgets):
 python3 tools/blackwell/convert_hf_dflash_blackwell.py \
   ./hf_gemma4_dflash ./out/gemma4-31b-dflash-nvfp4.gguf --mode NVFP4
-
-# 27-Layer Gemma 4 Vision mmproj (f16 1.07 GiB | mxfp8 687 MiB | nvfp4 566 MiB):
 python3 tools/blackwell/convert_hf_gemma4_mmproj_blackwell.py \
   ./hf_gemma4_31b ./out/gemma4-vision-f16.gguf --quant f16
+
+# Optional: Custom local VTQ hybrid conversion (Option 1 already provides these pre-built; local VTQ encoding requires building
+# the CUDA `vtq_encoder` target: `cmake --build build-cuda --config Release --target vtq_encoder`, or passing `--lib <vtq_encoder>`):
+python3 tools/blackwell/convert_hf_dense_blackwell.py \
+  ./hf_gemma4_31b ./out/gemma4-31b-win16g-dflash.gguf --preset win16g-dflash
 ```
 
 #### B. Meta Muse-Glimmer-1.5-30B (Pre-Quantized 16G/12G Bundles or 28s CPU Repack)
@@ -144,7 +143,14 @@ python3 tools/blackwell/convert_hf_mmproj_blackwell.py \
 > On Windows, replace `"$BXD"` with `.\bxd.exe` (prebuilt) or `.\build-cuda\Release\bxd.exe` (source build).
 
 ```bash
-# 1. Gemma 4 31B lossless DFlash generation (T=0.0)
+# 1A. Gemma 4 31B on 16 GB Consumer GPU (Option 1 Win16G bundle; for 12 GB use ./gemma4_win12g/gemma4-31b-win12g-dflash.gguf + gemma4-31b-dflash-vtq-t3.gguf)
+"$BXD" run \
+  --model ./gemma4_win16g/gemma4-31b-win16g-dflash.gguf \
+  --drafter ./gemma4_win16g/gemma4-31b-dflash-nvfp4.gguf \
+  --ctx 32768 --max-tokens 512 --temp 0.0 --no-relax \
+  --prompt "Implement binary search in Python."
+
+# 1B. Gemma 4 31B on 32 GB GPU / DGX Spark (Option 2 Pure NVFP4 -> ./out/)
 "$BXD" run \
   --model ./out/gemma4-31b-nvfp4.gguf \
   --drafter ./out/gemma4-31b-dflash-nvfp4.gguf \
@@ -156,7 +162,14 @@ BXD_W4A4_MODE=2 "$BXD" run \
   --model ./out/gemma4-31b-nvfp4.gguf \
   --drafter none --prefill-only 4096 --prefill-only 16384 --prefill-only 32768 --reps 3
 
-# 3. OpenAI-compatible HTTP/SSE server + Web UI (Text + Native Tool Calling + 27L Vision)
+# 3A. OpenAI HTTP/SSE server + Web UI on 16 GB Consumer GPU (Text + Native Tool Calling + 27L Vision)
+"$BXD" serve \
+  --model ./gemma4_win16g/gemma4-31b-win16g-dflash.gguf \
+  --drafter ./gemma4_win16g/gemma4-31b-dflash-vtq-t3.gguf \
+  --mmproj ./gemma4_win16g/gemma4-vision-f16.gguf \
+  --ctx 16384 --host 0.0.0.0 --port 8080
+
+# 3B. OpenAI HTTP/SSE server + Web UI on 32 GB GPU / DGX Spark (Pure NVFP4 -> ./out/)
 "$BXD" serve \
   --model ./out/gemma4-31b-nvfp4.gguf \
   --drafter ./out/gemma4-31b-dflash-nvfp4.gguf \
@@ -175,7 +188,7 @@ BXD_W4A4_MODE=2 "$BXD" run \
 - **Native Gemma 4 Thinking, Tool Calling & 27L Vision**: Exact `<|think|>` reasoning extraction (`0%` leak in SSE/non-streaming), `<|call:fn{...}<call|>` / `<|response:` multi-turn OpenAI/MCP tool calling, and native 27-layer `gemma4_vision` encoder (`F16`, `MXFP8`, or `NVFP4`) with automatic `FULL-VRAM` / `RAM-STREAM` tiering.
 
 ### 2. Pure QAT `NVFP4` & Hardware-Adaptive W4A4 Prefill
-- **Bit-Exact `NVFP4` (`4.50 bpw`, `NVFP4-SP`)**: Lossless copy of NVIDIA ModelOpt / Meta QAT `NVFP4` weights (`weight` + `UE4M3` scales + `scale2`).
+- **Pure `NVFP4` (`4.50 bpw`, `NVFP4-SP`)**: Bit-exact copy of pre-quantized Meta QAT / NVIDIA ModelOpt `NVFP4` weights (`weight` + `UE4M3` scales + `scale2`), with any unquantized BF16 attention/shared tensors on ModelOpt checkpoints quantized directly to `NVFP4`.
 - **Live Per-SKU Micro-Autotuner**: Queries `(SM count, L2, max SMEM)` and runs a one-time ~3 ms autotune on Layer 0 comparing **Compact 2-CTA/SM** (`128×128` 1-Term / `64×128` 2-Term) vs **Large 1-CTA/SM 3-Stage Ring** (`128×256` 1-Term / `128×128` 2-Term, 512t).
 - **Memory & Fusion Pipeline**: L1 B-Cache (`cp.async.ca`) + L1-Bypass A (`cp.async.cg`), transposed 16B-coalesced `a_scales`, 1-pass `48 KiB` SMEM `SwiGLU/GeGLU+Quant`, and full-rate `f16_f16` FlashPrefill.
   - **`BXD_W4A4_MODE=1` (Default Zero-KLD)**: 2-Term Residual NVFP4 Attention + 1-Term NVFP4 MLP.

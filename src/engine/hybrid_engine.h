@@ -10,12 +10,14 @@
 //   - Chunked Prefill (`prefill()`) streaming ALL overflow FFN slices double-buffered over PCIe H2D into
 //     `sm_86` `mma.m16n8k32` INT8 IMMA Tensor Cores (`0` CPU GEMM bottleneck during prefill!).
 //   - Rollback-Free Speculative Tree Verification (`evaluate_tree()` + `commit_tree_path()`, `M = 1..32` nodes).
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <span>
 #include <vector>
 
+#include "core/error.h"
 #include "model/dense_model.h"
 #include "plan/dense_planner.h"
 #include "ref/dense_ref.h"
@@ -80,6 +82,134 @@ struct MultimodalEmbedSpan {
   int hidden_size = 0;              // Must match target `spec.n_embd` when > 0
   size_t num_elems = 0;             // Total elements in `embeds_f32` buffer (>= num_tokens * n_embd when > 0)
 };
+
+struct DecodeGraphKey {
+  int M = 0;
+  uint8_t has_slots_swa = 0;
+  uint8_t has_slots_glob = 0;
+  uint8_t has_tree_mask = 0;
+  uint8_t last_token_logits_only = 0;
+  uint8_t need_host_logits = 0;
+  uint8_t want_top20 = 0;
+  uint8_t has_taps = 0;
+  uint8_t vtq_gpu_embd = 0;
+  uint8_t kv_split_bucket = 0;
+  uint8_t skip_lm_head = 0;
+  uint8_t has_vision_bidir = 0;
+  bool operator==(const DecodeGraphKey& o) const = default;
+};
+
+inline bool can_use_full_vram_decode_graph(bool is_prefill_chunk,
+                                           bool skip_lm_head,
+                                           bool has_offload_slices,
+                                           bool has_mm_spans,
+                                           int M,
+                                           bool has_step_meta_buffers) noexcept {
+  return (!is_prefill_chunk) && (!skip_lm_head) && (!has_offload_slices) &&
+         (!has_mm_spans) && (M >= 1 && M <= kMaxSpecWindow) && has_step_meta_buffers;
+}
+
+inline DecodeGraphKey make_decode_graph_key(int M,
+                                            bool has_slots_swa,
+                                            bool has_slots_glob,
+                                            bool has_tree_mask,
+                                            bool last_token_logits_only,
+                                            bool need_host_logits,
+                                            bool want_top20,
+                                            bool has_taps,
+                                            bool vtq_gpu_embd,
+                                            uint8_t kv_split_bucket,
+                                            bool skip_lm_head,
+                                            bool has_vision_bidir) noexcept {
+  DecodeGraphKey key{};
+  key.M = M;
+  key.has_slots_swa = has_slots_swa ? 1 : 0;
+  key.has_slots_glob = has_slots_glob ? 1 : 0;
+  key.has_tree_mask = has_tree_mask ? 1 : 0;
+  key.last_token_logits_only = last_token_logits_only ? 1 : 0;
+  key.need_host_logits = need_host_logits ? 1 : 0;
+  key.want_top20 = want_top20 ? 1 : 0;
+  key.has_taps = has_taps ? 1 : 0;
+  key.vtq_gpu_embd = vtq_gpu_embd ? 1 : 0;
+  key.kv_split_bucket = kv_split_bucket;
+  key.skip_lm_head = skip_lm_head ? 1 : 0;
+  key.has_vision_bidir = has_vision_bidir ? 1 : 0;
+  return key;
+}
+
+inline void validate_prefill_mm_spans(model::Family family,
+                                      int n_embd,
+                                      size_t prompt_len,
+                                      size_t pf_chunk_cap,
+                                      std::span<const MultimodalEmbedSpan> mm_spans) {
+  for (const auto& sp : mm_spans) {
+    if (sp.num_tokens <= 0) continue;
+    if (!sp.embeds_f32) vx::fail("HybridDenseEngine::prefill: null multimodal embeds_f32 span");
+    if (sp.hidden_size > 0 && sp.hidden_size != n_embd) {
+      vx::fail("HybridDenseEngine::prefill: vision hidden_size {} != target n_embd {}",
+               sp.hidden_size, n_embd);
+    }
+    const size_t need_elems = static_cast<size_t>(sp.num_tokens) * static_cast<size_t>(n_embd);
+    if (sp.num_elems > 0 && sp.num_elems < need_elems) {
+      vx::fail("HybridDenseEngine::prefill: multimodal embeds buffer too small ({} < {})",
+               sp.num_elems, need_elems);
+    }
+    if (sp.token_offset < 0 ||
+        static_cast<size_t>(sp.token_offset) + static_cast<size_t>(sp.num_tokens) > prompt_len) {
+      vx::fail("HybridDenseEngine::prefill: multimodal span [{}, {}) out of prompt bounds ({})",
+               sp.token_offset, sp.token_offset + sp.num_tokens, prompt_len);
+    }
+    if (family == model::Family::Gemma4 && static_cast<size_t>(sp.num_tokens) > pf_chunk_cap) {
+      vx::fail("HybridDenseEngine::prefill: Gemma 4 image span ({} tokens) exceeds max_batch ({}); "
+               "increase BXD_MAX_BATCH or lower --vision-tokens to preserve bidirectional intra-image attention",
+               sp.num_tokens, pf_chunk_cap);
+    }
+  }
+}
+
+inline size_t plan_prefill_chunk_size(model::Family family,
+                                      size_t off,
+                                      size_t total,
+                                      int cur_seq_len,
+                                      size_t pf_chunk_cap,
+                                      bool l2_adaptive_pf_chunk,
+                                      std::span<const MultimodalEmbedSpan> mm_spans) {
+  if (off >= total || pf_chunk_cap == 0) return 0;
+  size_t step_cap =
+      (l2_adaptive_pf_chunk && cur_seq_len < 24576) ? std::min<size_t>(1024, pf_chunk_cap) : pf_chunk_cap;
+  if (family == model::Family::Gemma4 && !mm_spans.empty()) {
+    for (const auto& sp : mm_spans) {
+      if (sp.num_tokens <= 0) continue;
+      const size_t s_lo = static_cast<size_t>(sp.token_offset);
+      const size_t s_hi = s_lo + static_cast<size_t>(sp.num_tokens);
+      // When `off` starts inside/at a Gemma 4 image span (e.g. 1,089 tokens at `--vision-tokens 1120` on GB10),
+      // temporarily expand `step_cap` up to the allocated `pf_chunk_cap` so the entire image block stays in one chunk.
+      if (s_lo <= off && s_hi > off) {
+        step_cap = pf_chunk_cap;
+        break;
+      }
+    }
+  }
+  size_t chunk_sz = std::min<size_t>(step_cap, total - off);
+  if (family == model::Family::Gemma4 && !mm_spans.empty()) {
+    bool trimmed = true;
+    while (trimmed) {
+      trimmed = false;
+      const size_t c_end = off + chunk_sz;
+      for (const auto& sp : mm_spans) {
+        if (sp.num_tokens <= 0) continue;
+        const size_t s_lo = static_cast<size_t>(sp.token_offset);
+        const size_t s_hi = s_lo + static_cast<size_t>(sp.num_tokens);
+        // Never split a contiguous Gemma 4 vision block across two prefill chunks.
+        if (s_lo > off && s_lo < c_end && s_hi > c_end) {
+          chunk_sz = s_lo - off;
+          trimmed = true;
+        }
+      }
+    }
+  }
+  return chunk_sz;
+}
 
 using PrefillTapCallback = std::function<void(const uint16_t* d_taps_bf16, int start_pos, int num_tokens)>;
 

@@ -26,7 +26,7 @@
 
 | 대상 GPU 티어 | 가중치 구성 | 다운로드 / HuggingFace 저장소 | 메인 용량 | 비고 |
 | :--- | :--- | :--- | ---: | :--- |
-| **Gemma 4 31B — RTX 5090 32GB / Spark** *(24GB+)* | **순수 `NVFP4`** (`4.50 bpw`) | [`nvidia/Gemma-4-31B-IT-NVFP4`](https://huggingface.co/nvidia/Gemma-4-31B-IT-NVFP4) 변환 (`--preset nvfp4`) | **`16.10 GiB`** | 비트 무손실 ModelOpt `NVFP4` · **`776.3 tok/s`** 무손실 · **`256K`** Full-VRAM |
+| **Gemma 4 31B — RTX 5090 32GB / Spark** *(24GB+)* | **순수 `NVFP4`** (`4.50 bpw`) | [`nvidia/Gemma-4-31B-IT-NVFP4`](https://huggingface.co/nvidia/Gemma-4-31B-IT-NVFP4) 변환 (`--preset nvfp4`) | **`16.10 GiB`** | ModelOpt `NVFP4` 복사 + BF16 Attn/Embd → `NVFP4` · **`776.3 tok/s`** 무손실 · **`256K`** Full-VRAM |
 | **Gemma 4 31B — 16 GB 소비자** *(Win WDDM / Linux)* ⭐ | **`Win16G-DFlash`** (`NVFP4+VTQ`, `3.34 bpw`) | [`karwin7664/BX-Gemma-4-31B-Win16G-DFlash-VTQ`](https://huggingface.co/karwin7664/BX-Gemma-4-31B-Win16G-DFlash-VTQ) | **`11.95 GiB`** | 16GB 0% 오프로딩 (+DFlash `825`/`573 MiB` + 27L 비전 `1.07 GiB`) · **`261.0 tok/s`** |
 | **Gemma 4 31B — 12 GB / 16 GB 64K** *(Win / Linux)* | **`Win12G-DFlash`** (`NVFP4+VTQ`, `2.87 bpw`) | [`karwin7664/BX-Gemma-4-31B-Win12G-DFlash-VTQ`](https://huggingface.co/karwin7664/BX-Gemma-4-31B-Win12G-DFlash-VTQ) | **`10.24 GiB`** | DFlash `VTQ_T3`(`573 MiB`) + 27L 비전 `F16`(`1.07 GiB`) 포함 · **`228.4 tok/s`** |
 | **Muse 30B — RTX 5090 32GB / DGX Spark** *(24GB+)* | **순수 `NVFP4`** (`4.50 bpw`) | [`meta-models/Muse-Glimmer-1.5-30B-NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) CPU 28초 변환 | **`14.61 GiB`** | Meta QAT 100% 비트 일치 · **`1,034.5 tok/s`**(5090) · **`172.6 tok/s`**(Spark) |
@@ -73,8 +73,8 @@ cmake -S . -B build-spark -DCMAKE_BUILD_TYPE=Release -DBXD_CUDA=ON -DBXD_WERROR=
 cmake --build build-spark -j
 export BXD=./build-spark/bxd
 
-# Gemma 4 31B NVFP4 또는 표준 Dense GGUF 실행 (Llama 3.3 70B / Qwen3-32B Q4_K_M / Phi-4 등)
-"$BXD" serve --model ./gemma4-31b-nvfp4.gguf --drafter ./gemma4-31b-dflash-nvfp4.gguf --ctx 65536 --port 8080
+# Gemma 4 31B NVFP4 (2A 단계에서 ./out/으로 변환) 또는 표준 Dense GGUF 실행 (Llama 3.3 70B / Qwen3-32B Q4_K_M / Phi-4 등)
+"$BXD" serve --model ./out/gemma4-31b-nvfp4.gguf --drafter ./out/gemma4-31b-dflash-nvfp4.gguf --mmproj ./out/gemma4-vision-f16.gguf --ctx 65536 --port 8080
 ```
 
 #### Windows (`x64`, RTX 50xx `sm_120a`, MSVC + CUDA 12.8+, PowerShell)
@@ -97,28 +97,27 @@ cmake --build build-cuda --config Release -j
 #### A. Google Gemma 4 31B Dense (`v0.3.0` — 사전 양자화 16G/12G 번들 또는 순수 `NVFP4` 변환)
 
 ```bash
-# 방법 1: 사전 양자화 16 GB / 12 GB 소비자 번들 바로 다운로드 (메인 + DFlash + 27L 비전 포함):
+# 방법 1 (16 GB / 12 GB 소비자 GPU — 변환 없이 바로 실행, 메인 + DFlash NVFP4·VTQ_T3 + 27L 비전 F16 전체 포함):
 hf download karwin7664/BX-Gemma-4-31B-Win16G-DFlash-VTQ --local-dir ./gemma4_win16g
+#   -> ./gemma4_win16g/{gemma4-31b-win16g-dflash.gguf, gemma4-31b-dflash-nvfp4.gguf, gemma4-31b-dflash-vtq-t3.gguf, gemma4-vision-f16.gguf}
 hf download karwin7664/BX-Gemma-4-31B-Win12G-DFlash-VTQ --local-dir ./gemma4_win12g
+#   -> ./gemma4_win12g/{gemma4-31b-win12g-dflash.gguf, gemma4-31b-dflash-nvfp4.gguf, gemma4-31b-dflash-vtq-t3.gguf, gemma4-vision-f16.gguf}
 
-# 방법 2: 32 GB GPU / DGX Spark 순수 NVFP4 직접 변환 (16.10 GiB — 비트 무손실 ModelOpt 복사):
+# 방법 2 (32 GB GPU / DGX Spark 순수 NVFP4 직접 변환 — 16.10 GiB: ModelOpt NVFP4 블록 비트 무손실 복사 + BF16 Attn/Embd → NVFP4 양자화):
 hf download nvidia/Gemma-4-31B-IT-NVFP4 --local-dir ./hf_gemma4_31b
 hf download z-lab/gemma-4-31B-it-DFlash --local-dir ./hf_gemma4_dflash
 
 python3 tools/blackwell/convert_hf_dense_blackwell.py \
   ./hf_gemma4_31b ./out/gemma4-31b-nvfp4.gguf --preset nvfp4
-
-# 16 GB 소비자 GPU (Win16G-DFlash, 11.95 GiB) 또는 16 GB 64K / 12 GB (Win12G-DFlash, 10.24 GiB):
-python3 tools/blackwell/convert_hf_dense_blackwell.py \
-  ./hf_gemma4_31b ./out/gemma4-31b-win16g-dflash.gguf --preset win16g-dflash
-
-# DFlash 드래프터 (NVFP4 825 MiB | 16GB/12GB 절약형 VTQ_T3 573 MiB):
 python3 tools/blackwell/convert_hf_dflash_blackwell.py \
   ./hf_gemma4_dflash ./out/gemma4-31b-dflash-nvfp4.gguf --mode NVFP4
-
-# 27레이어 Gemma 4 비전 mmproj (f16 1.07 GiB | mxfp8 687 MiB | nvfp4 566 MiB):
 python3 tools/blackwell/convert_hf_gemma4_mmproj_blackwell.py \
   ./hf_gemma4_31b ./out/gemma4-vision-f16.gguf --quant f16
+
+# 선택 사항: 로컬에서 VTQ 하이브리드 직접 변환 (방법 1에 사전 변환본이 이미 업로드되어 있으며, 직접 VTQ 인코딩 시
+# CUDA `vtq_encoder` 타겟 빌드 `cmake --build build-cuda --config Release --target vtq_encoder` 또는 `--lib <vtq_encoder>` 지정 필요):
+python3 tools/blackwell/convert_hf_dense_blackwell.py \
+  ./hf_gemma4_31b ./out/gemma4-31b-win16g-dflash.gguf --preset win16g-dflash
 ```
 
 #### B. Meta Muse-Glimmer-1.5-30B (사전 양자화 16G/12G 번들 또는 28초 CPU 변환)
@@ -144,7 +143,14 @@ python3 tools/blackwell/convert_hf_mmproj_blackwell.py \
 > Windows에서는 `"$BXD"` 대신 `.\bxd.exe`(사전 빌드) 또는 `.\build-cuda\Release\bxd.exe`(소스 빌드)를 사용하세요.
 
 ```bash
-# 1. Gemma 4 31B 무손실 DFlash 생성 (T=0.0)
+# 1A. Gemma 4 31B 16 GB 소비자 GPU 실행 (방법 1 Win16G 번들; 12 GB는 ./gemma4_win12g/gemma4-31b-win12g-dflash.gguf + gemma4-31b-dflash-vtq-t3.gguf 사용)
+"$BXD" run \
+  --model ./gemma4_win16g/gemma4-31b-win16g-dflash.gguf \
+  --drafter ./gemma4_win16g/gemma4-31b-dflash-nvfp4.gguf \
+  --ctx 32768 --max-tokens 512 --temp 0.0 --no-relax \
+  --prompt "파이썬으로 이진 탐색을 구현해 주세요."
+
+# 1B. Gemma 4 31B 32 GB GPU / DGX Spark 실행 (방법 2 순수 NVFP4 -> ./out/)
 "$BXD" run \
   --model ./out/gemma4-31b-nvfp4.gguf \
   --drafter ./out/gemma4-31b-dflash-nvfp4.gguf \
@@ -156,7 +162,14 @@ BXD_W4A4_MODE=2 "$BXD" run \
   --model ./out/gemma4-31b-nvfp4.gguf \
   --drafter none --prefill-only 4096 --prefill-only 16384 --prefill-only 32768 --reps 3
 
-# 3. OpenAI 호환 HTTP/SSE 서버 + 내장 웹 UI (텍스트 + 네이티브 툴콜링 + 27L 비전)
+# 3A. 16 GB 소비자 GPU OpenAI HTTP/SSE 서버 + 내장 웹 UI (텍스트 + 네이티브 툴콜링 + 27L 비전)
+"$BXD" serve \
+  --model ./gemma4_win16g/gemma4-31b-win16g-dflash.gguf \
+  --drafter ./gemma4_win16g/gemma4-31b-dflash-vtq-t3.gguf \
+  --mmproj ./gemma4_win16g/gemma4-vision-f16.gguf \
+  --ctx 16384 --host 0.0.0.0 --port 8080
+
+# 3B. 32 GB GPU / DGX Spark OpenAI HTTP/SSE 서버 + 내장 웹 UI (순수 NVFP4 -> ./out/)
 "$BXD" serve \
   --model ./out/gemma4-31b-nvfp4.gguf \
   --drafter ./out/gemma4-31b-dflash-nvfp4.gguf \
@@ -175,7 +188,7 @@ BXD_W4A4_MODE=2 "$BXD" run \
 - **네이티브 Gemma 4 추론 · 툴콜링 · 27L 비전**: `<|think|>` 추론 분리(`0%` 누수), `<|call:fn{...}<call|>` / `<|response:` 멀티턴 OpenAI/MCP 툴콜링, `gemma4_vision` 27레이어 비전 인코더(`F16`/`MXFP8`/`NVFP4`, `FULL-VRAM` / `RAM-STREAM` 자동 티어링)를 기본 제공합니다.
 
 ### 2. 순수 QAT `NVFP4` & 하드웨어 가변형 W4A4 프리필
-- **비트 무손실 `NVFP4` (`4.50 bpw`, `NVFP4-SP`)**: NVIDIA ModelOpt / Meta QAT `NVFP4` 가중치(`weight` + `UE4M3` 스케일 + `scale2`)를 비트 손실 없이 리패킹.
+- **순수 `NVFP4` (`4.50 bpw`, `NVFP4-SP`)**: 사전 양자화된 Meta QAT / NVIDIA ModelOpt `NVFP4` 가중치(`weight` + `UE4M3` 스케일 + `scale2`)는 비트 손실 없이 리패킹하고, ModelOpt 체크포인트에서 BF16으로 남은 어텐션·공유 임베딩 텐서는 `NVFP4`로 직접 양자화합니다.
 - **실기 SKU 마이크로 오토튜너**: `(SM 수, L2, 최대 SMEM)` 감지 후 Layer 0에서 약 3 ms 실측으로 **Compact 2-CTA/SM**(`128×128` / `64×128`)과 **Large 1-CTA/SM 3-스테이지 링**(`128×256` / `128×128`, 512t) 중 더 빠른 타일을 자동 고정합니다.
 - **메모리·퓨전 파이프라인**: L1 B-캐시(`cp.async.ca`) + L1 우회 A(`cp.async.cg`), 전치 16B 스케일, 1패스 `48 KiB` SMEM `SwiGLU/GeGLU+Quant`, 풀레이트 `f16_f16` FlashPrefill.
   - **`BXD_W4A4_MODE=1` (기본 Zero-KLD)**: 어텐션 2-Term Residual NVFP4 + MLP 1-Term NVFP4.

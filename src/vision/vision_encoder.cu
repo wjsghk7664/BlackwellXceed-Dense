@@ -1437,6 +1437,12 @@ struct VisionEncoder::Impl {
       spec.image_end_token_id = kv_int_or(mf, p + ".image_end_token_id", 258882);
       spec.max_image_tokens = kv_int_or(mf, p + ".default_output_length", 280);
       if (cfg.max_soft_tokens > 0) spec.max_image_tokens = cfg.max_soft_tokens;
+      if (cfg.max_soft_tokens_cap > 0 && spec.max_image_tokens > cfg.max_soft_tokens_cap) {
+        std::fprintf(stderr,
+                     "[VISION] Clamping Gemma 4 max_soft_tokens %d -> %d to fit single prefill chunk (max_batch=%d, preserves bidirectional intra-image attention)\n",
+                     spec.max_image_tokens, cfg.max_soft_tokens_cap, cfg.max_soft_tokens_cap);
+        spec.max_image_tokens = cfg.max_soft_tokens_cap;
+      }
       spec.layer_is_full.assign(static_cast<size_t>(spec.n_layer), 1);
     } else {
       spec.n_layer = kv_int_or(mf, p + ".block_count", 50);

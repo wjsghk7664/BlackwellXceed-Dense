@@ -1279,6 +1279,9 @@ int cmd_run(int argc, char** argv) {
     vcfg.explicit_vram_layers = vision_vram_layers;
     vcfg.vram_margin_bytes = vram_margin_bytes;
     vcfg.max_soft_tokens = vision_tokens;
+    if (target_eng.spec().family == axd::model::Family::Gemma4) {
+      vcfg.max_soft_tokens_cap = target_eng.stats().max_batch;
+    }
     vision_eng = std::make_unique<axd::vision::VisionEncoder>(vmf, vcfg);
     if (vision_eng->spec().text_hidden_size != target_eng.spec().n_embd) {
       vx::fail("vision mmproj text_hidden_size ({}) != target n_embd ({})",
@@ -1725,6 +1728,9 @@ int cmd_serve(int argc, char** argv) {
     vcfg.explicit_vram_layers = vision_vram_layers;
     vcfg.vram_margin_bytes = vram_margin_bytes;
     vcfg.max_soft_tokens = vision_tokens;
+    if (target_eng.spec().family == axd::model::Family::Gemma4) {
+      vcfg.max_soft_tokens_cap = target_eng.stats().max_batch;
+    }
     vision_eng = std::make_unique<axd::vision::VisionEncoder>(vmf, vcfg);
     if (vision_eng->spec().text_hidden_size != target_eng.spec().n_embd) {
       vx::fail("vision mmproj text_hidden_size ({}) != target n_embd ({})",

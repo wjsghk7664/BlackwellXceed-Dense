@@ -845,6 +845,522 @@ void verify_specinfer_tree_sample(const engine::TreeWindow& tree,
   }
 }
 
+void build_dflash_verification_tree(const DFlashProposal& df_prop,
+                                    const DFlashTreeBuildInput& in,
+                                    const std::function<bool(int32_t)>& is_stop_tok,
+                                    const std::function<double(int)>& estimate_verify_ms,
+                                    engine::TreeWindow& tree,
+                                    std::vector<JsonGrammarState>& node_states,
+                                    std::vector<int32_t>& node_stoch_step,
+                                    int& primary_chain_len,
+                                    int& dflash2_early_reject_leaf,
+                                    int& dflash2_early_reject_step) {
+  const bool greedy = in.greedy;
+  const bool has_grammar = (in.grammar != nullptr);
+  const int win_budget = in.win_budget;
+
+  tree.tokens.clear();
+  tree.parent.clear();
+  node_states.clear();
+  if (static_cast<int>(node_stoch_step.size()) < engine::kMaxSpecWindow) {
+    node_stoch_step.assign(engine::kMaxSpecWindow, -1);
+  } else {
+    std::fill(node_stoch_step.begin(), node_stoch_step.end(), -1);
+  }
+  primary_chain_len = 0;
+  dflash2_early_reject_leaf = -1;
+  dflash2_early_reject_step = -1;
+
+  tree.tokens.push_back(in.cur_tok);
+  tree.parent.push_back(-1);
+  if (has_grammar) node_states.push_back(in.g_state);
+
+  const int K_cap = std::min(win_budget - 1,
+                             has_grammar && in.gram_jump_on ? (engine::kMaxSpecWindow - 1)
+                                                            : static_cast<int>(df_prop.n_draft));
+  std::array<JsonGrammarState, engine::kMaxSpecWindow> g_chain{};
+  if (has_grammar) g_chain[0] = in.g_state;
+
+  std::vector<int32_t> cand_toks;
+  std::vector<float> cand_probs;
+  std::vector<int32_t> cand_stoch;
+  cand_toks.reserve(static_cast<size_t>(std::max(0, K_cap)));
+  cand_probs.reserve(static_cast<size_t>(std::max(0, K_cap)));
+  cand_stoch.reserve(static_cast<size_t>(std::max(0, K_cap)));
+
+  int grammar_blocked_step = -1;
+  bool chain_ends_with_stop = false;
+  bool on_stoch_chain = !greedy;
+
+  for (int step = 0; step < K_cap; ) {
+    const bool have_df = (step < df_prop.n_draft);
+    const int32_t d_out = have_df ? df_prop.toks[step] : -1;
+    bool primary_ok = have_df;
+    if (primary_ok && has_grammar) {
+      primary_ok = is_stop_tok(d_out)
+                       ? in.grammar->can_end(g_chain[static_cast<size_t>(step)])
+                       : in.grammar->is_token_allowed(g_chain[static_cast<size_t>(step)], d_out);
+    }
+    if (primary_ok) {
+      if (is_stop_tok(d_out)) {
+        if (!greedy && on_stoch_chain) {
+          cand_toks.push_back(d_out);
+          cand_probs.push_back(df_prop.probs[step]);
+          cand_stoch.push_back(step);
+          chain_ends_with_stop = true;
+          if (has_grammar) g_chain[static_cast<size_t>(step + 1)] = g_chain[static_cast<size_t>(step)];
+        }
+        break;
+      }
+      cand_toks.push_back(d_out);
+      cand_probs.push_back(df_prop.probs[step]);
+      cand_stoch.push_back(on_stoch_chain ? step : -1);
+      if (has_grammar) {
+        g_chain[static_cast<size_t>(step + 1)] = in.grammar->advance(g_chain[static_cast<size_t>(step)], d_out);
+      }
+      ++step;
+      continue;
+    }
+
+    if (!has_grammar) break;
+
+    // Grammar-guided rescue: (a) Full Top-16 DFlash-2 candidate scan (greedy), then (b) Lossless Grammar Jump-Forward!
+    int32_t rescued = -1;
+    if (greedy && have_df && in.df_sparse_ids != nullptr && in.sel_top_k > 0) {
+      const size_t sb = static_cast<size_t>(step) * static_cast<size_t>(in.sel_top_k);
+      for (int j = 0; j < in.sel_top_k; ++j) {
+        const int32_t cid = in.df_sparse_ids[sb + static_cast<size_t>(j)];
+        if (cid >= 0 && !is_stop_tok(cid) &&
+            in.grammar->is_token_allowed(g_chain[static_cast<size_t>(step)], cid)) {
+          rescued = cid;
+          break;
+        }
+      }
+    }
+    if (rescued >= 0) {
+      cand_toks.push_back(rescued);
+      cand_probs.push_back(0.72f);
+      cand_stoch.push_back(-1);
+      g_chain[static_cast<size_t>(step + 1)] = in.grammar->advance(g_chain[static_cast<size_t>(step)], rescued);
+      on_stoch_chain = false;
+      ++step;
+      continue;
+    }
+
+    if (in.gram_jump_on && (greedy || !on_stoch_chain || !have_df)) {
+      const auto jf = in.grammar->forced_tokens(g_chain[static_cast<size_t>(step)], K_cap - step);
+      if (!jf.empty()) {
+        on_stoch_chain = false;
+        bool hit_stop = false;
+        for (int32_t ft : jf) {
+          if (step >= K_cap) break;
+          if (is_stop_tok(ft)) {
+            hit_stop = true;
+            break;
+          }
+          cand_toks.push_back(ft);
+          cand_probs.push_back(0.995f);
+          cand_stoch.push_back(-1);
+          g_chain[static_cast<size_t>(step + 1)] = in.grammar->advance(g_chain[static_cast<size_t>(step)], ft);
+          ++step;
+        }
+        if (hit_stop) break;
+        continue;
+      }
+    }
+
+    if (on_stoch_chain && have_df) {
+      grammar_blocked_step = step;
+    }
+    break;
+  }
+
+  const int K_valid = static_cast<int>(cand_toks.size());
+
+  // CRITICAL (`T > 0` SpecInfer Unbiasedness):
+  // At `!greedy` (`temperature > 0.0f`), `df_prop.probs[step]` and `df_prop.alt_prob[step]` depend on the realized
+  // stochastic sample `chosen_k`. Pruning the primary chain based on a realized draw's probability selectively keeps
+  // high-probability samples and drops low-probability samples before rejection sampling against unpruned `q`.
+  // Therefore `!greedy` ALWAYS takes the unpruned linear chain path (`in.force_full_chain || !greedy`).
+  if (K_valid == 0) {
+    if (!greedy && grammar_blocked_step == 0) {
+      dflash2_early_reject_step = 0;
+    }
+  } else if (in.force_full_chain || !greedy) {
+    for (int step = 0; step < K_valid; ++step) {
+      const int nid = static_cast<int>(tree.tokens.size());
+      tree.parent.push_back(nid - 1);
+      tree.tokens.push_back(cand_toks[static_cast<size_t>(step)]);
+      node_stoch_step[static_cast<size_t>(nid)] = cand_stoch[static_cast<size_t>(step)];
+      if (has_grammar) node_states.push_back(g_chain[static_cast<size_t>(step + 1)]);
+    }
+    primary_chain_len = K_valid;
+    if (!greedy && grammar_blocked_step == K_valid) {
+      dflash2_early_reject_leaf = K_valid;
+      dflash2_early_reject_step = K_valid;
+    }
+  } else {
+    // Greedy (`T == 0.0`) Bucket-Cost + Multi-Branch EV Optimizer:
+    const double gamma = (in.eff_relax_r > 0.0f)
+                             ? (in.prose_now ? 0.78 : 0.72)
+                             : (in.prose_now ? 1.25 : 1.12);
+    const double kMinBranchEv = (win_budget > 16) ? 0.00025 : 0.002;
+
+    double cal_alpha = 1.0;
+    double cal_exp = 1.0;
+    double root_br_boost = 1.0;
+    double step1_br_boost = 1.0;
+    if (in.eff_relax_r <= 0.0f && in.cal_obs >= 2 && (in.ema_pred_p0 - in.ema_true_hit0) >= 0.08) {
+      if (in.ema_pred_p0 >= 0.72) {
+        const double raw_ratio = in.ema_true_hit0 / std::max(0.25, in.ema_pred_p0);
+        cal_alpha = std::clamp(raw_ratio, 0.76, 1.0);
+        const double p0_raw = clamp_prob_d(cand_probs[0]);
+        const double p0_cal = std::clamp(p0_raw * cal_alpha, 0.25, 0.98);
+        const double miss_cal = std::max(0.05, 1.0 - p0_cal);
+        double sum_br_raw = 0.0;
+        for (int rk = 1; rk < DFlashProposal::kRootTopK; ++rk) {
+          if (df_prop.root_rank_tok[rk] < 0) break;
+          sum_br_raw += std::pow(clamp_prob_d(df_prop.root_rank_prob[rk]), 0.70);
+        }
+        if (sum_br_raw > 1e-6) {
+          root_br_boost = std::clamp((miss_cal * 0.75) / sum_br_raw, 1.0, 2.2);
+        }
+      } else if (in.ema_pred_p0 >= 0.40 && in.ema_true_hit0 < 0.54) {
+        const double p_e = std::clamp(in.ema_pred_p0, 0.25, 0.72);
+        const double h_e = std::clamp(in.ema_true_hit0, 0.12, p_e - 0.01);
+        cal_exp = std::clamp(std::log(h_e) / std::log(p_e), 1.0, 2.2);
+        const double p0_raw = clamp_prob_d(cand_probs[0]);
+        const double p0_cal = std::clamp(std::pow(p0_raw, cal_exp), 0.15, 0.985);
+        const double miss_cal = std::max(0.05, 1.0 - p0_cal);
+        double sum_br_raw = 0.0;
+        for (int rk = 1; rk < DFlashProposal::kRootTopK; ++rk) {
+          if (df_prop.root_rank_tok[rk] < 0) break;
+          sum_br_raw += std::pow(clamp_prob_d(df_prop.root_rank_prob[rk]), 0.70);
+        }
+        if (sum_br_raw > 1e-6) {
+          root_br_boost = std::clamp((miss_cal * 0.90) / sum_br_raw, 1.0, 3.0);
+        }
+        step1_br_boost = std::clamp(1.0 + (cal_exp - 1.0) * 0.65, 1.0, 1.8);
+      }
+    }
+
+    auto cal_prob = [&](float p_raw) -> double {
+      const double p = clamp_prob_d(p_raw);
+      return (cal_exp > 1.0) ? std::clamp(std::pow(p, cal_exp), 1e-6, 0.995)
+                             : std::clamp(p * cal_alpha, 1e-6, 0.995);
+    };
+
+    std::array<double, engine::kMaxSpecWindow> reach{};
+    reach[0] = 1.0;
+    for (int s = 0; s < K_valid; ++s) {
+      reach[static_cast<size_t>(s + 1)] = reach[static_cast<size_t>(s)] * cal_prob(cand_probs[static_cast<size_t>(s)]);
+    }
+    const int eff_win_budget =
+        (win_budget > 16 && !in.prose_now && K_valid <= 15) ? 16 : win_budget;
+    const double br_gamma =
+        (cal_exp > 1.15) ? 1.0 : ((in.prose_now && eff_win_budget > 16 && in.eff_relax_r <= 0.0f) ? 1.0 : gamma);
+    const double eff_min_branch_ev =
+        (cal_exp > 1.15) ? 0.002 : ((eff_win_budget > 16) ? kMinBranchEv : 0.002);
+
+    struct BranchFam {
+      int parent_step = 0;
+      int len = 0;
+      int32_t tok[3] = {-1, -1, -1};
+      double ev[3] = {0.0, 0.0, 0.0};
+      JsonGrammarState gst[3] = {};
+    };
+    std::vector<BranchFam> fams;
+    fams.reserve(32);
+
+    auto fam_sib_exists = [&](int p_step, int32_t t0) -> bool {
+      if (p_step < K_valid && cand_toks[static_cast<size_t>(p_step)] == t0) return true;
+      for (const auto& ef : fams) {
+        if (ef.parent_step == p_step && ef.tok[0] == t0) return true;
+      }
+      return false;
+    };
+
+    auto try_build_fam = [&](int p_step, int32_t t0, float p0,
+                             int32_t t1, float p1, int32_t t2, float p2,
+                             bool allow_low_ev = false) {
+      if (t0 < 0 || is_stop_tok(t0) || fam_sib_exists(p_step, t0)) return;
+      JsonGrammarState gs0 = has_grammar ? g_chain[static_cast<size_t>(p_step)] : JsonGrammarState{};
+      if (has_grammar && !in.grammar->is_token_allowed(gs0, t0)) return;
+      const double eff_p0 = (p_step == 0 && root_br_boost > 1.0)
+                                ? std::min(0.85, std::pow(clamp_prob_d(p0), 0.70) * root_br_boost)
+                                : ((p_step == 1 && step1_br_boost > 1.0)
+                                       ? std::min(0.75, std::pow(clamp_prob_d(p0), 0.80) * step1_br_boost)
+                                       : clamp_prob_d(p0));
+      const double pq0 = reach[static_cast<size_t>(p_step)] * clamp_prob_d(eff_p0);
+      const double ev0 = std::pow(pq0, br_gamma);
+      if (!allow_low_ev && ev0 < eff_min_branch_ev) return;
+
+      BranchFam bf;
+      bf.parent_step = p_step;
+      bf.tok[0] = t0;
+      bf.ev[0] = ev0;
+      if (has_grammar) bf.gst[0] = in.grammar->advance(gs0, t0);
+      bf.len = 1;
+
+      if (t1 >= 0 && !is_stop_tok(t1) &&
+          (!has_grammar || in.grammar->is_token_allowed(bf.gst[0], t1))) {
+        const double pq1 = pq0 * cal_prob(p1);
+        const double ev1 = std::pow(pq1, br_gamma);
+        if (allow_low_ev || ev1 >= eff_min_branch_ev) {
+          bf.tok[1] = t1;
+          bf.ev[1] = ev1;
+          if (has_grammar) bf.gst[1] = in.grammar->advance(bf.gst[0], t1);
+          bf.len = 2;
+
+          if (t2 >= 0 && !is_stop_tok(t2) &&
+              (!has_grammar || in.grammar->is_token_allowed(bf.gst[1], t2))) {
+            const double pq2 = pq1 * cal_prob(p2);
+            const double ev2 = std::pow(pq2, br_gamma);
+            if (allow_low_ev || ev2 >= eff_min_branch_ev) {
+              bf.tok[2] = t2;
+              bf.ev[2] = ev2;
+              if (has_grammar) bf.gst[2] = in.grammar->advance(bf.gst[1], t2);
+              bf.len = 3;
+            }
+          }
+        }
+      }
+      fams.push_back(bf);
+    };
+
+    const int max_fork_step = std::min({K_valid, static_cast<int>(df_prop.n_draft), (eff_win_budget > 16) ? 14 : 8});
+    for (int p = 0; p < max_fork_step; ++p) {
+      if (chain_ends_with_stop && p == K_valid - 1) break;
+      if (has_grammar && cand_toks[static_cast<size_t>(p)] != df_prop.toks[p]) continue;
+      try_build_fam(p, df_prop.alt_tok[p], df_prop.alt_prob[p],
+                    df_prop.alt_cont1[p], df_prop.alt_cont1_prob[p],
+                    df_prop.alt_cont2[p], df_prop.alt_cont2_prob[p],
+                    /*allow_low_ev=*/(eff_win_budget > 16 ? (p <= 3) : (p <= 1)));
+      if (p == 0) {
+        for (int rk = 2; rk < DFlashProposal::kRootTopK; ++rk) {
+          const int32_t rt = df_prop.root_rank_tok[rk];
+          if (rt < 0) break;
+          const int32_t rc1 = (rk < 12) ? df_prop.root_rank_cont1[rk] : -1;
+          const float rp1 = (rk < 12) ? df_prop.root_rank_cont1_prob[rk] : 0.0f;
+          const int32_t rc2 = (rk < 8) ? df_prop.root_rank_cont2[rk] : -1;
+          const float rp2 = (rk < 8) ? df_prop.root_rank_cont2_prob[rk] : 0.0f;
+          try_build_fam(0, rt, df_prop.root_rank_prob[rk], rc1, rp1, rc2, rp2, /*allow_low_ev=*/true);
+        }
+      } else if (p == 1) {
+        for (int rk = 2; rk < DFlashProposal::kStep1TopK; ++rk) {
+          const int32_t st = df_prop.step1_rank_tok[rk];
+          if (st < 0) break;
+          try_build_fam(1, st, df_prop.step1_rank_prob[rk],
+                        df_prop.step1_rank_cont1[rk], df_prop.step1_rank_cont1_prob[rk],
+                        -1, 0.0f, /*allow_low_ev=*/true);
+        }
+      } else if (p == 2 && eff_win_budget > 16 && cal_exp <= 1.15) {
+        for (int rk = 2; rk < DFlashProposal::kStep2TopK; ++rk) {
+          const int32_t st = df_prop.step2_rank_tok[rk];
+          if (st < 0) break;
+          try_build_fam(2, st, df_prop.step2_rank_prob[rk], -1, 0.0f, -1, 0.0f, /*allow_low_ev=*/false);
+        }
+      } else if (p == 3 && eff_win_budget > 16 && cal_exp <= 1.15) {
+        for (int rk = 2; rk < DFlashProposal::kStep3TopK; ++rk) {
+          const int32_t st = df_prop.step3_rank_tok[rk];
+          if (st < 0) break;
+          try_build_fam(3, st, df_prop.step3_rank_prob[rk], -1, 0.0f, -1, 0.0f, /*allow_low_ev=*/false);
+        }
+      }
+    }
+
+    const double dms = std::max(0.5, in.dms);
+    int cand_buckets[3];
+    int n_cb = 0;
+    for (int raw_b : {8, 16, 32}) {
+      const int b = std::min(raw_b, eff_win_budget);
+      if (b >= 2 && (n_cb == 0 || cand_buckets[n_cb - 1] != b)) {
+        cand_buckets[n_cb++] = b;
+      }
+    }
+
+    double best_score = -1.0;
+    int best_B = cand_buckets[std::max(0, n_cb - 1)];
+    int best_L = std::min(K_valid, eff_win_budget - 1);
+    std::vector<int> best_take(fams.size(), 0);
+    std::vector<int> cur_take(fams.size(), 0);
+
+    for (int bi = 0; bi < n_cb; ++bi) {
+      const int B = cand_buckets[bi];
+      const int L_max = std::min(K_valid, B - 1);
+      const int L_min = (cal_exp > 1.15 && reach[2] < 0.25)
+                            ? ((B >= 8 && L_max >= 2 && reach[1] >= 0.25) ? 2 : 1)
+                            : ((B >= 8 && L_max >= 3 && reach[1] >= 0.25) ? 3 : 1);
+      for (int L = L_min; L <= L_max; ++L) {
+        double e_tau = 1.0;
+        for (int s = 0; s < L; ++s) {
+          e_tau += std::pow(reach[static_cast<size_t>(s + 1)], gamma);
+        }
+        std::fill(cur_take.begin(), cur_take.end(), 0);
+        const int free_slots = (B - 1) - L;
+        int used_extra = 0;
+        for (int sl = 0; sl < free_slots; ++sl) {
+          int best_f = -1;
+          double best_ev = -1.0;
+          for (size_t fi = 0; fi < fams.size(); ++fi) {
+            if (fams[fi].parent_step >= L) continue;
+            const int d = cur_take[fi];
+            if (d < fams[fi].len && fams[fi].ev[d] > best_ev) {
+              best_ev = fams[fi].ev[d];
+              best_f = static_cast<int>(fi);
+            }
+          }
+          if (best_f < 0) break;
+          cur_take[static_cast<size_t>(best_f)] += 1;
+          e_tau += best_ev;
+          ++used_extra;
+        }
+        const int actual_rows = 1 + L + used_extra;
+        const double cost_ms = estimate_verify_ms(actual_rows) + dms + 0.20;
+        const double score = e_tau / cost_ms;
+        if (score > best_score) {
+          best_score = score;
+          best_B = B;
+          best_L = L;
+          best_take = cur_take;
+        }
+      }
+    }
+
+    std::vector<int32_t> final_chain(cand_toks.begin(), cand_toks.begin() + best_L);
+    int total_branch_nodes = 0;
+    for (size_t fi = 0; fi < fams.size(); ++fi) {
+      if (fams[fi].parent_step < best_L) total_branch_nodes += best_take[fi];
+    }
+    if (!has_grammar && in.dflash_suffix_on && in.suffix_drafter != nullptr && best_L >= 3) {
+      const int max_sfx_cap = std::max(best_L, (eff_win_budget - 1) - total_branch_nodes);
+      if (static_cast<int>(final_chain.size()) < max_sfx_cap) {
+        apply_suffix_extend(in.suffix_drafter->history().data(),
+                            static_cast<int>(in.suffix_drafter->history().size()),
+                            in.cur_tok, is_stop_tok, max_sfx_cap, final_chain, best_B);
+      }
+    }
+
+    const int final_L = static_cast<int>(final_chain.size());
+    for (int step = 0; step < final_L; ++step) {
+      const int nid = static_cast<int>(tree.tokens.size());
+      tree.parent.push_back(nid - 1);
+      tree.tokens.push_back(final_chain[static_cast<size_t>(step)]);
+      node_stoch_step[static_cast<size_t>(nid)] = -1;
+      if (has_grammar) node_states.push_back(g_chain[static_cast<size_t>(step + 1)]);
+    }
+    primary_chain_len = final_L;
+
+    std::vector<int> fam_last_nid(fams.size(), -1);
+    for (size_t fi = 0; fi < fams.size(); ++fi) {
+      const int tk = best_take[fi];
+      if (tk <= 0 || fams[fi].parent_step >= best_L) continue;
+      int cur_p = fams[fi].parent_step;
+      for (int d = 0; d < tk && static_cast<int>(tree.tokens.size()) < eff_win_budget; ++d) {
+        const int nid = static_cast<int>(tree.tokens.size());
+        tree.parent.push_back(cur_p);
+        tree.tokens.push_back(fams[fi].tok[d]);
+        node_stoch_step[static_cast<size_t>(nid)] = -1;
+        if (has_grammar) node_states.push_back(fams[fi].gst[d]);
+        cur_p = nid;
+      }
+      fam_last_nid[fi] = cur_p;
+    }
+
+    if (in.recycling != nullptr && !has_grammar && tree.tokens.size() >= 2) {
+      const int cur_m = static_cast<int>(tree.tokens.size());
+      const int hw_tile_cap = std::min(eff_win_budget, std::max(best_B, (cur_m <= 8) ? 8 : ((cur_m <= 16) ? 16 : 32)));
+      auto has_child = [&](int p_nid, int32_t tk) -> bool {
+        for (size_t i = static_cast<size_t>(p_nid + 1); i < tree.tokens.size(); ++i) {
+          if (tree.parent[i] == p_nid && tree.tokens[i] == tk) return true;
+        }
+        return false;
+      };
+      for (int p = 0; p <= final_L && static_cast<int>(tree.tokens.size()) < hw_tile_cap; ++p) {
+        const int32_t tok_p = tree.tokens[static_cast<size_t>(p)];
+        const int32_t prev_p = (p == 0) ? in.prev_root_tok : tree.tokens[static_cast<size_t>(p - 1)];
+        const auto prop = in.recycling->propose_continuation(tok_p, prev_p, 0.0f, -1, 0.45f);
+        if (prop.source != TokenRecyclingCache::kNone && prop.top1 >= 0 &&
+            !is_stop_tok(prop.top1) && !has_child(p, prop.top1)) {
+          const int nid = static_cast<int>(tree.tokens.size());
+          tree.parent.push_back(p);
+          tree.tokens.push_back(prop.top1);
+          node_stoch_step[static_cast<size_t>(nid)] = -1;
+          if (static_cast<int>(tree.tokens.size()) < hw_tile_cap &&
+              (prop.source == TokenRecyclingCache::kCarryover || prop.source == TokenRecyclingCache::kTrigram)) {
+            const auto prop2 = in.recycling->propose_continuation(prop.top1, tok_p, 0.0f, -1, 0.45f);
+            if (prop2.source != TokenRecyclingCache::kNone && prop2.top1 >= 0 && !is_stop_tok(prop2.top1)) {
+              const int nid2 = static_cast<int>(tree.tokens.size());
+              tree.parent.push_back(nid);
+              tree.tokens.push_back(prop2.top1);
+              node_stoch_step[static_cast<size_t>(nid2)] = -1;
+            }
+          }
+        }
+      }
+    }
+
+    if (tree.tokens.size() >= 2) {
+      const int cur_m = static_cast<int>(tree.tokens.size());
+      const int hw_tile_cap = std::min(eff_win_budget, std::max(best_B, (cur_m <= 8) ? 8 : ((cur_m <= 16) ? 16 : 32)));
+      auto has_child = [&](int p_nid, int32_t tk) -> bool {
+        for (size_t i = static_cast<size_t>(p_nid + 1); i < tree.tokens.size(); ++i) {
+          if (tree.parent[i] == p_nid && tree.tokens[i] == tk) return true;
+        }
+        return false;
+      };
+      int chain_tail_step = (final_L == best_L) ? best_L : K_valid;
+      int chain_tail_nid = final_L;
+      while (static_cast<int>(tree.tokens.size()) < hw_tile_cap) {
+        int best_f = -1;
+        double best_ev = -1.0;
+        for (size_t fi = 0; fi < fams.size(); ++fi) {
+          if (fams[fi].parent_step >= best_L) continue;
+          const int d = best_take[fi];
+          if (d >= fams[fi].len) continue;
+          const int parent_nid = (d == 0) ? fams[fi].parent_step : fam_last_nid[fi];
+          if (parent_nid < 0 || has_child(parent_nid, fams[fi].tok[d])) {
+            best_take[fi] = fams[fi].len;
+            continue;
+          }
+          if (fams[fi].ev[d] > best_ev) {
+            best_ev = fams[fi].ev[d];
+            best_f = static_cast<int>(fi);
+          }
+        }
+        if (chain_tail_step < K_valid && has_child(chain_tail_nid, cand_toks[static_cast<size_t>(chain_tail_step)])) {
+          chain_tail_step = K_valid;
+        }
+        const double tail_ev = (chain_tail_step < K_valid)
+                                   ? std::pow(reach[static_cast<size_t>(chain_tail_step + 1)], gamma)
+                                   : -1.0;
+        if (best_f < 0 && tail_ev < 0.0) break;
+        if (tail_ev >= best_ev && chain_tail_step < K_valid) {
+          const int nid = static_cast<int>(tree.tokens.size());
+          tree.parent.push_back(chain_tail_nid);
+          tree.tokens.push_back(cand_toks[static_cast<size_t>(chain_tail_step)]);
+          node_stoch_step[static_cast<size_t>(nid)] = -1;
+          if (has_grammar) node_states.push_back(g_chain[static_cast<size_t>(chain_tail_step + 1)]);
+          chain_tail_nid = nid;
+          ++chain_tail_step;
+          primary_chain_len = std::max(primary_chain_len, chain_tail_step);
+        } else {
+          const int d = best_take[static_cast<size_t>(best_f)];
+          const int parent_nid = (d == 0) ? fams[static_cast<size_t>(best_f)].parent_step
+                                          : fam_last_nid[static_cast<size_t>(best_f)];
+          const int nid = static_cast<int>(tree.tokens.size());
+          tree.parent.push_back(parent_nid);
+          tree.tokens.push_back(fams[static_cast<size_t>(best_f)].tok[d]);
+          node_stoch_step[static_cast<size_t>(nid)] = -1;
+          if (has_grammar) node_states.push_back(fams[static_cast<size_t>(best_f)].gst[d]);
+          fam_last_nid[static_cast<size_t>(best_f)] = nid;
+          best_take[static_cast<size_t>(best_f)] += 1;
+        }
+      }
+    }
+  }
+}
+
 SpecResult generate_speculative(engine::HybridDenseEngine& target,
                                 engine::HybridDenseEngine* companion_drafter,
                                 std::span<const int32_t> prompt,
@@ -856,13 +1372,21 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
   SpecResult res;
   if (max_new_tokens <= 0) return res;
 
+  int cand_reuse = cfg.reuse_prefix_len;
+  if (cand_reuse > 0 && target.spec().family == model::Family::Gemma4) {
+    for (const auto& sp : cfg.mm_spans) {
+      if (sp.num_tokens > 0 && sp.token_offset < cand_reuse && cand_reuse < sp.token_offset + sp.num_tokens) {
+        cand_reuse = sp.token_offset;
+      }
+    }
+  }
   int reuse_n = 0;
-  if (cfg.reuse_prefix_len > 0 &&
-      cfg.reuse_prefix_len < static_cast<int>(prompt.size()) &&
-      target.can_reuse_kv_prefix(cfg.reuse_prefix_len) &&
-      (!companion_drafter || companion_drafter->can_reuse_kv_prefix(cfg.reuse_prefix_len)) &&
-      (!dflash_drafter || dflash_drafter->can_reuse_kv_prefix(cfg.reuse_prefix_len))) {
-    reuse_n = cfg.reuse_prefix_len;
+  if (cand_reuse > 0 &&
+      cand_reuse < static_cast<int>(prompt.size()) &&
+      target.can_reuse_kv_prefix(cand_reuse) &&
+      (!companion_drafter || companion_drafter->can_reuse_kv_prefix(cand_reuse)) &&
+      (!dflash_drafter || dflash_drafter->can_reuse_kv_prefix(cand_reuse))) {
+    reuse_n = cand_reuse;
     target.truncate_kv(reuse_n);
     if (companion_drafter) companion_drafter->truncate_kv(reuse_n);
     if (dflash_drafter) dflash_drafter->truncate_kv(reuse_n);
@@ -1142,7 +1666,7 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
               (target.shared_output_head().type == static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4)) &&
               target.shared_output_head().fitq_sp;
           const bool prose_fast_head =
-              (!head_is_single_read_m16) && prose_now && !has_grammar && !force_full_chain &&
+              greedy && (!head_is_single_read_m16) && prose_now && !has_grammar && !force_full_chain &&
               (prose_rounds_seen >= 2) && (recent_tau_ema < 5.5);
           const int df_head_cap = prose_fast_head ? std::min(8, df_run_sz - 1) : 0;
           dflash_drafter->propose_block(cur_tok, df_run_sz, df_toks.data(),
@@ -1216,513 +1740,31 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
             }
           }
 
-          tree.tokens.push_back(cur_tok);
-          tree.parent.push_back(-1);
-          if (has_grammar) node_states.push_back(g_state);
-
-          const int K_cap = std::min(win_budget - 1,
-                                     has_grammar && gram_jump_on ? (engine::kMaxSpecWindow - 1)
-                                                                 : static_cast<int>(df_prop.n_draft));
-          std::array<JsonGrammarState, engine::kMaxSpecWindow> g_chain{};
-          if (has_grammar) g_chain[0] = g_state;
-
-          std::vector<int32_t> cand_toks;
-          std::vector<float> cand_probs;
-          std::vector<int32_t> cand_stoch;
-          cand_toks.reserve(static_cast<size_t>(K_cap));
-          cand_probs.reserve(static_cast<size_t>(K_cap));
-          cand_stoch.reserve(static_cast<size_t>(K_cap));
-
-          int grammar_blocked_step = -1;
-          bool chain_ends_with_stop = false;
-          bool on_stoch_chain = !greedy;
-
-          for (int step = 0; step < K_cap; ) {
-            const bool have_df = (step < df_prop.n_draft);
-            const int32_t d_out = have_df ? df_prop.toks[step] : -1;
-            bool primary_ok = have_df;
-            if (primary_ok && has_grammar) {
-              primary_ok = is_stop_tok(d_out)
-                               ? cfg.grammar->can_end(g_chain[static_cast<size_t>(step)])
-                               : cfg.grammar->is_token_allowed(g_chain[static_cast<size_t>(step)], d_out);
-            }
-            if (primary_ok) {
-              if (is_stop_tok(d_out)) {
-                if (!greedy && on_stoch_chain) {
-                  cand_toks.push_back(d_out);
-                  cand_probs.push_back(df_prop.probs[step]);
-                  cand_stoch.push_back(step);
-                  chain_ends_with_stop = true;
-                  if (has_grammar) g_chain[static_cast<size_t>(step + 1)] = g_chain[static_cast<size_t>(step)];
-                }
-                break;
-              }
-              cand_toks.push_back(d_out);
-              cand_probs.push_back(df_prop.probs[step]);
-              cand_stoch.push_back(on_stoch_chain ? step : -1);
-              if (has_grammar) {
-                g_chain[static_cast<size_t>(step + 1)] = cfg.grammar->advance(g_chain[static_cast<size_t>(step)], d_out);
-              }
-              ++step;
-              continue;
-            }
-
-            if (!has_grammar) break;
-
-            // Grammar-guided rescue: (a) Full Top-16 DFlash-2 candidate scan (greedy), then (b) Lossless Grammar Jump-Forward!
-            int32_t rescued = -1;
-            if (greedy && have_df && !df_sparse_ids.empty()) {
-              const size_t sb = static_cast<size_t>(step) * sel_top_k;
-              for (int j = 0; j < sel_top_k; ++j) {
-                const int32_t cid = df_sparse_ids[sb + j];
-                if (cid >= 0 && !is_stop_tok(cid) &&
-                    cfg.grammar->is_token_allowed(g_chain[static_cast<size_t>(step)], cid)) {
-                  rescued = cid;
-                  break;
-                }
-              }
-            }
-            if (rescued >= 0) {
-              cand_toks.push_back(rescued);
-              cand_probs.push_back(0.72f);
-              cand_stoch.push_back(-1);
-              g_chain[static_cast<size_t>(step + 1)] = cfg.grammar->advance(g_chain[static_cast<size_t>(step)], rescued);
-              on_stoch_chain = false;
-              ++step;
-              continue;
-            }
-
-            if (gram_jump_on && (greedy || !on_stoch_chain || !have_df)) {
-              const auto jf = cfg.grammar->forced_tokens(g_chain[static_cast<size_t>(step)], K_cap - step);
-              if (!jf.empty()) {
-                on_stoch_chain = false;
-                bool hit_stop = false;
-                for (int32_t ft : jf) {
-                  if (step >= K_cap) break;
-                  if (is_stop_tok(ft)) {
-                    hit_stop = true;
-                    break;
-                  }
-                  cand_toks.push_back(ft);
-                  cand_probs.push_back(0.995f);
-                  cand_stoch.push_back(-1);
-                  g_chain[static_cast<size_t>(step + 1)] = cfg.grammar->advance(g_chain[static_cast<size_t>(step)], ft);
-                  ++step;
-                }
-                if (hit_stop) break;
-                continue;
-              }
-            }
-
-            if (on_stoch_chain && have_df) {
-              grammar_blocked_step = step;
-            }
-            break;
-          }
-
-          const int K_valid = static_cast<int>(cand_toks.size());
-
-          if (K_valid == 0) {
-            if (!greedy && grammar_blocked_step == 0) {
-              dflash2_early_reject_step = 0;
-            }
-          } else if (force_full_chain) {
-            for (int step = 0; step < K_valid; ++step) {
-              const int nid = static_cast<int>(tree.tokens.size());
-              tree.parent.push_back(nid - 1);
-              tree.tokens.push_back(cand_toks[static_cast<size_t>(step)]);
-              node_stoch_step[static_cast<size_t>(nid)] = cand_stoch[static_cast<size_t>(step)];
-              if (has_grammar) node_states.push_back(g_chain[static_cast<size_t>(step + 1)]);
-            }
-            primary_chain_len = K_valid;
-            if (!greedy && grammar_blocked_step == K_valid) {
-              dflash2_early_reject_leaf = K_valid;
-              dflash2_early_reject_step = K_valid;
-            }
-          } else {
-            // VoltaXceed `cutoff_mode = 2` Bucket-Cost + Multi-Branch EV Optimizer (relax-aware `gamma` + online calibration!):
-            const double gamma = (eff_relax_r > 0.0f)
-                                     ? (prose_now ? 0.78 : 0.72)
-                                     : (prose_now ? 1.25 : 1.12);
-            const double branch_scale = greedy ? 1.0 : 0.35;
-            const double kMinBranchEv = (win_budget > 16) ? 0.00025 : 0.002;
-
-            // Dual-regime live overconfidence calibration (100% lossless!):
-            // 1) High-p0 regime (`ema_pred_p0 >= 0.72`, e.g. EN Prose `0.80` vs `0.59`): gentle linear `cal_alpha`
-            //    (preserves long primary chains while lightly boosting Root `r2..r16`).
-            // 2) Low-p0 / Low-hit regime (`ema_pred_p0 < 0.72 && ema_true_hit0 < 0.54`, e.g. KO Prose `0.66` vs `0.47`):
-            //    power-law `p^cal_exp` preserves near-certain tokens (`0.98^1.82 = 0.964`) while shifting uncertain
-            //    mid/low-p0 rounds to wide Root `r2..r16` & Step-1 branches without touching EN Prose / Code / Structured!
-            double cal_alpha = 1.0;
-            double cal_exp = 1.0;
-            double root_br_boost = 1.0;
-            double step1_br_boost = 1.0;
-            if (greedy && eff_relax_r <= 0.0f && cal_obs >= 2 && (ema_pred_p0 - ema_true_hit0) >= 0.08) {
-              if (ema_pred_p0 >= 0.72) {
-                const double raw_ratio = ema_true_hit0 / std::max(0.25, ema_pred_p0);
-                cal_alpha = std::clamp(raw_ratio, 0.76, 1.0);
-                const double p0_raw = clamp_prob_d(cand_probs[0]);
-                const double p0_cal = std::clamp(p0_raw * cal_alpha, 0.25, 0.98);
-                const double miss_cal = std::max(0.05, 1.0 - p0_cal);
-                double sum_br_raw = 0.0;
-                for (int rk = 1; rk < DFlashProposal::kRootTopK; ++rk) {
-                  if (df_prop.root_rank_tok[rk] < 0) break;
-                  sum_br_raw += std::pow(clamp_prob_d(df_prop.root_rank_prob[rk]), 0.70);
-                }
-                if (sum_br_raw > 1e-6) {
-                  root_br_boost = std::clamp((miss_cal * 0.75) / sum_br_raw, 1.0, 2.2);
-                }
-              } else if (ema_pred_p0 >= 0.40 && ema_true_hit0 < 0.54) {
-                const double p_e = std::clamp(ema_pred_p0, 0.25, 0.72);
-                const double h_e = std::clamp(ema_true_hit0, 0.12, p_e - 0.01);
-                cal_exp = std::clamp(std::log(h_e) / std::log(p_e), 1.0, 2.2);
-                const double p0_raw = clamp_prob_d(cand_probs[0]);
-                const double p0_cal = std::clamp(std::pow(p0_raw, cal_exp), 0.15, 0.985);
-                const double miss_cal = std::max(0.05, 1.0 - p0_cal);
-                double sum_br_raw = 0.0;
-                for (int rk = 1; rk < DFlashProposal::kRootTopK; ++rk) {
-                  if (df_prop.root_rank_tok[rk] < 0) break;
-                  sum_br_raw += std::pow(clamp_prob_d(df_prop.root_rank_prob[rk]), 0.70);
-                }
-                if (sum_br_raw > 1e-6) {
-                  root_br_boost = std::clamp((miss_cal * 0.90) / sum_br_raw, 1.0, 3.0);
-                }
-                step1_br_boost = std::clamp(1.0 + (cal_exp - 1.0) * 0.65, 1.0, 1.8);
-              }
-            }
-            // On wide `M = 32` (`win_budget > 16`) single-read Blackwell verification:
-            // Unlock `NP = 4` (`eff_win_budget = 32`) on branching Prose (`prose_now`) and Grammar Jump-Forward chains
-            // (`K_valid > 15`, e.g. Guided JSON jumping to 17..31 tokens!), while keeping `NP = 2` (`eff_win_budget = 16`,
-            // full 15-token primary chain) on non-prose `K_valid <= 15` (Structured / Code / Free JSON)!
-            auto cal_prob = [&](float p_raw) -> double {
-              const double p = clamp_prob_d(p_raw);
-              return (cal_exp > 1.0) ? std::clamp(std::pow(p, cal_exp), 1e-6, 0.995)
-                                     : std::clamp(p * cal_alpha, 1e-6, 0.995);
-            };
-
-            std::array<double, engine::kMaxSpecWindow> reach{};
-            reach[0] = 1.0;
-            for (int s = 0; s < K_valid; ++s) {
-              reach[static_cast<size_t>(s + 1)] = reach[static_cast<size_t>(s)] * cal_prob(cand_probs[static_cast<size_t>(s)]);
-            }
-            const int eff_win_budget =
-                (win_budget > 16 && !prose_now && K_valid <= 15) ? 16 : win_budget;
-            const double br_gamma =
-                (cal_exp > 1.15) ? 1.0 : ((prose_now && eff_win_budget > 16 && eff_relax_r <= 0.0f) ? 1.0 : gamma);
-            const double eff_min_branch_ev =
-                (cal_exp > 1.15) ? 0.002 : ((eff_win_budget > 16) ? kMinBranchEv : 0.002);
-
-            struct BranchFam {
-              int parent_step = 0;
-              int len = 0;
-              int32_t tok[3] = {-1, -1, -1};
-              double ev[3] = {0.0, 0.0, 0.0};
-              JsonGrammarState gst[3] = {};
-            };
-            std::vector<BranchFam> fams;
-            fams.reserve(32);
-
-            auto fam_sib_exists = [&](int p_step, int32_t t0) -> bool {
-              if (p_step < K_valid && cand_toks[static_cast<size_t>(p_step)] == t0) return true;
-              for (const auto& ef : fams) {
-                if (ef.parent_step == p_step && ef.tok[0] == t0) return true;
-              }
-              return false;
-            };
-
-            auto try_build_fam = [&](int p_step, int32_t t0, float p0,
-                                     int32_t t1, float p1, int32_t t2, float p2,
-                                     bool allow_low_ev = false) {
-              if (t0 < 0 || is_stop_tok(t0) || fam_sib_exists(p_step, t0)) return;
-              JsonGrammarState gs0 = has_grammar ? g_chain[static_cast<size_t>(p_step)] : JsonGrammarState{};
-              if (has_grammar && !cfg.grammar->is_token_allowed(gs0, t0)) return;
-              const double eff_p0 = (p_step == 0 && root_br_boost > 1.0)
-                                        ? std::min(0.85, std::pow(clamp_prob_d(p0), 0.70) * root_br_boost)
-                                        : ((p_step == 1 && step1_br_boost > 1.0)
-                                               ? std::min(0.75, std::pow(clamp_prob_d(p0), 0.80) * step1_br_boost)
-                                               : clamp_prob_d(p0));
-              const double pq0 = reach[static_cast<size_t>(p_step)] * clamp_prob_d(eff_p0 * branch_scale);
-              const double ev0 = std::pow(pq0, br_gamma);
-              if (!allow_low_ev && ev0 < eff_min_branch_ev) return;
-
-              BranchFam bf;
-              bf.parent_step = p_step;
-              bf.tok[0] = t0;
-              bf.ev[0] = ev0;
-              if (has_grammar) bf.gst[0] = cfg.grammar->advance(gs0, t0);
-              bf.len = 1;
-
-              if (t1 >= 0 && !is_stop_tok(t1) &&
-                  (!has_grammar || cfg.grammar->is_token_allowed(bf.gst[0], t1))) {
-                const double pq1 = pq0 * cal_prob(p1);
-                const double ev1 = std::pow(pq1, br_gamma);
-                if (allow_low_ev || ev1 >= eff_min_branch_ev) {
-                  bf.tok[1] = t1;
-                  bf.ev[1] = ev1;
-                  if (has_grammar) bf.gst[1] = cfg.grammar->advance(bf.gst[0], t1);
-                  bf.len = 2;
-
-                  if (t2 >= 0 && !is_stop_tok(t2) &&
-                      (!has_grammar || cfg.grammar->is_token_allowed(bf.gst[1], t2))) {
-                    const double pq2 = pq1 * cal_prob(p2);
-                    const double ev2 = std::pow(pq2, br_gamma);
-                    if (allow_low_ev || ev2 >= eff_min_branch_ev) {
-                      bf.tok[2] = t2;
-                      bf.ev[2] = ev2;
-                      if (has_grammar) bf.gst[2] = cfg.grammar->advance(bf.gst[1], t2);
-                      bf.len = 3;
-                    }
-                  }
-                }
-              }
-              fams.push_back(bf);
-            };
-
-            const int max_fork_step = std::min({K_valid, static_cast<int>(df_prop.n_draft), (eff_win_budget > 16) ? 14 : 8});
-            for (int p = 0; p < max_fork_step; ++p) {
-              if (chain_ends_with_stop && p == K_valid - 1) break;
-              if (has_grammar && cand_toks[static_cast<size_t>(p)] != df_prop.toks[p]) continue;
-              try_build_fam(p, df_prop.alt_tok[p], df_prop.alt_prob[p],
-                            df_prop.alt_cont1[p], df_prop.alt_cont1_prob[p],
-                            df_prop.alt_cont2[p], df_prop.alt_cont2_prob[p],
-                            /*allow_low_ev=*/(eff_win_budget > 16 ? (p <= 3) : (p <= 1)));
-              if (p == 0) {
-                for (int rk = 2; rk < DFlashProposal::kRootTopK; ++rk) {
-                  const int32_t rt = df_prop.root_rank_tok[rk];
-                  if (rt < 0) break;
-                  const int32_t rc1 = (rk < 12) ? df_prop.root_rank_cont1[rk] : -1;
-                  const float rp1 = (rk < 12) ? df_prop.root_rank_cont1_prob[rk] : 0.0f;
-                  const int32_t rc2 = (rk < 8) ? df_prop.root_rank_cont2[rk] : -1;
-                  const float rp2 = (rk < 8) ? df_prop.root_rank_cont2_prob[rk] : 0.0f;
-                  try_build_fam(0, rt, df_prop.root_rank_prob[rk], rc1, rp1, rc2, rp2, /*allow_low_ev=*/true);
-                }
-              } else if (p == 1) {
-                for (int rk = 2; rk < DFlashProposal::kStep1TopK; ++rk) {
-                  const int32_t st = df_prop.step1_rank_tok[rk];
-                  if (st < 0) break;
-                  try_build_fam(1, st, df_prop.step1_rank_prob[rk],
-                                df_prop.step1_rank_cont1[rk], df_prop.step1_rank_cont1_prob[rk],
-                                -1, 0.0f, /*allow_low_ev=*/true);
-                }
-              } else if (p == 2 && eff_win_budget > 16 && cal_exp <= 1.15) {
-                for (int rk = 2; rk < DFlashProposal::kStep2TopK; ++rk) {
-                  const int32_t st = df_prop.step2_rank_tok[rk];
-                  if (st < 0) break;
-                  try_build_fam(2, st, df_prop.step2_rank_prob[rk], -1, 0.0f, -1, 0.0f, /*allow_low_ev=*/false);
-                }
-              } else if (p == 3 && eff_win_budget > 16 && cal_exp <= 1.15) {
-                for (int rk = 2; rk < DFlashProposal::kStep3TopK; ++rk) {
-                  const int32_t st = df_prop.step3_rank_tok[rk];
-                  if (st < 0) break;
-                  try_build_fam(3, st, df_prop.step3_rank_prob[rk], -1, 0.0f, -1, 0.0f, /*allow_low_ev=*/false);
-                }
-              }
-            }
-
-            const double dms = std::max(0.5, dflash_drafter->last_propose_ms());
-            // Volta `sm_70` `m8n8k4` executes `M = 2..8` in 1 HMMA pass and `M = 9..16` in 2 HMMA passes:
-            // never truncate to `B = 2/4` and waste free `m8` Tensor Core verification slots!
-            int cand_buckets[3];
-            int n_cb = 0;
-            for (int raw_b : {8, 16, 32}) {
-              const int b = std::min(raw_b, eff_win_budget);
-              if (b >= 2 && (n_cb == 0 || cand_buckets[n_cb - 1] != b)) {
-                cand_buckets[n_cb++] = b;
-              }
-            }
-
-            double best_score = -1.0;
-            int best_B = cand_buckets[std::max(0, n_cb - 1)];
-            int best_L = std::min(K_valid, eff_win_budget - 1);
-            std::vector<int> best_take(fams.size(), 0);
-            std::vector<int> cur_take(fams.size(), 0);
-
-            for (int bi = 0; bi < n_cb; ++bi) {
-              const int B = cand_buckets[bi];
-              const int L_max = std::min(K_valid, B - 1);
-              const int L_min = (cal_exp > 1.15 && reach[2] < 0.25)
-                                    ? ((B >= 8 && L_max >= 2 && reach[1] >= 0.25) ? 2 : 1)
-                                    : ((B >= 8 && L_max >= 3 && reach[1] >= 0.25) ? 3 : 1);
-              for (int L = L_min; L <= L_max; ++L) {
-                double e_tau = 1.0;
-                for (int s = 0; s < L; ++s) {
-                  e_tau += std::pow(reach[static_cast<size_t>(s + 1)], gamma);
-                }
-                std::fill(cur_take.begin(), cur_take.end(), 0);
-                const int free_slots = (B - 1) - L;
-                int used_extra = 0;
-                for (int sl = 0; sl < free_slots; ++sl) {
-                  int best_f = -1;
-                  double best_ev = -1.0;
-                  for (size_t fi = 0; fi < fams.size(); ++fi) {
-                    if (fams[fi].parent_step >= L) continue;
-                    const int d = cur_take[fi];
-                    if (d < fams[fi].len && fams[fi].ev[d] > best_ev) {
-                      best_ev = fams[fi].ev[d];
-                      best_f = static_cast<int>(fi);
-                    }
-                  }
-                  if (best_f < 0) break;
-                  cur_take[static_cast<size_t>(best_f)] += 1;
-                  e_tau += best_ev;
-                  ++used_extra;
-                }
-                const int actual_rows = 1 + L + used_extra;
-                const double cost_ms = bucket_ewma.estimate_ms(actual_rows) + dms + 0.20;
-                const double score = e_tau / cost_ms;
-                if (score > best_score) {
-                  best_score = score;
-                  best_B = B;
-                  best_L = L;
-                  best_take = cur_take;
-                }
-              }
-            }
-
-            // Build primary chain `[1 .. best_L]` + optional VoltaXceed Suffix Tail Extension (`apply_suffix_extend`)!
-            std::vector<int32_t> final_chain(cand_toks.begin(), cand_toks.begin() + best_L);
-            int total_branch_nodes = 0;
-            for (size_t fi = 0; fi < fams.size(); ++fi) {
-              if (fams[fi].parent_step < best_L) total_branch_nodes += best_take[fi];
-            }
-            if (greedy && !has_grammar && dflash_suffix_on && best_L >= 3) {
-              const int max_sfx_cap = std::max(best_L, (eff_win_budget - 1) - total_branch_nodes);
-              if (static_cast<int>(final_chain.size()) < max_sfx_cap) {
-                apply_suffix_extend(suffix_drafter.history().data(),
-                                    static_cast<int>(suffix_drafter.history().size()),
-                                    cur_tok, is_stop_tok, max_sfx_cap, final_chain, best_B);
-              }
-            }
-
-            const int final_L = static_cast<int>(final_chain.size());
-            for (int step = 0; step < final_L; ++step) {
-              const int nid = static_cast<int>(tree.tokens.size());
-              tree.parent.push_back(nid - 1);
-              tree.tokens.push_back(final_chain[static_cast<size_t>(step)]);
-              node_stoch_step[static_cast<size_t>(nid)] = (step < best_L) ? cand_stoch[static_cast<size_t>(step)] : -1;
-              if (has_grammar) node_states.push_back(g_chain[static_cast<size_t>(step + 1)]);
-            }
-            primary_chain_len = final_L;
-            if (!greedy && best_L == K_valid && grammar_blocked_step == K_valid) {
-              dflash2_early_reject_leaf = best_L;
-              dflash2_early_reject_step = K_valid;
-            }
-
-            // Emit selected multi-branch backup subtrees in ascending `parent_step` order:
-            std::vector<int> fam_last_nid(fams.size(), -1);
-            for (size_t fi = 0; fi < fams.size(); ++fi) {
-              const int tk = best_take[fi];
-              if (tk <= 0 || fams[fi].parent_step >= best_L) continue;
-              int cur_p = fams[fi].parent_step;
-              for (int d = 0; d < tk && static_cast<int>(tree.tokens.size()) < eff_win_budget; ++d) {
-                const int nid = static_cast<int>(tree.tokens.size());
-                tree.parent.push_back(cur_p);
-                tree.tokens.push_back(fams[fi].tok[d]);
-                node_stoch_step[static_cast<size_t>(nid)] = -1;
-                if (has_grammar) node_states.push_back(fams[fi].gst[d]);
-                cur_p = nid;
-              }
-              fam_last_nid[fi] = cur_p;
-            }
-
-            // Free-Slot Hardware-Tile Filling (`0.00 ms` extra GEMM inside current `m8`, `m16`, or `m32` pass!):
-            // First fill any unused slots from Token Recycling, then from unselected DFlash-2 candidates / primary chain tail.
-            if (recycling && greedy && !has_grammar && tree.tokens.size() >= 2) {
-              const int cur_m = static_cast<int>(tree.tokens.size());
-              const int hw_tile_cap = std::min(eff_win_budget, std::max(best_B, (cur_m <= 8) ? 8 : ((cur_m <= 16) ? 16 : 32)));
-              auto has_child = [&](int p_nid, int32_t tk) -> bool {
-                for (size_t i = static_cast<size_t>(p_nid + 1); i < tree.tokens.size(); ++i) {
-                  if (tree.parent[i] == p_nid && tree.tokens[i] == tk) return true;
-                }
-                return false;
-              };
-              for (int p = 0; p <= final_L && static_cast<int>(tree.tokens.size()) < hw_tile_cap; ++p) {
-                const int32_t tok_p = tree.tokens[static_cast<size_t>(p)];
-                const int32_t prev_p = (p == 0) ? prev_root_tok : tree.tokens[static_cast<size_t>(p - 1)];
-                const auto prop = recycling->propose_continuation(tok_p, prev_p, 0.0f, -1, 0.45f);
-                if (prop.source != TokenRecyclingCache::kNone && prop.top1 >= 0 &&
-                    !is_stop_tok(prop.top1) && !has_child(p, prop.top1)) {
-                  const int nid = static_cast<int>(tree.tokens.size());
-                  tree.parent.push_back(p);
-                  tree.tokens.push_back(prop.top1);
-                  node_stoch_step[static_cast<size_t>(nid)] = -1;
-                  if (static_cast<int>(tree.tokens.size()) < hw_tile_cap &&
-                      (prop.source == TokenRecyclingCache::kCarryover || prop.source == TokenRecyclingCache::kTrigram)) {
-                    const auto prop2 = recycling->propose_continuation(prop.top1, tok_p, 0.0f, -1, 0.45f);
-                    if (prop2.source != TokenRecyclingCache::kNone && prop2.top1 >= 0 && !is_stop_tok(prop2.top1)) {
-                      const int nid2 = static_cast<int>(tree.tokens.size());
-                      tree.parent.push_back(nid);
-                      tree.tokens.push_back(prop2.top1);
-                      node_stoch_step[static_cast<size_t>(nid2)] = -1;
-                    }
-                  }
-                }
-              }
-            }
-
-            if (tree.tokens.size() >= 2) {
-              const int cur_m = static_cast<int>(tree.tokens.size());
-              const int hw_tile_cap = std::min(eff_win_budget, std::max(best_B, (cur_m <= 8) ? 8 : ((cur_m <= 16) ? 16 : 32)));
-              auto has_child = [&](int p_nid, int32_t tk) -> bool {
-                for (size_t i = static_cast<size_t>(p_nid + 1); i < tree.tokens.size(); ++i) {
-                  if (tree.parent[i] == p_nid && tree.tokens[i] == tk) return true;
-                }
-                return false;
-              };
-              int chain_tail_step = (final_L == best_L) ? best_L : K_valid;
-              int chain_tail_nid = final_L;
-              while (static_cast<int>(tree.tokens.size()) < hw_tile_cap) {
-                int best_f = -1;
-                double best_ev = -1.0;
-                for (size_t fi = 0; fi < fams.size(); ++fi) {
-                  if (fams[fi].parent_step >= best_L) continue;
-                  const int d = best_take[fi];
-                  if (d >= fams[fi].len) continue;
-                  const int parent_nid = (d == 0) ? fams[fi].parent_step : fam_last_nid[fi];
-                  if (parent_nid < 0 || has_child(parent_nid, fams[fi].tok[d])) {
-                    best_take[fi] = fams[fi].len;
-                    continue;
-                  }
-                  if (fams[fi].ev[d] > best_ev) {
-                    best_ev = fams[fi].ev[d];
-                    best_f = static_cast<int>(fi);
-                  }
-                }
-                if (chain_tail_step < K_valid && has_child(chain_tail_nid, cand_toks[static_cast<size_t>(chain_tail_step)])) {
-                  chain_tail_step = K_valid;
-                }
-                const double tail_ev = (chain_tail_step < K_valid)
-                                           ? std::pow(reach[static_cast<size_t>(chain_tail_step + 1)], gamma)
-                                           : -1.0;
-                if (best_f < 0 && tail_ev < 0.0) break;
-                if (tail_ev >= best_ev && chain_tail_step < K_valid) {
-                  const int nid = static_cast<int>(tree.tokens.size());
-                  tree.parent.push_back(chain_tail_nid);
-                  tree.tokens.push_back(cand_toks[static_cast<size_t>(chain_tail_step)]);
-                  node_stoch_step[static_cast<size_t>(nid)] = cand_stoch[static_cast<size_t>(chain_tail_step)];
-                  if (has_grammar) node_states.push_back(g_chain[static_cast<size_t>(chain_tail_step + 1)]);
-                  chain_tail_nid = nid;
-                  ++chain_tail_step;
-                  primary_chain_len = std::max(primary_chain_len, chain_tail_step);
-                  if (!greedy && chain_tail_step == K_valid && grammar_blocked_step == K_valid) {
-                    dflash2_early_reject_leaf = chain_tail_nid;
-                    dflash2_early_reject_step = K_valid;
-                  }
-                } else {
-                  const int d = best_take[static_cast<size_t>(best_f)];
-                  const int parent_nid = (d == 0) ? fams[static_cast<size_t>(best_f)].parent_step
-                                                  : fam_last_nid[static_cast<size_t>(best_f)];
-                  const int nid = static_cast<int>(tree.tokens.size());
-                  tree.parent.push_back(parent_nid);
-                  tree.tokens.push_back(fams[static_cast<size_t>(best_f)].tok[d]);
-                  node_stoch_step[static_cast<size_t>(nid)] = -1;
-                  if (has_grammar) node_states.push_back(fams[static_cast<size_t>(best_f)].gst[d]);
-                  fam_last_nid[static_cast<size_t>(best_f)] = nid;
-                  best_take[static_cast<size_t>(best_f)] += 1;
-                }
-              }
-            }
-          }
+          DFlashTreeBuildInput tbi;
+          tbi.cur_tok = cur_tok;
+          tbi.prev_root_tok = prev_root_tok;
+          tbi.win_budget = win_budget;
+          tbi.greedy = greedy;
+          tbi.force_full_chain = force_full_chain;
+          tbi.prose_now = prose_now;
+          tbi.eff_relax_r = eff_relax_r;
+          tbi.gram_jump_on = gram_jump_on;
+          tbi.dflash_suffix_on = dflash_suffix_on;
+          tbi.grammar = cfg.grammar;
+          tbi.g_state = g_state;
+          tbi.df_sparse_ids = df_sparse_ids.empty() ? nullptr : df_sparse_ids.data();
+          tbi.sel_top_k = sel_top_k;
+          tbi.suffix_drafter = &suffix_drafter;
+          tbi.recycling = recycling.get();
+          tbi.dms = dflash_drafter->last_propose_ms();
+          tbi.ema_pred_p0 = ema_pred_p0;
+          tbi.ema_true_hit0 = ema_true_hit0;
+          tbi.cal_obs = cal_obs;
+          build_dflash_verification_tree(
+              df_prop, tbi, is_stop_tok,
+              [&](int actual_rows) { return bucket_ewma.estimate_ms(actual_rows); },
+              tree, node_states, node_stoch_step,
+              primary_chain_len, dflash2_early_reject_leaf, dflash2_early_reject_step);
         }
       } else if (dflash_drafter) {
         // DFlash v1 (`!dflash2_sparse`) path:

@@ -80,6 +80,7 @@ struct VisionEncoderConfig {
   int explicit_vram_layers = -1;  // >= 0 overrides automatic layer count
   uint64_t vram_margin_bytes = 0; // Optional extra VRAM headroom to preserve (0 = auto WDDM margin)
   int max_soft_tokens = 0;        // Optional runtime override for Gemma 4 soft token budget / Muse max_image_tokens
+  int max_soft_tokens_cap = 0;    // Optional hard upper bound (e.g. Gemma 4 single-chunk prefill `max_batch` ceiling)
 };
 
 struct VisionPlacementSummary {

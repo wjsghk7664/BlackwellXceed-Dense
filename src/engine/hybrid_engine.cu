@@ -173,20 +173,6 @@ struct alignas(16) DecodeStepMeta {
   uint32_t tree_mask[kMaxSpecWindow];
 };
 
-struct DecodeGraphKey {
-  int M = 0;
-  uint8_t has_slots_swa = 0;
-  uint8_t has_slots_glob = 0;
-  uint8_t has_tree_mask = 0;
-  uint8_t last_token_logits_only = 0;
-  uint8_t need_host_logits = 0;
-  uint8_t want_top20 = 0;
-  uint8_t has_taps = 0;
-  uint8_t vtq_gpu_embd = 0;
-  uint8_t kv_split_bucket = 0;
-  bool operator==(const DecodeGraphKey& o) const = default;
-};
-
 struct DecodeGraphEntry {
   DecodeGraphKey key;
   int seen = 0;
@@ -2013,10 +1999,9 @@ struct HybridDenseEngine::Impl {
                     bool want_top20 = false,
                     bool skip_lm_head = false,
                     std::span<const MultimodalEmbedSpan> chunk_mm_spans = {}) {
-    const bool full_vram_decode = (!is_prefill_chunk) && (!has_offload_slices) &&
-                                  chunk_mm_spans.empty() &&
-                                  (M >= 1 && M <= kMaxSpecWindow) &&
-                                  (h_step_meta_pin != nullptr && d_step_meta != nullptr);
+    const bool full_vram_decode = can_use_full_vram_decode_graph(
+        is_prefill_chunk, skip_lm_head, has_offload_slices,
+        !chunk_mm_spans.empty(), M, (h_step_meta_pin != nullptr && d_step_meta != nullptr));
     bool gpu_vtq_deq = false;
     stage_embeddings_h2d_only(tokens, M, full_vram_decode, gpu_vtq_deq);
 
@@ -2067,7 +2052,7 @@ struct HybridDenseEngine::Impl {
             ? ((kv_split_bucket == 2) ? 8192 : ((kv_split_bucket == 1) ? 2048 : 0))
             : prefix_before;
     const int32_t* eff_d_vision_block_id = nullptr;
-    if (M >= 16 && spec.family == model::Family::Gemma4 && !chunk_mm_spans.empty() &&
+    if (M >= 1 && spec.family == model::Family::Gemma4 && !chunk_mm_spans.empty() &&
         d_vision_block_id != nullptr && M <= static_cast<int>(h_vision_block_id.size())) {
       std::fill_n(h_vision_block_id.data(), M, -1);
       int next_bid = 0;
@@ -2931,17 +2916,11 @@ struct HybridDenseEngine::Impl {
     };
 
     if (full_vram_decode && !cuda_graph_disabled) {
-      DecodeGraphKey key{};
-      key.M = M;
-      key.has_slots_swa = h_slots_swa ? 1 : 0;
-      key.has_slots_glob = h_slots_glob ? 1 : 0;
-      key.has_tree_mask = h_tree_mask ? 1 : 0;
-      key.last_token_logits_only = last_token_logits_only ? 1 : 0;
-      key.need_host_logits = need_host_logits ? 1 : 0;
-      key.want_top20 = want_top20 ? 1 : 0;
-      key.has_taps = (d_tap_bf16 != nullptr && !tap_layer_ids.empty()) ? 1 : 0;
-      key.vtq_gpu_embd = gpu_vtq_deq ? 1 : 0;
-      key.kv_split_bucket = kv_split_bucket;
+      const DecodeGraphKey key = make_decode_graph_key(
+          M, h_slots_swa != nullptr, h_slots_glob != nullptr, h_tree_mask != nullptr,
+          last_token_logits_only, need_host_logits, want_top20,
+          (d_tap_bf16 != nullptr && !tap_layer_ids.empty()), gpu_vtq_deq,
+          kv_split_bucket, skip_lm_head, (eff_d_vision_block_id != nullptr));
 
       DecodeGraphEntry* entry = nullptr;
       for (auto& g : decode_graphs) {
@@ -3040,23 +3019,8 @@ int32_t HybridDenseEngine::prefill(std::span<const int32_t> prompt_tokens,
     vx::fail("HybridDenseEngine::prefill: prompt length {} + seq_len {} exceeds max_context {}",
              prompt_tokens.size(), impl_->seq_len, impl_->cfg.max_context);
   }
-  for (const auto& sp : mm_spans) {
-    if (sp.num_tokens <= 0) continue;
-    if (!sp.embeds_f32) vx::fail("HybridDenseEngine::prefill: null multimodal embeds_f32 span");
-    if (sp.hidden_size > 0 && sp.hidden_size != impl_->spec.n_embd) {
-      vx::fail("HybridDenseEngine::prefill: vision hidden_size {} != target n_embd {}",
-               sp.hidden_size, impl_->spec.n_embd);
-    }
-    const size_t need_elems = static_cast<size_t>(sp.num_tokens) * static_cast<size_t>(impl_->spec.n_embd);
-    if (sp.num_elems > 0 && sp.num_elems < need_elems) {
-      vx::fail("HybridDenseEngine::prefill: multimodal embeds buffer too small ({} < {})",
-               sp.num_elems, need_elems);
-    }
-    if (sp.token_offset < 0 || static_cast<size_t>(sp.token_offset) + static_cast<size_t>(sp.num_tokens) > prompt_tokens.size()) {
-      vx::fail("HybridDenseEngine::prefill: multimodal span [{}, {}) out of prompt bounds ({})",
-               sp.token_offset, sp.token_offset + sp.num_tokens, prompt_tokens.size());
-    }
-  }
+  const size_t pf_chunk_cap = static_cast<size_t>(impl_->max_batch);
+  validate_prefill_mm_spans(impl_->spec.family, impl_->spec.n_embd, prompt_tokens.size(), pf_chunk_cap, mm_spans);
   const auto t0 = std::chrono::steady_clock::now();
   if (impl_->pf_prof_enabled) {
     for (int i = 0; i < 15; ++i) impl_->pf_prof_ms[i] = 0.0;
@@ -3066,24 +3030,10 @@ int32_t HybridDenseEngine::prefill(std::span<const int32_t> prompt_tokens,
 
   int32_t next_tok = 0;
   const size_t total = prompt_tokens.size();
-  const size_t pf_chunk_cap = static_cast<size_t>(impl_->max_batch);
   std::vector<MultimodalEmbedSpan> chunk_spans;
   for (size_t off = 0; off < total; ) {
-    const size_t step_cap =
-        (impl_->l2_adaptive_pf_chunk && impl_->seq_len < 24576) ? std::min<size_t>(1024, pf_chunk_cap) : pf_chunk_cap;
-    size_t chunk_sz = std::min<size_t>(step_cap, total - off);
-    if (impl_->spec.family == model::Family::Gemma4 && !mm_spans.empty()) {
-      const size_t c_end = off + chunk_sz;
-      for (const auto& sp : mm_spans) {
-        if (sp.num_tokens <= 0) continue;
-        const size_t s_lo = static_cast<size_t>(sp.token_offset);
-        const size_t s_hi = s_lo + static_cast<size_t>(sp.num_tokens);
-        // Never split a contiguous Gemma 4 vision block across two prefill chunks when it fits inside one chunk.
-        if (s_lo > off && s_lo < c_end && s_hi > c_end && static_cast<size_t>(sp.num_tokens) <= pf_chunk_cap) {
-          chunk_sz = std::min(chunk_sz, s_lo - off);
-        }
-      }
-    }
+    const size_t chunk_sz = plan_prefill_chunk_size(
+        impl_->spec.family, off, total, impl_->seq_len, pf_chunk_cap, impl_->l2_adaptive_pf_chunk, mm_spans);
     const int chunk = static_cast<int>(chunk_sz);
     const bool is_last = (off + chunk_sz == total);
     std::vector<int32_t> pos(static_cast<size_t>(chunk));

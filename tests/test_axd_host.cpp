@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "core/ggml_types.h"
+#include "engine/hybrid_engine.h"
 #include "gguf/gguf.h"
 #include "kern/cpu_fitq_avx2.h"
 #include "model/dense_model.h"
@@ -28,6 +29,7 @@
 #include "tokenizer/tokenizer.h"
 #include "vision/vision_image.h"
 #if defined(AXD_HAVE_CUDA)
+#include <cuda_runtime.h>
 #include "spec/dflash_drafter.h"
 #include "spec/speculative.h"
 #endif
@@ -3209,6 +3211,329 @@ void test_v030_dgx_spark_unified_and_dflash_m32() {
   std::printf(" [PASS] v0.3.0 DGX Spark (GB10 sm_121a) 256K/512K Co-Resident NVFP4+DF2+Vision & M=32 SpecTree Invariants\n");
 }
 
+void test_v030_pr5_p1_regressions() {
+  auto set_env_var = [](const char* k, const char* v) {
+#if defined(_WIN32)
+    (void)_putenv_s(k, v ? v : "");
+#else
+    if (v && *v) (void)setenv(k, v, 1);
+    else (void)unsetenv(k);
+#endif
+  };
+
+  // 1) P1 #3: Gemma 4 multimodal image span chunk-boundary planning & oversized span guard
+  {
+    std::vector<float> dummy_emb(2048 * 4, 0.25f);
+
+    // (a) Oversized Gemma 4 image span (`266 > pf_chunk_cap = 256`, e.g. BXD_MAX_BATCH=256 w/ un-clamped 266-tok span)
+    //     must fail fast instead of silently splitting bidirectional intra-image SWA attention!
+    const axd::engine::MultimodalEmbedSpan sp_266{6, 266, dummy_emb.data(), 4, 266 * 4};
+    bool threw_oversized = false;
+    try {
+      axd::engine::validate_prefill_mm_spans(
+          axd::model::Family::Gemma4, 4, 273, /*pf_chunk_cap=*/256,
+          std::span<const axd::engine::MultimodalEmbedSpan>(&sp_266, 1));
+    } catch (const std::exception&) {
+      threw_oversized = true;
+    }
+    AXD_EXPECT(threw_oversized, "Gemma 4 validate_prefill_mm_spans rejects image span > pf_chunk_cap cleanly");
+
+    // (b) BXD_MAX_BATCH=512 with 300 text tokens + <|image|> + 266 image tokens + <image|> (total 568):
+    //     must trim chunk 0 at offset 301 and keep all 266 image tokens together in chunk 1 (`301 + 267`).
+    const axd::engine::MultimodalEmbedSpan sp_cross512{301, 266, dummy_emb.data(), 4, 266 * 4};
+    const size_t c0_512 = axd::engine::plan_prefill_chunk_size(
+        axd::model::Family::Gemma4, 0, 568, 0, /*pf_chunk_cap=*/512, /*l2_adaptive=*/false,
+        std::span<const axd::engine::MultimodalEmbedSpan>(&sp_cross512, 1));
+    const size_t c1_512 = axd::engine::plan_prefill_chunk_size(
+        axd::model::Family::Gemma4, c0_512, 568, static_cast<int>(c0_512), /*pf_chunk_cap=*/512, /*l2_adaptive=*/false,
+        std::span<const axd::engine::MultimodalEmbedSpan>(&sp_cross512, 1));
+    AXD_EXPECT(c0_512 == 301 && c1_512 == 267,
+               "Gemma 4 pf_chunk_cap=512 trims preceding text chunk and keeps 266-token image unsplit");
+
+    // (c) DGX Spark GB10 (`pf_chunk_cap = 2048`, `l2_adaptive_pf_chunk = true`, `step_cap = 1024` for `seq_len < 24K`)
+    //     with 5 text tokens + <|image|> + 1,089 image tokens (`--vision-tokens 1120`) + <image|> (total 1,096):
+    //     chunk 0 trims to `6`, and chunk 1 promotes `step_cap` -> `2048` so all `1,089` image tokens stay in ONE chunk!
+    const axd::engine::MultimodalEmbedSpan sp_gb10_1089{6, 1089, dummy_emb.data(), 4, 1089 * 4};
+    axd::engine::validate_prefill_mm_spans(
+        axd::model::Family::Gemma4, 4, 1096, /*pf_chunk_cap=*/2048,
+        std::span<const axd::engine::MultimodalEmbedSpan>(&sp_gb10_1089, 1));
+    const size_t c0_gb10 = axd::engine::plan_prefill_chunk_size(
+        axd::model::Family::Gemma4, 0, 1096, 0, /*pf_chunk_cap=*/2048, /*l2_adaptive=*/true,
+        std::span<const axd::engine::MultimodalEmbedSpan>(&sp_gb10_1089, 1));
+    const size_t c1_gb10 = axd::engine::plan_prefill_chunk_size(
+        axd::model::Family::Gemma4, c0_gb10, 1096, static_cast<int>(c0_gb10), /*pf_chunk_cap=*/2048, /*l2_adaptive=*/true,
+        std::span<const axd::engine::MultimodalEmbedSpan>(&sp_gb10_1089, 1));
+    AXD_EXPECT(c0_gb10 == 6 && c1_gb10 == 1090,
+               "GB10 l2_adaptive_pf_chunk promotes step_cap 1024->2048 at image boundary to keep 1,089-tok image intact");
+
+    // (d) P1 #4 Host Invariants: `skip_lm_head = true` intermediate 5-token prefill chunk is BOTH barred from
+    //     decode CUDA Graph capture (`can_use_full_vram_decode_graph == false`) AND strictly distinct in `DecodeGraphKey`
+    //     from a 5-token final prefill (`skip_lm_head = false`).
+    AXD_EXPECT(!axd::engine::can_use_full_vram_decode_graph(
+                   /*is_prefill_chunk=*/false, /*skip_lm_head=*/true, /*has_offload_slices=*/false,
+                   /*has_mm_spans=*/false, /*M=*/5, /*has_step_meta_buffers=*/true),
+               "Intermediate prefill chunk (skip_lm_head=true) never enters decode CUDA Graph cache");
+    AXD_EXPECT(axd::engine::can_use_full_vram_decode_graph(
+                   /*is_prefill_chunk=*/false, /*skip_lm_head=*/false, /*has_offload_slices=*/false,
+                   /*has_mm_spans=*/false, /*M=*/5, /*has_step_meta_buffers=*/true),
+               "Final Full-VRAM M<=32 step (skip_lm_head=false) remains eligible for CUDA Graph capture");
+    const auto k_inter = axd::engine::make_decode_graph_key(
+        5, false, false, false, /*last_token_logits_only=*/true, false, false, false, false, 0,
+        /*skip_lm_head=*/true, /*has_vision_bidir=*/false);
+    const auto k_final = axd::engine::make_decode_graph_key(
+        5, false, false, false, /*last_token_logits_only=*/true, false, false, false, false, 0,
+        /*skip_lm_head=*/false, /*has_vision_bidir=*/false);
+    const auto k_vbid = axd::engine::make_decode_graph_key(
+        5, false, false, false, /*last_token_logits_only=*/true, false, false, false, false, 0,
+        /*skip_lm_head=*/false, /*has_vision_bidir=*/true);
+    AXD_EXPECT(!(k_inter == k_final) && !(k_final == k_vbid),
+               "DecodeGraphKey distinguishes skip_lm_head and has_vision_bidir");
+  }
+
+#if defined(AXD_HAVE_CUDA)
+  // 2) P1 #1: Production `build_dflash_verification_tree` + `verify_specinfer_tree_sample` at `T = 1.0`, `--spec-m 3`
+  //    on the exact 2-step DFlash-1 counterexample (`q1 = (0.57, 0.43)`, `q2` Top-16 `mass = 0.20` w/ `0.90/0.10` split).
+  //    Sample-dependent dynamic EV pruning previously biased `P(tok2 == 3 | tok1 == 1)` from `0.9000` -> `0.9902`!
+  {
+    constexpr int V = 8;
+    constexpr int kTopK = 2;
+    const float temp = 1.0f;
+    // Node 0 (`root = 0`) -> target P(1)=0.57, P(2)=0.43; Node 1 (`tok1 = 1`) -> target P(3)=0.90, P(4)=0.10!
+    float logits[3 * V];
+    for (float& v : logits) v = -30.0f;
+    logits[0 * V + 1] = std::log(0.57f);
+    logits[0 * V + 2] = std::log(0.43f);
+    logits[1 * V + 3] = std::log(0.90f);
+    logits[1 * V + 4] = std::log(0.10f);
+    logits[2 * V + 5] = 0.0f;
+
+    const int32_t sparse_ids[2 * kTopK] = {1, 2, 3, 4};
+    const float sparse_probs[2 * kTopK] = {0.57f, 0.43f, 0.90f, 0.10f};
+    const float u0_pos0 = std::log(0.57f), u1_pos0 = std::log(0.43f);
+    const float u0_pos1 = std::log(0.90f), u1_pos1 = std::log(0.10f);
+    const float mass0 = 1.00f, mass1 = 0.20f;
+    const float p_best0 = 0.57f, p_best1 = 0.20f * 0.90f;  // 0.18f > 0.85 * 0.20 = 0.17f!
+
+    std::mt19937_64 rng(20261222ULL);
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    const int trials = 160000;
+    int tok1_hits = 0;
+    int tok2_is_3 = 0;
+    bool all_chains_unpruned = true;
+
+    axd::engine::TreeWindow tree;
+    std::vector<axd::spec::JsonGrammarState> node_states;
+    std::vector<int32_t> node_stoch;
+    std::vector<int32_t> acc;
+
+    for (int t = 0; t < trials; ++t) {
+      const int c0 = (u01(rng) < 0.57) ? 0 : 1;
+      const int c1 = (u01(rng) < 0.90) ? 0 : 1;
+
+      axd::spec::DFlashProposal prop{};
+      for (int i = 0; i < axd::spec::DFlashProposal::kRootTopK; ++i) prop.root_rank_tok[i] = -1;
+      for (int i = 0; i < axd::spec::DFlashProposal::kStep1TopK; ++i) prop.step1_rank_tok[i] = -1;
+      for (int i = 0; i < axd::spec::DFlashProposal::kStep2TopK; ++i) prop.step2_rank_tok[i] = -1;
+      for (int i = 0; i < axd::spec::DFlashProposal::kStep3TopK; ++i) prop.step3_rank_tok[i] = -1;
+      for (int i = 0; i < axd::spec::DFlashProposal::kMaxDraft; ++i) {
+        prop.alt_tok[i] = -1;
+        prop.alt_cont1[i] = -1;
+        prop.alt_cont2[i] = -1;
+      }
+      prop.n_draft = 2;
+
+      // Exact `k_dflash1_build_proposal` formulas (`dflash_drafter.cu:1256-1304`):
+      const float u_c0 = (c0 == 0) ? u0_pos0 : u1_pos0;
+      const float u_s0 = (c0 == 0) ? u1_pos0 : u0_pos0;
+      prop.toks[0] = sparse_ids[c0];
+      prop.probs[0] = std::max(p_best0 * std::exp(u_c0 - u0_pos0), std::min(mass0, 0.85f * mass0));
+      prop.alt_tok[0] = sparse_ids[1 - c0];
+      prop.alt_prob[0] = p_best0 * std::exp(u_s0 - u0_pos0);
+      prop.root_rank_tok[0] = prop.toks[0];
+      prop.root_rank_prob[0] = prop.probs[0];
+      prop.root_rank_tok[1] = prop.alt_tok[0];
+      prop.root_rank_prob[1] = prop.alt_prob[0];
+
+      const float u_c1 = (c1 == 0) ? u0_pos1 : u1_pos1;
+      const float u_s1 = (c1 == 0) ? u1_pos1 : u0_pos1;
+      prop.toks[1] = sparse_ids[2 + c1];
+      prop.probs[1] = std::max(p_best1 * std::exp(u_c1 - u0_pos1), std::min(mass1, 0.85f * mass1));
+      prop.alt_tok[1] = sparse_ids[2 + (1 - c1)];
+      prop.alt_prob[1] = p_best1 * std::exp(u_s1 - u0_pos1);
+      prop.step1_rank_tok[0] = prop.toks[1];
+      prop.step1_rank_prob[0] = prop.probs[1];
+      prop.step1_rank_tok[1] = prop.alt_tok[1];
+      prop.step1_rank_prob[1] = prop.alt_prob[1];
+
+      axd::spec::DFlashTreeBuildInput tbi;
+      tbi.cur_tok = 0;
+      tbi.win_budget = 3;  // `--spec-m 3`
+      tbi.greedy = false;  // `--temp 1.0`
+      tbi.force_full_chain = false;
+      tbi.dms = 1.0;
+
+      int prim_len = 0, er_leaf = -1, er_step = -1;
+      axd::spec::build_dflash_verification_tree(
+          prop, tbi, [](int32_t) { return false; }, [](int) { return 1.0; },
+          tree, node_states, node_stoch, prim_len, er_leaf, er_step);
+      if (prim_len != 2 || tree.tokens.size() != 3 || node_stoch[1] != 0 || node_stoch[2] != 1) {
+        all_chains_unpruned = false;
+      }
+
+      // Dynamic `target_logits` row 1 depends on `tree.tokens[1]` (1 vs 2):
+      float step_logits[3 * V];
+      std::memcpy(step_logits, logits, sizeof(logits));
+      if (tree.tokens[1] != 1) {
+        for (int v = 0; v < V; ++v) step_logits[1 * V + v] = -30.0f;
+        step_logits[1 * V + 6] = 0.0f;
+      }
+
+      int32_t bonus = -1;
+      axd::spec::verify_specinfer_tree_sample(
+          tree, step_logits, V, temp, node_stoch.data(),
+          sparse_ids, sparse_probs, kTopK, nullptr,
+          er_leaf, er_step, 10, [](int32_t) { return false; }, rng, acc, bonus);
+
+      const int32_t out1 = (acc.size() >= 2) ? tree.tokens[static_cast<size_t>(acc[1])] : bonus;
+      if (out1 == 1 && acc.size() >= 2 && acc[1] == 1) {
+        ++tok1_hits;
+        const int32_t out2 = (acc.size() >= 3) ? tree.tokens[static_cast<size_t>(acc[2])] : bonus;
+        if (out2 == 3) ++tok2_is_3;
+      }
+    }
+
+    const double emp_p3 = (tok1_hits > 0) ? (static_cast<double>(tok2_is_3) / tok1_hits) : 0.0;
+    AXD_EXPECT(all_chains_unpruned && tok1_hits > 80000 && std::fabs(emp_p3 - 0.90) < 0.007,
+               "DFlash-1 T=1.0 dynamic tree builder preserves unpruned chain & exact 0.90 target probability");
+    std::printf(" [PASS] v0.3.0 P1 #1 DFlash-1 T=1.0 Unbiasedness (160K trials: emp_P(3|1)=%.4f vs 0.9000, unpruned=%d)\n",
+                emp_p3, all_chains_unpruned ? 1 : 0);
+  }
+
+  // 3) P1 #4 & P1 #3 Live GPU Verification (when a CUDA GPU is present):
+  //    (a) CUDA Graph cache collision test (`2x` [5 text + 64 image] prefill -> `reset_kv()` -> `3x` [5 text only] prefill
+  //        with `last_logits_out == nullptr` vs `BXD_DISABLE_CUDA_GRAPH=1` reference).
+  //    (b) Live Gemma 4 Layer-0 SWA bidirectional intra-image attention vs causal text prefix (`M = 10 < 16` & `M = 24 >= 16`).
+  int n_cuda_dev = 0;
+  if (cudaGetDeviceCount(&n_cuda_dev) == cudaSuccess && n_cuda_dev > 0) {
+    const char* prev_mb = std::getenv("BXD_MAX_BATCH");
+    const char* prev_ng = std::getenv("BXD_DISABLE_CUDA_GRAPH");
+    const std::string saved_mb = prev_mb ? std::string(prev_mb) : std::string();
+    const std::string saved_ng = prev_ng ? std::string(prev_ng) : std::string();
+
+    const auto syn = axd::ref::make_synthetic_gemma4_fitq(
+        2, 256, 512, 64, static_cast<uint32_t>(vx::GgmlType::FITQ_T4), /*swa_window=*/64, /*use_gpu_encoder=*/false);
+    axd::plan::PlanOptions po;
+    po.max_context = 512;
+    po.spec_window_m = 16;
+    po.kv_fp8_or_q8 = true;
+    const auto full_plan = axd::plan::build_split_plan(syn.spec, axd::plan::make_preset_card("rtx3090-24g"), po);
+
+    axd::engine::EngineConfig ecfg;
+    ecfg.device = 0;
+    ecfg.max_context = 512;
+
+    set_env_var("BXD_MAX_BATCH", "256");
+    set_env_var("BXD_DISABLE_CUDA_GRAPH", "1");
+    axd::engine::HybridDenseEngine eng_nograph(syn, full_plan, ecfg);
+
+    set_env_var("BXD_DISABLE_CUDA_GRAPH", nullptr);
+    axd::engine::HybridDenseEngine eng_graph(syn, full_plan, ecfg);
+
+    set_env_var("BXD_MAX_BATCH", saved_mb.empty() ? nullptr : saved_mb.c_str());
+    set_env_var("BXD_DISABLE_CUDA_GRAPH", saved_ng.empty() ? nullptr : saved_ng.c_str());
+
+    // Probe whether this binary includes a runnable cubin/PTX for Device 0 (e.g. skip live kernel run cleanly when a
+    // `-DBXD_CUDA_ARCH=120a-real` Blackwell-only binary runs host tests on an Ampere/Ada CI or dev machine).
+    (void)cudaGetLastError();
+    const int32_t probe_toks[2] = {1, 2};
+    (void)eng_nograph.prefill(probe_toks, nullptr);
+    const cudaError_t probe_err = cudaGetLastError();
+    if (probe_err == cudaErrorNoKernelImageForDevice || probe_err == cudaErrorInvalidDeviceFunction) {
+      cudaDeviceProp dprop{};
+      (void)cudaGetDeviceProperties(&dprop, 0);
+      std::printf(" [SKIP] Live GPU kernel subtest skipped (binary compiled for Blackwell cubin, local GPU is %s sm_%d%d)\n",
+                  dprop.name, dprop.major, dprop.minor);
+    } else {
+      AXD_EXPECT(probe_err == cudaSuccess, "Live GPU synthetic Gemma 4 prefill probe succeeded");
+
+      // Exact Codex P1 #4 reproduction:
+      // 5 prefix tokens (`0..4`) + 252 image tokens (`5 + 252 > 256` -> trims chunk 0 to `5` tokens with `skip_lm_head = true`!).
+      std::vector<int32_t> mm_prompt(5 + 252 + 1, 7);
+      for (int i = 0; i < 5; ++i) mm_prompt[static_cast<size_t>(i)] = 10 + i;
+      std::vector<float> img_emb(252 * 256, 0.05f);
+      for (size_t i = 0; i < img_emb.size(); ++i) {
+        img_emb[i] = 0.08f * std::sin(0.013f * static_cast<float>(i));
+      }
+      const axd::engine::MultimodalEmbedSpan mm_sp{5, 252, img_emb.data(), 256, img_emb.size()};
+      for (int rep = 0; rep < 2; ++rep) {
+        eng_nograph.reset_kv();
+        eng_graph.reset_kv();
+        const int32_t t_ng = eng_nograph.prefill(
+            mm_prompt, nullptr, std::span<const axd::engine::MultimodalEmbedSpan>(&mm_sp, 1));
+        const int32_t t_gr = eng_graph.prefill(
+            mm_prompt, nullptr, std::span<const axd::engine::MultimodalEmbedSpan>(&mm_sp, 1));
+        AXD_EXPECT(t_gr == t_ng, "Gemma 4 chunked multimodal prefill matches BXD_DISABLE_CUDA_GRAPH=1");
+      }
+
+      // Now prefill distinct 5-token text-only prompts (`last_logits_out == nullptr`) across 3 repetitions (eager + capture + replay):
+      const int32_t txt_a[5] = {2, 19, 31, 44, 53};
+      const int32_t txt_b[5] = {61, 14, 27, 8, 39};
+      eng_nograph.reset_kv();
+      const int32_t ref_a = eng_nograph.prefill(txt_a, nullptr);
+      eng_nograph.reset_kv();
+      const int32_t ref_b = eng_nograph.prefill(txt_b, nullptr);
+
+      bool graph_matches_all = true;
+      for (int rep = 0; rep < 3; ++rep) {
+        eng_graph.reset_kv();
+        if (eng_graph.prefill(txt_a, nullptr) != ref_a) graph_matches_all = false;
+        eng_graph.reset_kv();
+        if (eng_graph.prefill(txt_b, nullptr) != ref_b) graph_matches_all = false;
+      }
+      AXD_EXPECT(graph_matches_all,
+                 "5-token final prefill never collides with 5-token skip_lm_head intermediate prefill CUDA Graph");
+
+      // Verify Gemma 4 Layer-0 SWA bidirectional intra-image attention even on compact `M = 10 < 16` chunks:
+      const int32_t tap_l0[1] = {0};
+      std::vector<uint16_t> tap_a(10 * 256, 0), tap_b(10 * 256, 0);
+      eng_nograph.configure_target_taps(tap_l0, [&](const uint16_t* d_taps, int, int cnt) {
+        (void)cudaMemcpy(tap_a.data(), d_taps, static_cast<size_t>(cnt) * 256 * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+      });
+      const int32_t short_mm[10] = {3, 4, 9, 9, 9, 9, 9, 9, 5, 6};
+      std::vector<float> short_img_a(6 * 256, 0.0f);
+      for (size_t i = 0; i < short_img_a.size(); ++i) short_img_a[i] = 0.15f * std::cos(0.03f * static_cast<float>(i));
+      std::vector<float> short_img_b = short_img_a;
+      for (int d = 0; d < 256; ++d) short_img_b[5 * 256 + d] = -0.35f * std::sin(0.07f * static_cast<float>(d) + 1.0f);
+
+      const axd::engine::MultimodalEmbedSpan sp_a{2, 6, short_img_a.data(), 256, short_img_a.size()};
+      const axd::engine::MultimodalEmbedSpan sp_b{2, 6, short_img_b.data(), 256, short_img_b.size()};
+      eng_nograph.reset_kv();
+      (void)eng_nograph.prefill(short_mm, nullptr, std::span<const axd::engine::MultimodalEmbedSpan>(&sp_a, 1));
+
+      eng_nograph.configure_target_taps(tap_l0, [&](const uint16_t* d_taps, int, int cnt) {
+        (void)cudaMemcpy(tap_b.data(), d_taps, static_cast<size_t>(cnt) * 256 * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+      });
+      eng_nograph.reset_kv();
+      (void)eng_nograph.prefill(short_mm, nullptr, std::span<const axd::engine::MultimodalEmbedSpan>(&sp_b, 1));
+      eng_nograph.configure_target_taps(tap_l0, {});
+
+      int diff_text_pos1 = 0;
+      int diff_img_pos2 = 0;
+      for (int d = 0; d < 256; ++d) {
+        if (tap_a[1 * 256 + d] != tap_b[1 * 256 + d]) ++diff_text_pos1;
+        if (tap_a[2 * 256 + d] != tap_b[2 * 256 + d]) ++diff_img_pos2;
+      }
+      AXD_EXPECT(diff_text_pos1 == 0 && diff_img_pos2 > 32,
+                 "Gemma 4 Layer-0 SWA attends bidirectionally inside image span [2,8) (even M<16) while keeping text pos 1 causal");
+      std::printf(" [PASS] v0.3.0 P1 #3/#4 Live GPU CUDA Graph Key Isolation & Gemma 4 Bidirectional Image SWA (text_diff=%d, img0_diff=%d/256)\n",
+                  diff_text_pos1, diff_img_pos2);
+    }
+  }
+#endif
+
+  std::printf(" [PASS] v0.3.0 PR #5 P1 Regressions (Gemma 4 Image Chunk Boundaries, DFlash T>0 Unbiasedness, CUDA Graph Key)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -3236,6 +3561,7 @@ int main() {
     test_v030_gemma4_blackwell_presets();
     test_v030_community_ergonomics_and_defaults();
     test_v030_dgx_spark_unified_and_dflash_m32();
+    test_v030_pr5_p1_regressions();
 #if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();

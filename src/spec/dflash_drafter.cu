@@ -1049,14 +1049,18 @@ static __global__ void __launch_bounds__(512) k_dflash2_selector_parallel(
   }
 
   // 2) Parallel trilinear continuations for Rank-2 (`pos = 0..13`), Root Rank-3..11 (+ depth-3 for Rank-2..7),
-  //    Step-1 Rank-3..7, & Step-2 Rank-3..5 (unlocking wide `M = 32` single-read SpecTree verification!):
+  //    & Step-1 Rank-3..7 (unlocking wide `M = 32` single-read SpecTree verification!).
+  //    Every loop iteration snapshots shared `s_branch_pred`/`s_branch_prob` into per-thread registers and executes
+  //    an unconditional CTA-wide `__syncthreads()` at the end of the iteration so `tid == 0` can never overwrite
+  //    shared state while lagging warps are still evaluating the previous iteration's branch condition.
   if (prop_out) {
     const int fork_lim = (n_draft - 1 < 14) ? (n_draft - 1) : 14;
     for (int f = 0; f < fork_lim; ++f) {
       if (tid == 0) s_branch_pred = prop_out->alt_tok[f];
       __syncthreads();
-      if (s_branch_pred >= 0) {
-        eval_step_16warps(f + 1, s_branch_pred);
+      const int32_t pred1 = s_branch_pred;
+      if (pred1 >= 0) {
+        eval_step_16warps(f + 1, pred1);
         if (tid == 0) {
           int32_t c1_tok = 0;
           float c1_prob = 0.0f;
@@ -1077,8 +1081,10 @@ static __global__ void __launch_bounds__(512) k_dflash2_selector_parallel(
           s_branch_prob = c1_prob;
         }
         __syncthreads();
-        if (s_branch_pred >= 0 && s_branch_prob > 0.03f) {
-          eval_step_16warps(f + 2, s_branch_pred);
+        const int32_t pred2 = s_branch_pred;
+        const float prob2 = s_branch_prob;
+        if (pred2 >= 0 && prob2 > 0.03f) {
+          eval_step_16warps(f + 2, pred2);
           if (tid == 0) {
             int32_t c2_tok = 0;
             float c2_prob = 0.0f;
@@ -1090,17 +1096,18 @@ static __global__ void __launch_bounds__(512) k_dflash2_selector_parallel(
               prop_out->root_rank_cont2_prob[1] = c2_prob;
             }
           }
-          __syncthreads();
         }
       }
+      __syncthreads();
     }
 
     if (n_draft >= 2) {
       for (int rk = 2; rk < 12; ++rk) {
         if (tid == 0) s_branch_pred = prop_out->root_rank_tok[rk];
         __syncthreads();
-        if (s_branch_pred >= 0) {
-          eval_step_16warps(1, s_branch_pred);
+        const int32_t pred1 = s_branch_pred;
+        if (pred1 >= 0) {
+          eval_step_16warps(1, pred1);
           if (tid == 0) {
             int32_t rc1 = 0;
             float rp1 = 0.0f;
@@ -1111,8 +1118,10 @@ static __global__ void __launch_bounds__(512) k_dflash2_selector_parallel(
             s_branch_prob = rp1;
           }
           __syncthreads();
-          if (s_branch_pred >= 0 && s_branch_prob > 0.03f) {
-            eval_step_16warps(2, s_branch_pred);
+          const int32_t pred2 = s_branch_pred;
+          const float prob2 = s_branch_prob;
+          if (pred2 >= 0 && prob2 > 0.03f) {
+            eval_step_16warps(2, pred2);
             if (tid == 0) {
               int32_t rc2 = 0;
               float rp2 = 0.0f;
@@ -1120,9 +1129,9 @@ static __global__ void __launch_bounds__(512) k_dflash2_selector_parallel(
               prop_out->root_rank_cont2[rk] = rc2;
               prop_out->root_rank_cont2_prob[rk] = rp2;
             }
-            __syncthreads();
           }
         }
+        __syncthreads();
       }
     }
 
@@ -1130,8 +1139,9 @@ static __global__ void __launch_bounds__(512) k_dflash2_selector_parallel(
       for (int rk = 2; rk < DFlashProposal::kStep1TopK; ++rk) {
         if (tid == 0) s_branch_pred = prop_out->step1_rank_tok[rk];
         __syncthreads();
-        if (s_branch_pred >= 0) {
-          eval_step_16warps(2, s_branch_pred);
+        const int32_t pred1 = s_branch_pred;
+        if (pred1 >= 0) {
+          eval_step_16warps(2, pred1);
           if (tid == 0) {
             int32_t sc1 = 0;
             float sp1 = 0.0f;
@@ -1139,8 +1149,8 @@ static __global__ void __launch_bounds__(512) k_dflash2_selector_parallel(
             prop_out->step1_rank_cont1[rk] = sc1;
             prop_out->step1_rank_cont1_prob[rk] = sp1;
           }
-          __syncthreads();
         }
+        __syncthreads();
       }
     }
   }
