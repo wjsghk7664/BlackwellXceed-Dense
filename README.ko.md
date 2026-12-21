@@ -13,7 +13,7 @@
 </p>
 
 **BlackwellXceed-Dense (`bxd`)**는 **NVIDIA Blackwell (`sm_120a` & `sm_121a`)** GPU 전용 네이티브 C++20/CUDA 추론 엔진입니다.
-소비자용 **12 GB / 16 GB Windows WDDM** 카드(`RTX 5070`, `RTX 5060 Ti`, `RTX 5080`), 플래그십 **32 GB+**(`RTX 5090`, `RTX PRO 6000`), 그리고 **NVIDIA DGX Spark (`GB10`, `sm_121a` ARM64 128 GB 통합 메모리)**까지 지원하며, **모든 표준 Dense 트랜스포머 GGUF 모델**(`Muse-Glimmer`, `Gemma 2/3/4`, `Llama 3/3.1/3.2/3.3/4`, `Qwen 2/2.5/3`, `Mistral`/`Ministral`/`Devstral`/`Codestral`, `Phi-3/4`, `DeepSeek-R1-Distill`, `EXAONE`, `Cohere`)과 **28종 표준 GGML 양자화 포맷(`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`, `IQ4_XS`, `BF16` 등)** 및 Blackwell 특화 **`NVFP4`/`VTQ`/`MXFP4`/`MXFP8`** 고속 경로를 **Windows MSVC**, **Linux x86_64**, **Linux ARM64 (`aarch64`)**에서 외부 드라이버 API/TMA 의존성 없이 실행합니다.
+소비자용 **12 GB / 16 GB Windows WDDM** 카드(`RTX 5070`, `RTX 5060 Ti`, `RTX 5080`), 플래그십 **32 GB+**(`RTX 5090`, `RTX PRO 6000`), 그리고 **NVIDIA DGX Spark (`GB10`, `sm_121a` ARM64 128 GB 통합 메모리)**까지 지원하며, **모든 표준 Dense 트랜스포머 GGUF 모델**(`Muse-Glimmer`, `Gemma 2/3/4`, `Llama 3/3.1/3.2/3.3/4`, `Qwen 2/2.5/3`, `Mistral`/`Ministral`/`Devstral`/`Codestral`, `Phi-3/4`, `DeepSeek-R1-Distill`, `EXAONE`)과 **28종 표준 GGML 양자화 포맷(`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`, `IQ4_XS`, `BF16` 등)** 및 Blackwell 특화 **`NVFP4`/`VTQ`/`MXFP4`/`MXFP8`** 고속 경로를 **Windows MSVC**, **Linux x86_64**, **Linux ARM64 (`aarch64`)**에서 외부 드라이버 API/TMA 의존성 없이 실행합니다.
 
 **빠른 이동:** [빠른 시작](#빠른-시작) · [사전 양자화 모델](#huggingface-사전-양자화-모델) · [핵심 아키텍처](#핵심-아키텍처) · [VRAM · 컨텍스트 용량](#vram-배치-및-최대-int8-kv-용량-0-오프로딩) · [RTX 5090 벤치마크](#rtx-5090-32gb-실측-벤치마크-순수-nvfp4) · [RTX 5060 Ti 벤치마크](#rtx-5060-ti-16gb-실측-벤치마크-16-gb--12-gb-티어) · [비전](#멀티모달-비전-50l-qat-mxfp8--nvfp4)
 

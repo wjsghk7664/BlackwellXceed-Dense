@@ -2153,6 +2153,9 @@ struct HybridDenseEngine::Impl {
         const float rope_p1 = (ls.rope_scaling_type == model::RopeScalingType::Yarn)
                                   ? ls.rope_yarn_beta_slow
                                   : ls.rope_llama3_high_freq;
+        const bool use_layer_rf = model::layer_uses_rope_freqs(spec, ls) && (d_rope_freqs != nullptr && rope_freqs_len > 0);
+        const float* layer_rf_ptr = use_layer_rf ? d_rope_freqs : nullptr;
+        const int layer_rf_len = use_layer_rf ? rope_freqs_len : 0;
         if (kv_int8) {
           pt0();
           kern::gpu::launch_qkv_prep_and_cache_write<true>(
@@ -2166,7 +2169,7 @@ struct HybridDenseEngine::Impl {
               q_prep_in, ld_qkv_in, ld_qkv_in,
               ls.rope_llama3_factor, rope_p0, rope_p1, ls.rope_llama3_orig_ctx,
               static_cast<int>(ls.rope_scaling_type), ls.rope_yarn_mscale,
-              d_rope_freqs, rope_freqs_len);
+              layer_rf_ptr, layer_rf_len);
           pt1(3);  // QKVPrep+KVWrite
 
           pt0();
@@ -2190,7 +2193,7 @@ struct HybridDenseEngine::Impl {
               nullptr, nullptr, q_prep_in, ld_qkv_in, ld_qkv_in,
               ls.rope_llama3_factor, rope_p0, rope_p1, ls.rope_llama3_orig_ctx,
               static_cast<int>(ls.rope_scaling_type), ls.rope_yarn_mscale,
-              d_rope_freqs, rope_freqs_len);
+              layer_rf_ptr, layer_rf_len);
           pt1(3);
 
           pt0();

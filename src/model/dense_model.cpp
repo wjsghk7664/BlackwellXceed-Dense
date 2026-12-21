@@ -613,9 +613,11 @@ DenseModelSpec make_preset_spec(std::string_view preset_name,
   s.attn_type = attn_type;
   s.ffn_type = local_ffn_type;
   const bool is_muse_preset = (preset_name == "muse-glimmer-30b" || preset_name == "muse-glimmer-1.5-30b");
+  const bool is_all_global_preset = (preset_name == "qwen3-32b" || preset_name == "llama3-70b");
   s.global_ffn_type = (global_ffn_type != LayerSpec::kTypeInherit)
                           ? global_ffn_type
-                          : (is_muse_preset ? local_ffn_type : attn_type);
+                          : ((is_muse_preset || is_all_global_preset) ? local_ffn_type : attn_type);
+  if (is_all_global_preset) s.ffn_type = s.global_ffn_type;
   s.head_type = head_type;
   s.embd_type = is_muse_preset ? local_ffn_type : head_type;
 
@@ -796,7 +798,7 @@ DenseModelSpec make_preset_spec(std::string_view preset_name,
       ls.attn_scale = 1.0f / std::sqrt(128.0f);
       ls.n_ff = 25600;
       ls.layer_attn_type = attn_type;
-      ls.layer_ffn_type = local_ffn_type;
+      ls.layer_ffn_type = s.global_ffn_type;
       ls.has_qk_norm = true;
     }
   } else if (preset_name == "llama3-70b") {
@@ -828,7 +830,7 @@ DenseModelSpec make_preset_spec(std::string_view preset_name,
       ls.attn_scale = 1.0f / std::sqrt(128.0f);
       ls.n_ff = 28672;
       ls.layer_attn_type = attn_type;
-      ls.layer_ffn_type = local_ffn_type;
+      ls.layer_ffn_type = s.global_ffn_type;
     }
   } else {
     vx::fail("make_preset_spec: unknown preset '{}' (expected muse-glimmer-30b, gemma4-31b, gemma4-12b, gemma4-e2b, qwen3-32b, llama3-70b)", preset_name);

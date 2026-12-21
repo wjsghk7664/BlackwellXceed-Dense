@@ -1684,19 +1684,132 @@ int run_gpu_kcheck(int device) {
     (void)cudaMemcpy(dg_x, xg_h.data(), xg_h.size() * sizeof(float), cudaMemcpyHostToDevice);
     (void)cudaMemcpy(dg_x16, xg_f16.data(), xg_f16.size() * sizeof(__half), cudaMemcpyHostToDevice);
 
+    auto fill_safe_ggml_weights = [&](uint32_t tp, std::vector<uint8_t>& w_raw, int nrows, int ncols, size_t rb) {
+      auto wr16 = [](uint8_t* p, uint16_t v) {
+        p[0] = static_cast<uint8_t>(v & 0xFFu);
+        p[1] = static_cast<uint8_t>(v >> 8);
+      };
+      auto wrf32 = [](uint8_t* p, float v) { std::memcpy(p, &v, sizeof(v)); };
+      std::uniform_real_distribution<float> ud_w(-0.5f, 0.5f);
+      std::uniform_real_distribution<float> ud_sc(0.005f, 0.03f);
+      std::uniform_real_distribution<float> ud_sc_k(0.0005f, 0.003f);
+      const auto gt = static_cast<vx::GgmlType>(tp);
+      if (gt == vx::GgmlType::F32) {
+        auto* fp = reinterpret_cast<float*>(w_raw.data());
+        for (size_t i = 0; i < static_cast<size_t>(nrows) * ncols; ++i) fp[i] = ud_w(rng);
+        return;
+      }
+      if (gt == vx::GgmlType::F16) {
+        for (size_t i = 0; i < static_cast<size_t>(nrows) * ncols; ++i) {
+          wr16(w_raw.data() + i * 2, vx::quant::fp32_to_fp16(ud_w(rng)));
+        }
+        return;
+      }
+      if (gt == vx::GgmlType::BF16) {
+        for (size_t i = 0; i < static_cast<size_t>(nrows) * ncols; ++i) {
+          wr16(w_raw.data() + i * 2, vx::quant::fp32_to_bf16(ud_w(rng)));
+        }
+        return;
+      }
+      for (uint8_t& b : w_raw) b = static_cast<uint8_t>(rng() & 0xFFu);
+      int blk_elems = 32;
+      switch (gt) {
+        case vx::GgmlType::Q1_0: blk_elems = 128; break;
+        case vx::GgmlType::Q2_0: blk_elems = 64; break;
+        case vx::GgmlType::Q2_K:
+        case vx::GgmlType::Q3_K:
+        case vx::GgmlType::Q4_K:
+        case vx::GgmlType::Q5_K:
+        case vx::GgmlType::Q6_K:
+        case vx::GgmlType::Q8_K:
+        case vx::GgmlType::IQ1_S:
+        case vx::GgmlType::IQ1_M:
+        case vx::GgmlType::IQ2_XXS:
+        case vx::GgmlType::IQ2_XS:
+        case vx::GgmlType::IQ2_S:
+        case vx::GgmlType::IQ3_XXS:
+        case vx::GgmlType::IQ3_S:
+        case vx::GgmlType::IQ4_XS:
+        case vx::GgmlType::TQ1_0:
+        case vx::GgmlType::TQ2_0: blk_elems = 256; break;
+        default: blk_elems = 32; break;
+      }
+      const int nblk = ncols / blk_elems;
+      const size_t blk_b = rb / static_cast<size_t>(nblk);
+      for (int r = 0; r < nrows; ++r) {
+        uint8_t* rowp = w_raw.data() + static_cast<size_t>(r) * rb;
+        for (int bi = 0; bi < nblk; ++bi) {
+          uint8_t* bp = rowp + static_cast<size_t>(bi) * blk_b;
+          switch (gt) {
+            case vx::GgmlType::Q4_0:
+            case vx::GgmlType::Q5_0:
+            case vx::GgmlType::Q8_0:
+            case vx::GgmlType::Q1_0:
+            case vx::GgmlType::Q2_0:
+            case vx::GgmlType::IQ4_NL:
+              wr16(bp, vx::quant::fp32_to_fp16(ud_sc(rng)));
+              break;
+            case vx::GgmlType::Q4_1:
+            case vx::GgmlType::Q5_1:
+            case vx::GgmlType::Q8_1:
+              wr16(bp, vx::quant::fp32_to_fp16(ud_sc(rng)));
+              wr16(bp + 2, vx::quant::fp32_to_fp16(ud_sc(rng)));
+              break;
+            case vx::GgmlType::Q2_K:
+              wr16(bp + 80, vx::quant::fp32_to_fp16(ud_sc_k(rng)));
+              wr16(bp + 82, vx::quant::fp32_to_fp16(ud_sc_k(rng)));
+              break;
+            case vx::GgmlType::Q3_K:
+              wr16(bp + 108, vx::quant::fp32_to_fp16(ud_sc_k(rng)));
+              break;
+            case vx::GgmlType::Q4_K:
+            case vx::GgmlType::Q5_K:
+              wr16(bp, vx::quant::fp32_to_fp16(ud_sc_k(rng)));
+              wr16(bp + 2, vx::quant::fp32_to_fp16(ud_sc_k(rng)));
+              break;
+            case vx::GgmlType::Q6_K:
+              wr16(bp + 208, vx::quant::fp32_to_fp16(ud_sc_k(rng)));
+              break;
+            case vx::GgmlType::Q8_K:
+              wrf32(bp, ud_sc_k(rng));
+              break;
+            case vx::GgmlType::IQ1_S:
+            case vx::GgmlType::IQ2_XXS:
+            case vx::GgmlType::IQ2_XS:
+            case vx::GgmlType::IQ2_S:
+            case vx::GgmlType::IQ3_XXS:
+            case vx::GgmlType::IQ3_S:
+            case vx::GgmlType::IQ4_XS:
+              wr16(bp, vx::quant::fp32_to_fp16(ud_sc_k(rng)));
+              break;
+            case vx::GgmlType::IQ1_M: {
+              const uint16_t h16 = vx::quant::fp32_to_fp16(ud_sc_k(rng));
+              bp[49] = static_cast<uint8_t>((bp[49] & 0x0Fu) | ((h16 & 0x000Fu) << 4));
+              bp[51] = static_cast<uint8_t>((bp[51] & 0x0Fu) | (h16 & 0x00F0u));
+              bp[53] = static_cast<uint8_t>((bp[53] & 0x0Fu) | ((h16 >> 4) & 0x00F0u));
+              bp[55] = static_cast<uint8_t>((bp[55] & 0x0Fu) | ((h16 >> 8) & 0x00F0u));
+              break;
+            }
+            case vx::GgmlType::TQ1_0:
+              wr16(bp + 52, vx::quant::fp32_to_fp16(ud_sc(rng)));
+              break;
+            case vx::GgmlType::TQ2_0:
+              wr16(bp + 64, vx::quant::fp32_to_fp16(ud_sc(rng)));
+              break;
+            default:
+              break;
+          }
+        }
+      }
+    };
+
     int ggml_pass_cnt = 0;
     int ggml_total_cnt = 0;
     for (uint32_t tp : ggml_types) {
       ++ggml_total_cnt;
       const size_t rb = vx::quant::row_bytes(tp, K_g);
       std::vector<uint8_t> w_raw(static_cast<size_t>(N_g) * rb);
-      for (size_t i = 0; i < w_raw.size(); ++i) {
-        // Fill with finite, varied bytes avoiding FP16/BF16 Inf/NaN exponents (0x7C..0x7F / 0xFC..0xFF):
-        uint8_t b = static_cast<uint8_t>(rng() & 0xFFu);
-        if ((b & 0x7Cu) == 0x7Cu) b &= 0x3Fu;
-        w_raw[i] = b;
-      }
-      // Guarantee non-zero well-scaled FP16 headers for K/I/Q blocks
+      fill_safe_ggml_weights(tp, w_raw, N_g, K_g, rb);
       std::vector<float> y_ref32(static_cast<size_t>(M_g) * N_g, 0.0f);
       std::vector<float> row_dq(static_cast<size_t>(K_g));
       for (int r = 0; r < N_g; ++r) {

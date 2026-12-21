@@ -432,14 +432,11 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   p.dma_pingpong_vram_bytes = (!fits_all_vram && !hw.is_unified) ? (max_l_ffn * 2 + 16ull * 1024 * 1024) : 0ull;
   p.workspace_vram_bytes = base_ws + p.dma_pingpong_vram_bytes;
 
-  if (hw.is_unified) {
-    const uint64_t min_unified_need = p.kv_cache_vram_bytes + base_ws + unified_host_resident +
-                                      m.bytes_head + m.bytes_norms + m.bytes_attn_total + m.bytes_ffn_total;
-    if (min_unified_need > p.usable_vram_budget) {
-      vx::fail("dense_planner: unified-memory footprint ({:.2f} GiB = weights + host_embd + KV + workspace) exceeds usable unified RAM ({:.2f} GiB); host DMA/CPU offload cannot free physical RAM on unified-memory GPUs — use a smaller quantization, lower --ctx, or --kv-q8",
-               min_unified_need / 1073741824.0,
-               p.usable_vram_budget / 1073741824.0);
-    }
+  if (hw.is_unified && all_vram_needed > p.usable_vram_budget) {
+    vx::fail("dense_planner: unified-memory footprint ({:.2f} GiB = weights + host_embd + KV + workspace{}) exceeds usable unified RAM ({:.2f} GiB); host DMA/CPU offload cannot free physical RAM on unified-memory GPUs — use a smaller quantization, lower --ctx, --kv-q8, or reduce/disable drafter",
+             all_vram_needed / 1073741824.0,
+             (p.drafter_vram_bytes > 0) ? " + drafter" : "",
+             p.usable_vram_budget / 1073741824.0);
   }
 
   uint64_t rem_vram = p.usable_vram_budget;

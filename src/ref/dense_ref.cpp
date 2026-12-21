@@ -742,6 +742,10 @@ void GoldenCpuReference::forward_token(int32_t token_id, float* logits_out) {
     if (!lw.bk.empty()) for (int i = 0; i < ls.kv_dim(); ++i) k_raw[i] += lw.bk[i];
     if (!ls.k_eq_v && !lw.bv.empty()) for (int i = 0; i < ls.kv_dim(); ++i) v_raw[i] += lw.bv[i];
 
+    const bool use_layer_rf = model::layer_uses_rope_freqs(s, ls) && !w_.rope_freqs.empty();
+    const float* layer_rf_ptr = use_layer_rf ? w_.rope_freqs.data() : nullptr;
+    const int layer_rf_len = use_layer_rf ? static_cast<int>(w_.rope_freqs.size()) : 0;
+
     for (int h = 0; h < ls.n_head; ++h) {
       float* qh = q.data() + h * ls.head_dim;
       if (!lw.q_norm.empty()) {
@@ -756,8 +760,7 @@ void GoldenCpuReference::forward_token(int32_t token_id, float* logits_out) {
       ref_rope_inplace(qh, ls.head_dim, ls.rope_dim, pos, ls.rope_base, s.rope_neox, ls.rope_proportional,
                        ls.rope_scaling_type, ls.rope_llama3_factor, rope_p0, rope_p1,
                        ls.rope_llama3_orig_ctx, ls.rope_yarn_mscale,
-                       w_.rope_freqs.empty() ? nullptr : w_.rope_freqs.data(),
-                       static_cast<int>(w_.rope_freqs.size()));
+                       layer_rf_ptr, layer_rf_len);
     }
 
     float* k_dst = k_hist_[l].data() + static_cast<size_t>(pos) * ls.kv_dim();
@@ -787,8 +790,7 @@ void GoldenCpuReference::forward_token(int32_t token_id, float* logits_out) {
       ref_rope_inplace(kh_out, ls.head_dim, ls.rope_dim, pos, ls.rope_base, s.rope_neox, ls.rope_proportional,
                        ls.rope_scaling_type, ls.rope_llama3_factor, rope_p0, rope_p1,
                        ls.rope_llama3_orig_ctx, ls.rope_yarn_mscale,
-                       w_.rope_freqs.empty() ? nullptr : w_.rope_freqs.data(),
-                       static_cast<int>(w_.rope_freqs.size()));
+                       layer_rf_ptr, layer_rf_len);
       if (kv_int8_) {
         auto quant_deq_head = [&](float* vec) {
           float amax = 0.0f;

@@ -406,7 +406,7 @@ int cmd_speedbench(int argc, char** argv) {
   std::string preset = "gemma4-31b";
   uint32_t attn_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T4);
   uint32_t ffn_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T3);
-  uint32_t global_ffn_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T4);
+  uint32_t global_ffn_type = axd::model::LayerSpec::kTypeInherit;
   uint32_t head_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T4);
   double geglu_skip = 0.60;
   int ctx = 4096;

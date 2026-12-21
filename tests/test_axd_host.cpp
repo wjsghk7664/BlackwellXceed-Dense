@@ -2547,6 +2547,156 @@ void test_v020_pr3_p1_regressions() {
     AXD_EXPECT(m_f32.global_ffn_type == static_cast<uint32_t>(vx::GgmlType::F32) &&
                    delta_b > (15ull << 30),
                "P1 #9: explicit global_ffn_type=F32 (ID 0) is preserved and adds >15 GiB for 13 global layers");
+
+    // Global-only presets (`qwen3-32b`, `llama3-70b`) must honor explicit `--global-ffn-type` AND inherit `local_ffn_type` when omitted!
+    const auto q32_q4k = axd::model::make_preset_spec(
+        "qwen3-32b",
+        static_cast<uint32_t>(vx::GgmlType::Q4_K),
+        static_cast<uint32_t>(vx::GgmlType::Q4_K),
+        static_cast<uint32_t>(vx::GgmlType::Q6_K));
+    const auto q32_f32 = axd::model::make_preset_spec(
+        "qwen3-32b",
+        static_cast<uint32_t>(vx::GgmlType::Q4_K),
+        static_cast<uint32_t>(vx::GgmlType::Q4_K),
+        static_cast<uint32_t>(vx::GgmlType::Q6_K),
+        static_cast<uint32_t>(vx::GgmlType::F32));
+    AXD_EXPECT(q32_q4k.global_ffn_type == static_cast<uint32_t>(vx::GgmlType::Q4_K) &&
+                   q32_q4k.layers[0].layer_ffn_type == static_cast<uint32_t>(vx::GgmlType::Q4_K) &&
+                   q32_f32.global_ffn_type == static_cast<uint32_t>(vx::GgmlType::F32) &&
+                   q32_f32.layers[0].layer_ffn_type == static_cast<uint32_t>(vx::GgmlType::F32) &&
+                   q32_f32.bytes_ffn_total > (90ull << 30),
+               "Round2 P1 #4: qwen3-32b inherits local_ffn_type by default and applies explicit global_ffn_type=F32 (>90 GiB)");
+    const auto l70_f32 = axd::model::make_preset_spec(
+        "llama3-70b",
+        static_cast<uint32_t>(vx::GgmlType::Q4_K),
+        static_cast<uint32_t>(vx::GgmlType::Q4_K),
+        static_cast<uint32_t>(vx::GgmlType::Q6_K),
+        static_cast<uint32_t>(vx::GgmlType::F32));
+    AXD_EXPECT(l70_f32.layers[0].layer_ffn_type == static_cast<uint32_t>(vx::GgmlType::F32) &&
+                   l70_f32.bytes_ffn_total > (200ull << 30),
+               "Round2 P1 #4: llama3-70b applies explicit global_ffn_type=F32 across all 80 global layers");
+  }
+
+  // Round2 P1 #1: Gemma 4 `rope_freqs.weight` MUST apply ONLY to global layers, NEVER to local SWA layers!
+  {
+    const fs::path gpath = fs::temp_directory_path() /
+                           vx::platform::utf8_path("bxd_gemma4_rf_scope_" + std::to_string(vx::platform::now_ns()) + ".gguf");
+    const uint32_t H = 64, FF = 128, V = 32;
+    std::mt19937 rng(7331);
+    std::vector<TDef> tensors;
+    tensors.push_back(make_f32("token_embd.weight", {H, V}, rng));
+    tensors.push_back(make_f32("output_norm.weight", {H}, rng, true, 1.0f));
+    // `rope_freqs.weight` has [0..7]=1.0, [8..15]=1e30 (simulating Gemma 4 global proportional RoPE factors!)
+    TDef rf_td;
+    rf_td.name = "rope_freqs.weight";
+    rf_td.dims = {16};
+    rf_td.type = static_cast<uint32_t>(vx::GgmlType::F32);
+    rf_td.data.resize(16 * 4);
+    auto* rfp = reinterpret_cast<float*>(rf_td.data.data());
+    for (int i = 0; i < 16; ++i) rfp[i] = (i < 8) ? 1.0f : 1e30f;
+    tensors.push_back(std::move(rf_td));
+    // 1-layer local SWA gemma4 (`is_sliding=true`) + 1-layer global gemma4 (`is_sliding=false`)
+    for (int l = 0; l < 2; ++l) {
+      const std::string p = "blk." + std::to_string(l) + ".";
+      tensors.push_back(make_f32(p + "attn_norm.weight", {H}, rng, true, 1.0f));
+      tensors.push_back(make_f32(p + "attn_q.weight", {H, H}, rng));
+      tensors.push_back(make_f32(p + "attn_k.weight", {H, H}, rng));
+      tensors.push_back(make_f32(p + "attn_v.weight", {H, H}, rng));
+      tensors.push_back(make_f32(p + "attn_output.weight", {H, H}, rng));
+      tensors.push_back(make_f32(p + "ffn_norm.weight", {H}, rng, true, 1.0f));
+      tensors.push_back(make_f32(p + "ffn_gate.weight", {H, FF}, rng));
+      tensors.push_back(make_f32(p + "ffn_up.weight", {H, FF}, rng));
+      tensors.push_back(make_f32(p + "ffn_down.weight", {FF, H}, rng));
+    }
+    {
+      std::ofstream ofs(gpath, std::ios::binary | std::ios::trunc);
+      ofs.write("GGUF", 4);
+      write_u32_le(ofs, 3u);
+      write_u64_le(ofs, static_cast<uint64_t>(tensors.size()));
+      write_u64_le(ofs, 10u);
+      write_kv_str(ofs, "general.architecture", "gemma4");
+      write_kv_u32(ofs, "gemma4.block_count", 2u);
+      write_kv_u32(ofs, "gemma4.embedding_length", H);
+      write_kv_u32(ofs, "gemma4.feed_forward_length", FF);
+      write_kv_u32(ofs, "gemma4.attention.head_count", 2u);
+      write_kv_u32(ofs, "gemma4.attention.head_count_kv", 2u);
+      write_kv_u32(ofs, "gemma4.context_length", 8192u);
+      write_kv_f32(ofs, "gemma4.attention.layer_norm_rms_epsilon", 1e-6f);
+      write_kv_u32(ofs, "gemma4.attention.sliding_window", 1024u);
+      write_kv_bool_arr(ofs, "gemma4.attention.sliding_window_pattern", {true, false});
+      finish_gguf(ofs, tensors);
+    }
+    {
+      const auto mf = vx::gguf::ModelFiles::open(vx::platform::path_to_utf8(gpath));
+      const auto bm = axd::model::bind_dense_gguf(mf);
+      AXD_EXPECT(!axd::model::layer_uses_rope_freqs(bm.spec, bm.spec.layers[0]) &&
+                     axd::model::layer_uses_rope_freqs(bm.spec, bm.spec.layers[1]),
+                 "Round2 P1 #1: Gemma 4 skips rope_freqs.weight on local SWA layer 0 and applies it on global layer 1");
+
+      // Isolate local layer 0 (`n_layer=1`) and verify logits with vs without `rope_freqs.weight` are bit-identical!
+      auto rw_loc_with = axd::ref::load_raw_weights_from_gguf(mf, bm);
+      rw_loc_with.spec.n_layer = 1;
+      rw_loc_with.spec.layers.resize(1);
+      rw_loc_with.layers.resize(1);
+      auto rw_loc_without = rw_loc_with;
+      rw_loc_without.rope_freqs.clear();
+      rw_loc_without.spec.has_rope_freqs = false;
+      axd::ref::GoldenCpuReference r_w(rw_loc_with, 16, false);
+      axd::ref::GoldenCpuReference r_wo(rw_loc_without, 16, false);
+      std::vector<float> lw(V), lwo(V);
+      for (int32_t tk : {1, 4, 9, 13}) {
+        r_w.forward_token(tk, lw.data());
+        r_wo.forward_token(tk, lwo.data());
+      }
+      float diff_loc = 0.0f;
+      for (uint32_t i = 0; i < V; ++i) diff_loc = std::max(diff_loc, std::fabs(lw[i] - lwo[i]));
+      AXD_EXPECT(diff_loc < 1e-6f, "Round2 P1 #1: Gemma 4 local SWA layer logits are unaffected by global rope_freqs.weight");
+
+      // Isolate global layer 1 and verify `rope_freqs.weight` DOES take effect on global layer!
+      auto rw_glb_with = axd::ref::load_raw_weights_from_gguf(mf, bm);
+      rw_glb_with.spec.n_layer = 1;
+      rw_glb_with.spec.layers = {rw_glb_with.spec.layers[1]};
+      rw_glb_with.layers = {rw_glb_with.layers[1]};
+      auto rw_glb_without = rw_glb_with;
+      rw_glb_without.rope_freqs.clear();
+      rw_glb_without.spec.has_rope_freqs = false;
+      axd::ref::GoldenCpuReference rg_w(rw_glb_with, 16, false);
+      axd::ref::GoldenCpuReference rg_wo(rw_glb_without, 16, false);
+      std::vector<float> lgw(V), lgwo(V);
+      for (int32_t tk : {1, 4, 9, 13}) {
+        rg_w.forward_token(tk, lgw.data());
+        rg_wo.forward_token(tk, lgwo.data());
+      }
+      float diff_glb = 0.0f;
+      for (uint32_t i = 0; i < V; ++i) diff_glb = std::max(diff_glb, std::fabs(lgw[i] - lgwo[i]));
+      AXD_EXPECT(diff_glb > 1e-4f, "Round2 P1 #1: Gemma 4 global layer applies rope_freqs.weight as expected");
+    }
+    std::error_code ec;
+    fs::remove(gpath, ec);
+  }
+
+  // Round2 P1 #2: DGX Spark rejects plans where `model + drafter > usable_unified_ram` instead of silently dropping drafter
+  {
+    const auto spark = axd::plan::make_preset_card("dgx-spark-128g");
+    const auto l70_q8 = axd::model::make_preset_spec(
+        "llama3-70b",
+        static_cast<uint32_t>(vx::GgmlType::Q8_0),
+        static_cast<uint32_t>(vx::GgmlType::Q8_0),
+        static_cast<uint32_t>(vx::GgmlType::Q8_0));
+    axd::plan::PlanOptions po_dr;
+    po_dr.max_context = 131072;
+    po_dr.kv_fp8_or_q8 = false;
+    po_dr.spec_window_m = 16;
+    po_dr.drafter_vram_bytes = 8192ull * 1024 * 1024;  // 110.09 + 8.00 = 118.09 GiB > 116 GiB!
+    bool threw_drafter_oom = false;
+    try {
+      (void)axd::plan::build_split_plan(l70_q8, spark, po_dr);
+    } catch (const std::exception& e) {
+      const std::string msg = e.what();
+      threw_drafter_oom = (msg.find("unified-memory") != std::string::npos && msg.find("drafter") != std::string::npos);
+    }
+    AXD_EXPECT(threw_drafter_oom,
+               "Round2 P1 #2: DGX Spark rejects model + drafter exceeding 116 GiB instead of silently zeroing drafter");
   }
 
   std::printf(" [PASS] v0.2.0 PR #3 P1 Regressions (rope_freqs, BOOL[] SWA, Command-R reject, Phi-4/Qwen2.5 templates, Spark unified RAM, SWA>=ctx, F32 global FFN)\n");

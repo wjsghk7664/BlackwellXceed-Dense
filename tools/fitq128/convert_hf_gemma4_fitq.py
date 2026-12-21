@@ -16,6 +16,7 @@ Supports ALL Dense architectures:
 import argparse
 import ctypes
 import json
+import math
 import os
 import queue
 import struct
@@ -435,11 +436,25 @@ def build_dense_model_kvs(model_dir: Path, cfg_raw: dict, tcfg: dict, arch: str,
         kvs.append(kv_f32(f"{arch}.attn_logit_softcapping", attn_softcap))
 
     if rs_src is not None:
+        def _opt_float(d, keys, default):
+            for k in keys:
+                val = d.get(k)
+                if val is not None:
+                    return float(val)
+            return float(default)
+
+        def _opt_int(d, keys, default):
+            for k in keys:
+                val = d.get(k)
+                if val is not None:
+                    return int(val)
+            return int(default)
+
         if rs_type == "llama3":
-            factor = float(rs_src.get("factor", 8.0))
-            low_f = float(rs_src.get("low_freq_factor", 1.0))
-            high_f = float(rs_src.get("high_freq_factor", 4.0))
-            orig_ctx = int(rs_src.get("original_max_position_embeddings", 8192))
+            factor = _opt_float(rs_src, ("factor",), 8.0)
+            low_f = _opt_float(rs_src, ("low_freq_factor",), 1.0)
+            high_f = _opt_float(rs_src, ("high_freq_factor",), 4.0)
+            orig_ctx = _opt_int(rs_src, ("original_max_position_embeddings",), 8192)
             kvs.extend([
                 kv_str(f"{arch}.rope.scaling.type", "llama3"),
                 kv_f32(f"{arch}.rope.scaling.factor", factor),
@@ -453,28 +468,52 @@ def build_dense_model_kvs(model_dir: Path, cfg_raw: dict, tcfg: dict, arch: str,
                 flush=True,
             )
         elif rs_type == "yarn":
-            factor = float(rs_src.get("factor", 1.0))
-            orig_ctx = int(rs_src.get("original_max_position_embeddings", ctx_len))
-            beta_fast = float(rs_src.get("beta_fast", rs_src.get("yarn_beta_fast", 32.0)))
-            beta_slow = float(rs_src.get("beta_slow", rs_src.get("yarn_beta_slow", 1.0)))
-            attn_factor = float(rs_src.get("attention_factor", rs_src.get("attn_factor", 1.0)))
-            log_mul = float(rs_src.get("mscale", rs_src.get("yarn_log_multiplier", 0.1)))
+            def _yarn_get_mscale(scale: float, mscale: float = 1.0) -> float:
+                if scale <= 1.0:
+                    return 1.0
+                return 0.1 * mscale * math.log(scale) + 1.0
+
+            factor = _opt_float(rs_src, ("factor",), 1.0)
+            orig_ctx = _opt_int(rs_src, ("original_max_position_embeddings",), ctx_len)
+            beta_fast = _opt_float(rs_src, ("beta_fast", "yarn_beta_fast"), 32.0)
+            beta_slow = _opt_float(rs_src, ("beta_slow", "yarn_beta_slow"), 1.0)
+
+            # Follow HuggingFace Transformers `_compute_yarn_parameters` exact precedence:
+            # explicit `attention_factor` overrides `mscale`/`mscale_all_dim`; serialize final
+            # multiplier in `attn_factor` with `yarn_log_multiplier=0.0` so loader never double-applies log scaling.
+            explicit_af = rs_src.get("attention_factor")
+            if explicit_af is None:
+                explicit_af = rs_src.get("attn_factor")
+            if explicit_af is not None:
+                eff_attn_factor = float(explicit_af)
+            else:
+                mscale_val = rs_src.get("mscale")
+                mscale_all_dim = rs_src.get("mscale_all_dim")
+                if mscale_val is not None and mscale_all_dim is not None:
+                    eff_attn_factor = _yarn_get_mscale(factor, float(mscale_val)) / _yarn_get_mscale(
+                        factor, float(mscale_all_dim)
+                    )
+                elif mscale_val is not None:
+                    eff_attn_factor = _yarn_get_mscale(factor, float(mscale_val))
+                else:
+                    eff_attn_factor = _yarn_get_mscale(factor, 1.0)
+
             kvs.extend([
                 kv_str(f"{arch}.rope.scaling.type", "yarn"),
                 kv_f32(f"{arch}.rope.scaling.factor", factor),
                 kv_u32(f"{arch}.rope.scaling.original_context_length", orig_ctx),
                 kv_f32(f"{arch}.rope.scaling.yarn_beta_fast", beta_fast),
                 kv_f32(f"{arch}.rope.scaling.yarn_beta_slow", beta_slow),
-                kv_f32(f"{arch}.rope.scaling.attn_factor", attn_factor),
-                kv_f32(f"{arch}.rope.scaling.yarn_log_multiplier", log_mul),
+                kv_f32(f"{arch}.rope.scaling.attn_factor", eff_attn_factor),
+                kv_f32(f"{arch}.rope.scaling.yarn_log_multiplier", 0.0),
             ])
             print(
                 f"[RoPE] YaRN scaling: factor={factor} orig_ctx={orig_ctx} "
-                f"beta_fast={beta_fast} beta_slow={beta_slow} attn_factor={attn_factor}",
+                f"beta_fast={beta_fast} beta_slow={beta_slow} attn_factor={eff_attn_factor:.5f}",
                 flush=True,
             )
         elif rs_type == "linear":
-            factor = float(rs_src.get("factor", 1.0))
+            factor = _opt_float(rs_src, ("factor",), 1.0)
             kvs.extend([
                 kv_str(f"{arch}.rope.scaling.type", "linear"),
                 kv_f32(f"{arch}.rope.scaling.factor", factor),
@@ -552,8 +591,8 @@ def run_reader_gpu_pipeline(jobs, devices, process_job, max_queue_size=12, out_b
                     break
 
     def gpu_worker(gpu_id: int):
-        worker_state = {"out_buf_cache": bytearray(out_buf_bytes) if out_buf_bytes > 0 else bytearray()}
         try:
+            worker_state = {"out_buf_cache": bytearray(out_buf_bytes) if out_buf_bytes > 0 else bytearray()}
             while True:
                 ok, entry = get_or_abort()
                 if not ok or entry is None:
@@ -584,10 +623,11 @@ def main():
     ap.add_argument("out_gguf", help="Output FITQ-128 GGUF path (place on D: or M:, NOT C:!)")
     ap.add_argument("--dll", "--lib", dest="dll", default="", help="Path to fitq_encoder.dll / libfitq_encoder.so")
     ap.add_argument("--attn-type", default="FITQ_T4", choices=list(FITQ_TYPES.keys()))
-    ap.add_argument("--local-ffn-type", default="FITQ_T3", choices=list(FITQ_TYPES.keys()))
+    ap.add_argument("--local-ffn-type", "--ffn-type", dest="local_ffn_type", default="FITQ_T3", choices=list(FITQ_TYPES.keys()))
     ap.add_argument("--global-ffn-type", default="FITQ_T4", choices=list(FITQ_TYPES.keys()))
     ap.add_argument("--head-type", default="FITQ_T4", choices=list(FITQ_TYPES.keys()))
     ap.add_argument("--embd-type", default="", help="Optional separate FITQ tier for token_embd (defaults to --head-type)")
+    ap.add_argument("--name", default="", help="Optional GGUF general.name override")
     ap.add_argument("--devices", default="", help="Comma-separated GPU IDs for parallel encoding (e.g. 0,1,2)")
     ap.add_argument("--device", type=int, default=0)
     args = ap.parse_args()
@@ -624,7 +664,7 @@ def main():
     centered_layer_norm = arch in ("muse_glimmer", "gemma2", "gemma3")
     centered_final_norm = arch in ("gemma2", "gemma3")
 
-    kvs, layer_types = build_dense_model_kvs(model_dir, cfg_raw, tcfg, arch)
+    kvs, layer_types = build_dense_model_kvs(model_dir, cfg_raw, tcfg, arch, display_name=args.name or None)
     kvs.extend(build_tokenizer_kvs(model_dir, tcfg, arch, cfg_raw))
 
     tensors = load_safetensors_headers(model_dir)

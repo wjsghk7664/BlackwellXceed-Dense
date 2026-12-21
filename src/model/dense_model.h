@@ -180,6 +180,14 @@ struct DenseModelSpec {
   int count_k_eq_v_layers() const;
 };
 
+// Returns true when model-level `rope_freqs.weight` applies to layer `ls`.
+// Standard llama.cpp Gemma 4 GGUFs store global-attention-only `rope_freqs.weight` (never applied to local SWA layers).
+inline bool layer_uses_rope_freqs(const DenseModelSpec& spec, const LayerSpec& ls) {
+  if (!spec.has_rope_freqs) return false;
+  if (spec.family == Family::Gemma4 && ls.is_sliding) return false;
+  return true;
+}
+
 struct BoundDenseModel {
   DenseModelSpec spec;
   const vx::gguf::TensorInfo* token_embd = nullptr;
