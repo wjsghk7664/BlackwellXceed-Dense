@@ -97,23 +97,115 @@ const Gpt2ByteTables& gpt2_tables() {
   return t;
 }
 
-size_t utf8_valid_prefix(std::string_view s) {
-  size_t n = s.size();
-  if (n == 0) return 0;
-  size_t i = n;
-  while (i > 0 && (n - i) < 4 && (static_cast<uint8_t>(s[i - 1]) & 0xC0u) == 0x80u) {
-    --i;
+std::string extract_sanitized_utf8(std::string& pending, bool flush_all) {
+  static constexpr std::string_view kReplacement = "\xEF\xBF\xBD";  // U+FFFD
+  std::string out;
+  out.reserve(pending.size());
+  const size_t n = pending.size();
+  size_t i = 0;
+  while (i < n) {
+    const uint8_t b0 = static_cast<uint8_t>(pending[i]);
+    if (b0 < 0x80u) {
+      out.push_back(static_cast<char>(b0));
+      ++i;
+      continue;
+    }
+    if (b0 >= 0xC2u && b0 <= 0xDFu) {
+      if (i + 1 >= n) {
+        if (!flush_all) break;
+        out.append(kReplacement);
+        ++i;
+        continue;
+      }
+      const uint8_t b1 = static_cast<uint8_t>(pending[i + 1]);
+      if ((b1 & 0xC0u) == 0x80u) {
+        out.append(pending.data() + i, 2);
+        i += 2;
+      } else {
+        out.append(kReplacement);
+        ++i;
+      }
+      continue;
+    }
+    if (b0 >= 0xE0u && b0 <= 0xEFu) {
+      const uint8_t min1 = (b0 == 0xE0u) ? 0xA0u : 0x80u;
+      const uint8_t max1 = (b0 == 0xEDu) ? 0x9Fu : 0xBFu;
+      if (i + 1 >= n) {
+        if (!flush_all) break;
+        out.append(kReplacement);
+        ++i;
+        continue;
+      }
+      const uint8_t b1 = static_cast<uint8_t>(pending[i + 1]);
+      if (b1 < min1 || b1 > max1) {
+        out.append(kReplacement);
+        ++i;
+        continue;
+      }
+      if (i + 2 >= n) {
+        if (!flush_all) break;
+        out.append(kReplacement);
+        i = n;
+        continue;
+      }
+      const uint8_t b2 = static_cast<uint8_t>(pending[i + 2]);
+      if ((b2 & 0xC0u) == 0x80u) {
+        out.append(pending.data() + i, 3);
+        i += 3;
+      } else {
+        out.append(kReplacement);
+        i += 2;
+      }
+      continue;
+    }
+    if (b0 >= 0xF0u && b0 <= 0xF4u) {
+      const uint8_t min1 = (b0 == 0xF0u) ? 0x90u : 0x80u;
+      const uint8_t max1 = (b0 == 0xF4u) ? 0x8Fu : 0xBFu;
+      if (i + 1 >= n) {
+        if (!flush_all) break;
+        out.append(kReplacement);
+        ++i;
+        continue;
+      }
+      const uint8_t b1 = static_cast<uint8_t>(pending[i + 1]);
+      if (b1 < min1 || b1 > max1) {
+        out.append(kReplacement);
+        ++i;
+        continue;
+      }
+      if (i + 2 >= n) {
+        if (!flush_all) break;
+        out.append(kReplacement);
+        i = n;
+        continue;
+      }
+      const uint8_t b2 = static_cast<uint8_t>(pending[i + 2]);
+      if ((b2 & 0xC0u) != 0x80u) {
+        out.append(kReplacement);
+        i += 2;
+        continue;
+      }
+      if (i + 3 >= n) {
+        if (!flush_all) break;
+        out.append(kReplacement);
+        i = n;
+        continue;
+      }
+      const uint8_t b3 = static_cast<uint8_t>(pending[i + 3]);
+      if ((b3 & 0xC0u) == 0x80u) {
+        out.append(pending.data() + i, 4);
+        i += 4;
+      } else {
+        out.append(kReplacement);
+        i += 3;
+      }
+      continue;
+    }
+    out.append(kReplacement);
+    ++i;
   }
-  if (i == 0) return n;
-  const uint8_t lead = static_cast<uint8_t>(s[i - 1]);
-  size_t need = 1;
-  if (lead < 0x80u) need = 1;
-  else if ((lead & 0xE0u) == 0xC0u) need = 2;
-  else if ((lead & 0xF0u) == 0xE0u) need = 3;
-  else if ((lead & 0xF8u) == 0xF0u) need = 4;
-  else return n;
-  const size_t have = n - (i - 1);
-  return (have < need) ? (i - 1) : n;
+  pending.erase(0, i);
+  return out;
 }
 
 int parse_hex_byte_token(std::string_view tok) {
@@ -179,6 +271,7 @@ struct Tokenizer::Impl {
   std::array<int32_t, 256> byte_tok_id;
   std::vector<std::string> decoded_bytes;
   std::vector<std::pair<std::string, int32_t>> specials;  // sorted longest-first
+  std::array<std::vector<size_t>, 256> specials_by_first_byte;
 
   explicit Impl(VocabConfig c) : cfg(std::move(c)) {
     is_gpt2 = (cfg.model == "gpt2");
@@ -199,7 +292,7 @@ struct Tokenizer::Impl {
       if (!tok2id.count(t)) tok2id[t] = id;
 
       const int32_t tp = cfg.types[i];
-      const int hb = parse_hex_byte_token(t);
+      const int hb = (!is_gpt2 || tp == kTokByte) ? parse_hex_byte_token(t) : -1;
       if (hb >= 0) {
         byte_tok_id[hb] = id;
         decoded_bytes[i].assign(1, static_cast<char>(static_cast<uint8_t>(hb)));
@@ -208,6 +301,10 @@ struct Tokenizer::Impl {
 
       if (tp == kTokControl || tp == kTokUserDefined) {
         if (!t.empty()) specials.emplace_back(t, id);
+        decoded_bytes[i] = t;
+        continue;
+      }
+      if (tp == kTokUnused || tp == kTokUnknown) {
         decoded_bytes[i] = t;
         continue;
       }
@@ -255,6 +352,12 @@ struct Tokenizer::Impl {
 
     std::sort(specials.begin(), specials.end(),
               [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+    for (size_t idx = 0; idx < specials.size(); ++idx) {
+      const std::string& sp = specials[idx].first;
+      if (sp.empty()) continue;
+      if (sp.starts_with("<unused") || sp.starts_with("<|reserved_special_token_")) continue;
+      specials_by_first_byte[static_cast<uint8_t>(sp[0])].push_back(idx);
+    }
   }
 
   void encode_spm_segment(std::string_view seg, bool prepend_space, std::vector<int32_t>& out) const {
@@ -358,36 +461,87 @@ struct Tokenizer::Impl {
   void encode_gpt2_piece(std::string_view piece, std::vector<int32_t>& out) const {
     if (piece.empty()) return;
     const auto& gt = gpt2_tables();
-    std::vector<std::string> word;
-    word.reserve(piece.size());
-    for (char ch : piece) {
-      word.push_back(gt.b2u[static_cast<uint8_t>(ch)]);
+    struct Sym {
+      size_t pos;
+      size_t len;
+      size_t orig_pos;
+      size_t orig_len;
+      int prev;
+      int next;
+    };
+    std::string buf;
+    buf.reserve(piece.size() * 2);
+    std::vector<Sym> syms;
+    syms.reserve(piece.size());
+    for (size_t idx = 0; idx < piece.size(); ++idx) {
+      const std::string& u = gt.b2u[static_cast<uint8_t>(piece[idx])];
+      const size_t pos = buf.size();
+      buf.append(u);
+      const int i = static_cast<int>(idx);
+      syms.push_back(Sym{pos, u.size(), idx, 1, i - 1, i + 1});
     }
-    while (word.size() > 1) {
-      int best_idx = -1;
-      int32_t best_rank = INT32_MAX;
-      for (int i = 0; i + 1 < static_cast<int>(word.size()); ++i) {
-        std::string key = word[i];
-        key.push_back(' ');
-        key.append(word[i + 1]);
-        auto it = merge_rank.find(key);
-        if (it != merge_rank.end() && it->second < best_rank) {
-          best_rank = it->second;
-          best_idx = i;
-        }
+    syms.back().next = -1;
+
+    struct MergeCand {
+      int32_t rank;
+      int left;
+      int right;
+      size_t combined_len;
+      bool operator<(const MergeCand& o) const {
+        if (rank != o.rank) return rank > o.rank;  // min-rank on top
+        return left > o.left;                      // leftmost tie-breaker
       }
-      if (best_idx < 0) break;
-      word[best_idx].append(word[best_idx + 1]);
-      word.erase(word.begin() + best_idx + 1);
+    };
+    std::priority_queue<MergeCand> pq;
+    std::string key;
+    auto try_push = [&](int l, int r) {
+      if (l < 0 || r < 0) return;
+      if (syms[l].len == 0 || syms[r].len == 0) return;
+      key.clear();
+      key.reserve(syms[l].len + 1 + syms[r].len);
+      key.append(buf.data() + syms[l].pos, syms[l].len);
+      key.push_back(' ');
+      key.append(buf.data() + syms[r].pos, syms[r].len);
+      auto it = merge_rank.find(key);
+      if (it != merge_rank.end()) {
+        pq.push(MergeCand{it->second, l, r, syms[l].len + syms[r].len});
+      }
+    };
+
+    for (int i = 0; i + 1 < static_cast<int>(syms.size()); ++i) {
+      try_push(i, i + 1);
     }
-    for (const auto& w : word) {
+
+    while (!pq.empty()) {
+      const MergeCand top = pq.top();
+      pq.pop();
+      if (syms[top.left].len == 0 || syms[top.right].len == 0) continue;
+      if (syms[top.left].next != top.right) continue;
+      if (syms[top.left].len + syms[top.right].len != top.combined_len) continue;
+
+      syms[top.left].len += syms[top.right].len;
+      syms[top.left].orig_len += syms[top.right].orig_len;
+      syms[top.right].len = 0;
+      const int nxt = syms[top.right].next;
+      syms[top.left].next = nxt;
+      if (nxt >= 0) syms[nxt].prev = top.left;
+
+      try_push(syms[top.left].prev, top.left);
+      try_push(top.left, syms[top.left].next);
+    }
+
+    for (int cur = 0; cur >= 0; cur = syms[cur].next) {
+      if (syms[cur].len == 0) continue;
+      std::string w(buf.data() + syms[cur].pos, syms[cur].len);
       auto it = tok2id.find(w);
       if (it != tok2id.end()) {
         out.push_back(it->second);
       } else {
-        for (char ch : w) {
+        const std::string_view raw_sub = piece.substr(syms[cur].orig_pos, syms[cur].orig_len);
+        for (char ch : raw_sub) {
           const uint8_t b = static_cast<uint8_t>(ch);
           if (byte_tok_id[b] >= 0) out.push_back(byte_tok_id[b]);
+          else if (cfg.unk_id >= 0) out.push_back(cfg.unk_id);
         }
       }
     }
@@ -396,15 +550,20 @@ struct Tokenizer::Impl {
   static bool is_o200k_letter_cp(uint32_t cp) {
     if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) return true;
     if (cp < 0x80u) return false;
-    if (cp >= 0x00A0u && cp <= 0x00BFu) return false;
+    if (cp >= 0x0080u && cp <= 0x00BFu) return false;
     if (cp == 0x00D7u || cp == 0x00F7u) return false;
     if (cp >= 0x2000u && cp <= 0x2BFFu) return false;
+    if (cp >= 0x2E00u && cp <= 0x2E7Fu) return false;
     if (cp >= 0x3000u && cp <= 0x303Fu) return false;
+    if (cp >= 0xD800u && cp <= 0xF8FFu) return false;
+    if (cp >= 0xFE00u && cp <= 0xFE0Fu) return false;
     if (cp >= 0xFE30u && cp <= 0xFE6Fu) return false;
-    if (cp >= 0xFF01u && cp <= 0xFF0Fu) return false;
-    if (cp >= 0xFF1Au && cp <= 0xFF20u) return false;
+    if (cp == 0xFEFFu) return false;
+    if (cp >= 0xFF01u && cp <= 0xFF20u) return false;  // Fullwidth punct + fullwidth digits 0xFF10..0xFF19
     if (cp >= 0xFF3Bu && cp <= 0xFF40u) return false;
     if (cp >= 0xFF5Bu && cp <= 0xFF65u) return false;
+    if (cp >= 0xFFE0u && cp <= 0xFFFFu) return false;  // Fullwidth symbols + specials (U+FFFD)
+    if (cp >= 0x1F000u && cp <= 0x1FFFFu) return false;  // Emojis, pictographs, symbols, flags
     return true;
   }
 
@@ -603,16 +762,20 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text, bool add_bos_overr
     size_t best_len = 0;
     int32_t best_id = -1;
     if (parse_special && !impl_->specials.empty()) {
-      for (const auto& [sp, sid] : impl_->specials) {
-        if (sp.starts_with("<unused") || sp.starts_with("<|reserved_special_token_")) continue;
-        const size_t found = text.find(sp, pos);
-        if (found != std::string_view::npos) {
-          if (found < best_pos || (found == best_pos && sp.size() > best_len)) {
-            best_pos = found;
+      for (size_t scan = pos; scan < text.size(); ++scan) {
+        const auto& bucket = impl_->specials_by_first_byte[static_cast<uint8_t>(text[scan])];
+        if (bucket.empty()) continue;
+        const std::string_view tail = text.substr(scan);
+        for (size_t sidx : bucket) {
+          const auto& [sp, sid] = impl_->specials[sidx];
+          if (tail.size() >= sp.size() && std::memcmp(tail.data(), sp.data(), sp.size()) == 0) {
+            best_pos = scan;
             best_len = sp.size();
             best_id = sid;
+            break;
           }
         }
+        if (best_pos != std::string_view::npos) break;
       }
     }
 
@@ -662,24 +825,22 @@ bool Tokenizer::add_bos_default() const { return impl_->cfg.add_bos; }
 bool Tokenizer::is_special(int32_t id) const {
   if (id < 0 || static_cast<size_t>(id) >= impl_->cfg.types.size()) return false;
   const int32_t tp = impl_->cfg.types[id];
-  return tp == kTokControl || tp == kTokUserDefined;
+  return tp == kTokControl || tp == kTokUserDefined || tp == kTokUnused || tp == kTokUnknown;
+}
+int32_t Tokenizer::find_token_id(std::string_view token) const {
+  auto it = impl_->tok2id.find(std::string(token));
+  return (it != impl_->tok2id.end()) ? it->second : -1;
 }
 const VocabConfig& Tokenizer::config() const { return impl_->cfg; }
 
 std::string StreamDecoder::push(int32_t id, bool skip_special) {
   if (skip_special && tok_.is_special(id)) return {};
   pending_.append(tok_.token_to_bytes(id));
-  const size_t ready = utf8_valid_prefix(pending_);
-  if (ready == 0) return {};
-  std::string chunk = pending_.substr(0, ready);
-  pending_.erase(0, ready);
-  return chunk;
+  return extract_sanitized_utf8(pending_, /*flush_all=*/false);
 }
 
 std::string StreamDecoder::flush() {
-  std::string rem = std::move(pending_);
-  pending_.clear();
-  return rem;
+  return extract_sanitized_utf8(pending_, /*flush_all=*/true);
 }
 
 }  // namespace axd::tok

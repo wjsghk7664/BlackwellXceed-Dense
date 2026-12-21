@@ -51,6 +51,10 @@ from convert_hf_muse_glimmer_mmproj_vtq import (  # noqa: E402
 def pack_modelopt_mxfp8_to_ggml(w_raw: bytes, sc_inv_raw: bytes, nrows: int, ncols: int) -> bytes:
     assert ncols % 32 == 0
     nb = ncols // 32
+    if len(w_raw) != nrows * nb * 32:
+        raise ValueError(f"MXFP8 weight byte size mismatch: got {len(w_raw)}, expected {nrows * nb * 32}")
+    if len(sc_inv_raw) != nrows * nb:
+        raise ValueError(f"MXFP8 scale_inv byte size mismatch: got {len(sc_inv_raw)}, expected {nrows * nb}")
     w_u8 = np.frombuffer(w_raw, dtype=np.uint8).reshape(nrows, nb, 32)
     sc_u8 = np.frombuffer(sc_inv_raw, dtype=np.uint8).reshape(nrows, nb, 1)
     out = np.empty((nrows, nb, 33), dtype=np.uint8)
@@ -141,9 +145,17 @@ def main():
         if len(shape) == 1:
             gguf_shape = [int(shape[0])]
             n_elems = int(shape[0])
-        else:
+        elif len(shape) == 2:
             gguf_shape = [int(shape[1]), int(shape[0])]
             n_elems = int(shape[0]) * int(shape[1])
+        else:
+            # Flatten >2D patch_embedding conv weights (e.g. [out_ch, in_ch, T, H, W]) to [in_dim, out_ch].
+            nrows = int(shape[0])
+            ncols = 1
+            for d in shape[1:]:
+                ncols *= int(d)
+            gguf_shape = [ncols, nrows]
+            n_elems = nrows * ncols
         dst_type = GGML_F32 if fmt == "F32" else GGML_F16
         dst_nbytes = n_elems * (4 if fmt == "F32" else 2)
         plan.append({
@@ -171,7 +183,14 @@ def main():
 
     def add_mxfp8_concat(hf_names: list[str], gguf_name: str):
         ncols = int(tensors[hf_names[0]][4][1])
-        nrows = sum(int(tensors[n][4][0]) for n in hf_names)
+        nrows = 0
+        for n in hf_names:
+            _, _, _, w_dtype, w_shape = tensors[n]
+            if int(w_shape[1]) != ncols:
+                raise ValueError(f"MXFP8 concat column mismatch on {n}: {w_shape[1]} != {ncols}")
+            if (n + "_scale_inv") not in tensors:
+                raise KeyError(f"Missing MXFP8 scale tensor '{n}_scale_inv' (source dtype={w_dtype})")
+            nrows += int(w_shape[0])
         assert ncols % 32 == 0
         plan.append({
             "kind": "mxfp8",
@@ -250,10 +269,11 @@ def main():
     )
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_name(f"{out_path.name}.tmp.{os.getpid()}")
     t0 = time.time()
     file_cache = {}
     try:
-        with open(out_path, "wb", buffering=16 * 1024 * 1024) as out:
+        with open(tmp_path, "wb", buffering=16 * 1024 * 1024) as out:
             hdr_buf = bytearray()
             hdr_buf += b"GGUF"
             hdr_buf += struct.pack("<IQQ", 3, len(plan), len(kvs))
@@ -314,6 +334,14 @@ def main():
                 assert len(data) == p["dst_nbytes"], f"Size mismatch on {p['gguf_name']}: {len(data)} != {p['dst_nbytes']}"
                 out.write(data)
                 cur_pos += len(data)
+        os.replace(tmp_path, out_path)
+    except Exception:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
     finally:
         for f in file_cache.values():
             f.close()

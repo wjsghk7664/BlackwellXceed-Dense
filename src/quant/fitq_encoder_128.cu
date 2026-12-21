@@ -31,26 +31,22 @@ namespace {
 
 constexpr float kInvSqrt128 = 0.08838834764831844f;
 __host__ __device__ __forceinline__ uint32_t sign128_word(int w) {
-  constexpr uint32_t S[4] = {
-      0xD4B26E19u,
-      0x71E8A34Du,
-      0x2B95C6E4u,
-      0x8F4359B2u,
-  };
-  return S[w & 3];
+  // Branchless ternary avoids both CUDA 12.8 sm_120a cicc local-array miscompiles and MSVC 19.44 switch-in-loop ICE.
+  return (w & 2) ? ((w & 1) ? 0x8F4359B2u : 0x2B95C6E4u)
+                 : ((w & 1) ? 0x71E8A34Du : 0xD4B26E19u);
 }
 
 __host__ __device__ __forceinline__ uint32_t k_syav(int p) {
-  constexpr uint32_t K[4] = {0x229C08B7u, 0x1721C301u, 0x1CBE79B1u, 0xEF93FDEDu};
-  return K[p & 3];
+  return (p & 2) ? ((p & 1) ? 0xEF93FDEDu : 0x1CBE79B1u)
+                 : ((p & 1) ? 0x1721C301u : 0x229C08B7u);
 }
 __host__ __device__ __forceinline__ uint32_t k_fitq0(int p) {
-  constexpr uint32_t K0[4] = {0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u};
-  return K0[p & 3];
+  return (p & 2) ? ((p & 1) ? 0xED744423u : 0x67BC822Du)
+                 : ((p & 1) ? 0x56A38BFBu : 0xA4B0A0D3u);
 }
 __host__ __device__ __forceinline__ uint32_t k_fitq1(int p) {
-  constexpr uint32_t K1[4] = {0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u};
-  return K1[p & 3];
+  return (p & 2) ? ((p & 1) ? 0x6764AA37u : 0x30541CA5u)
+                 : ((p & 1) ? 0xE0A3BAE7u : 0xCA260199u);
 }
 
 __host__ __device__ __forceinline__ uint32_t word_syav_fast(uint32_t x, uint32_t mult) {

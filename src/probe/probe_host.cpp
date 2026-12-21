@@ -529,7 +529,16 @@ void probe_gpus_driver_fallback(Result& r, const Options& o) {
 
   // Optional NVML for PCIe gen/width, power limit, driver model
 #if defined(_WIN32)
-  LibGuard nvml_guard{LoadLibraryA("nvml.dll")};
+  HMODULE nvml_mod = LoadLibraryW(L"nvml.dll");
+  if (!nvml_mod) {
+    wchar_t pf[MAX_PATH] = {};
+    const DWORD n = GetEnvironmentVariableW(L"ProgramFiles", pf, MAX_PATH);
+    if (n > 0 && n < MAX_PATH - 40) {
+      std::wstring nvsmi = std::wstring(pf) + L"\\NVIDIA Corporation\\NVSMI\\nvml.dll";
+      nvml_mod = LoadLibraryExW(nvsmi.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    }
+  }
+  LibGuard nvml_guard{nvml_mod};
   HMODULE nvml = nvml_guard.h;
 #else
   LibGuard nvml_guard{dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL)};

@@ -87,7 +87,15 @@ struct Nvml {
   }
   bool load() {
 #if defined(_WIN32)
-    lib = LoadLibraryA("nvml.dll");
+    lib = LoadLibraryW(L"nvml.dll");
+    if (!lib) {
+      wchar_t pf[MAX_PATH] = {};
+      const DWORD n = GetEnvironmentVariableW(L"ProgramFiles", pf, MAX_PATH);
+      if (n > 0 && n < MAX_PATH - 40) {
+        std::wstring nvsmi = std::wstring(pf) + L"\\NVIDIA Corporation\\NVSMI\\nvml.dll";
+        lib = LoadLibraryExW(nvsmi.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+      }
+    }
 #else
     lib = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
 #endif
@@ -209,7 +217,7 @@ std::string arch_mismatch_message(int cc_major, int cc_minor) {
 #ifndef CX_BRAND_NAME
 #define CX_BRAND_NAME "CUDAXceed"
 #endif
-  msg += "; rebuild " CX_BRAND_NAME " with -DCX_NATIVE_ARCH=ON for this GPU)";
+  msg += "; rebuild " CX_BRAND_NAME " with -DBXD_CUDA_ARCH=120a-real for Blackwell sm_120a (or matching sm_XX for this GPU)";
   return msg;
 }
 
@@ -601,15 +609,26 @@ void probe_gpus(Result& r, const Options& o) {
     }
     bool nvml_mem_failed = false;
     if (nvml_h) {
-      if (!dev_set && nvml.memory_info) {
+      if (nvml.driver_model) {
+        int cur_dm = -1, pend_dm = -1;
+        if (nvml.driver_model(nvml_h, &cur_dm, &pend_dm) == 0) {
+          g.driver_model = (cur_dm == 0) ? "WDDM" : ((cur_dm == 1) ? "TCC" : "");
+        }
+      }
+      if (nvml.memory_info) {
         NvmlMemory mem{};
         if (nvml.memory_info(nvml_h, &mem) == 0) {
-          g.vram_free = mem.free;
+          // On Windows WDDM, cudaMemGetInfo reports per-process virtual quota rather than physical free GDDR;
+          // always take min(cuda_free, nvml_free) on WDDM (or use nvml_free whenever cudaMemGetInfo wasn't run).
+          if (!have_free || g.driver_model == "WDDM") {
+            g.vram_free = have_free ? std::min<uint64_t>(g.vram_free, static_cast<uint64_t>(mem.free))
+                                    : static_cast<uint64_t>(mem.free);
+          }
           if (mem.total > 0 && static_cast<uint64_t>(mem.total) > g.vram_total) {
             g.vram_total = static_cast<uint64_t>(mem.total);
           }
           have_free = true;
-        } else {
+        } else if (!dev_set) {
           nvml_mem_failed = true;
         }
       }
@@ -815,14 +834,17 @@ void measure_concurrent_bandwidth(const std::vector<int>& devs, std::vector<doub
   std::vector<cudaStream_t> streams(n, nullptr);
   std::vector<cudaEvent_t> e0(n, nullptr), e1(n, nullptr);
   bool ok = true;
+  size_t init_count = 0;
   for (size_t i = 0; i < n; ++i) {
-    if (cudaSetDevice(udevs[i]) != cudaSuccess) { ok = false; break; }
-    if (cudaHostAlloc(&hosts[i], link_bytes, cudaHostAllocDefault) != cudaSuccess) { ok = false; break; }
+    if (cudaSetDevice(udevs[i]) != cudaSuccess) { (void)cudaGetLastError(); ok = false; break; }
+    init_count = i + 1;
+    if (cudaHostAlloc(&hosts[i], link_bytes, cudaHostAllocDefault) != cudaSuccess) { (void)cudaGetLastError(); ok = false; break; }
     std::memset(hosts[i], 1, link_bytes);
     if (cudaMalloc(&d_bufs[i], link_bytes) != cudaSuccess ||
         cudaStreamCreateWithFlags(&streams[i], cudaStreamNonBlocking) != cudaSuccess ||
         cudaEventCreate(&e0[i]) != cudaSuccess ||
         cudaEventCreate(&e1[i]) != cudaSuccess) {
+      (void)cudaGetLastError();
       ok = false;
       break;
     }
@@ -831,34 +853,38 @@ void measure_concurrent_bandwidth(const std::vector<int>& devs, std::vector<doub
   if (ok) {
     for (size_t i = 0; i < n; ++i) {
       cudaSetDevice(udevs[i]);
-      cudaMemcpyAsync(d_bufs[i], hosts[i], link_bytes, cudaMemcpyHostToDevice, streams[i]);
+      if (cudaMemcpyAsync(d_bufs[i], hosts[i], link_bytes, cudaMemcpyHostToDevice, streams[i]) != cudaSuccess) ok = false;
     }
-    for (size_t i = 0; i < n; ++i) {
+    for (size_t i = 0; i < n && ok; ++i) {
       cudaSetDevice(udevs[i]);
-      cudaStreamSynchronize(streams[i]);
+      if (cudaStreamSynchronize(streams[i]) != cudaSuccess) ok = false;
     }
-    for (size_t i = 0; i < n; ++i) {
+    for (size_t i = 0; i < n && ok; ++i) {
       cudaSetDevice(udevs[i]);
-      cudaEventRecord(e0[i], streams[i]);
-      cudaMemcpyAsync(d_bufs[i], hosts[i], link_bytes, cudaMemcpyHostToDevice, streams[i]);
-      cudaMemcpyAsync(d_bufs[i], hosts[i], link_bytes, cudaMemcpyHostToDevice, streams[i]);
-      cudaEventRecord(e1[i], streams[i]);
+      if (cudaEventRecord(e0[i], streams[i]) != cudaSuccess ||
+          cudaMemcpyAsync(d_bufs[i], hosts[i], link_bytes, cudaMemcpyHostToDevice, streams[i]) != cudaSuccess ||
+          cudaMemcpyAsync(d_bufs[i], hosts[i], link_bytes, cudaMemcpyHostToDevice, streams[i]) != cudaSuccess ||
+          cudaEventRecord(e1[i], streams[i]) != cudaSuccess) ok = false;
     }
-    for (size_t i = 0; i < n; ++i) {
+    for (size_t i = 0; i < n && ok; ++i) {
       cudaSetDevice(udevs[i]);
-      cudaEventSynchronize(e1[i]);
-      float ms = 0.0f;
-      cudaEventElapsedTime(&ms, e0[i], e1[i]);
-      if (ms > 0.0f) u_gbs[i] = static_cast<double>(link_bytes) * 2.0 / (ms * 1e-3) / 1e9;
+      if (cudaEventSynchronize(e1[i]) == cudaSuccess) {
+        float ms = 0.0f;
+        if (cudaEventElapsedTime(&ms, e0[i], e1[i]) == cudaSuccess && ms > 0.0f) {
+          u_gbs[i] = static_cast<double>(link_bytes) * 2.0 / (ms * 1e-3) / 1e9;
+        }
+      }
     }
+    if (!ok) (void)cudaGetLastError();
   }
-  for (size_t i = 0; i < n; ++i) {
+  for (size_t i = 0; i < init_count; ++i) {
     cudaSetDevice(udevs[i]);
-    if (e0[i]) cudaEventDestroy(e0[i]);
-    if (e1[i]) cudaEventDestroy(e1[i]);
-    if (streams[i]) cudaStreamDestroy(streams[i]);
-    if (d_bufs[i]) cudaFree(d_bufs[i]);
-    if (hosts[i]) cudaFreeHost(hosts[i]);
+    if (streams[i]) (void)cudaStreamSynchronize(streams[i]);
+    if (e0[i]) (void)cudaEventDestroy(e0[i]);
+    if (e1[i]) (void)cudaEventDestroy(e1[i]);
+    if (streams[i]) (void)cudaStreamDestroy(streams[i]);
+    if (d_bufs[i]) (void)cudaFree(d_bufs[i]);
+    if (hosts[i]) (void)cudaFreeHost(hosts[i]);
   }
   for (size_t k = 0; k < devs.size(); ++k) {
     auto it = std::find(udevs.begin(), udevs.end(), devs[k]);
@@ -1268,7 +1294,7 @@ bool all_pairs_nvlink(const std::vector<int>& devs) {
     }
     self_pci[i] = canon_pci(bus_buf);
     nvmlDevice_t h = nullptr;
-    if (self_pci[i].empty() || nvml.by_pci(bus_buf, &h) != 0 || !h) return false;
+    if (self_pci[i].empty() || nvml.by_pci(self_pci[i].c_str(), &h) != 0 || !h) return false;
     int lanes = 0;
     for (unsigned link = 0; link < 18; ++link) {
       int active = 0;

@@ -54,8 +54,8 @@ RgbImage decode_image_bytes(std::span<const uint8_t> bytes);
 
 // Load an image from:
 //   - "data:image/...;base64,<payload>" data URI
-//   - "file:///path/to/img.png" or local filesystem path
-RgbImage load_image_from_source(std::string_view src);
+//   - "file:///path/to/img.png" or local filesystem path (only when `allow_local_files == true`)
+RgbImage load_image_from_source(std::string_view src, bool allow_local_files = true);
 
 // Exact port of `MuseGlimmerImageProcessor.smart_resize`.
 // Returns (resized_height, resized_width) divisible by `factor = patch_size * merge_size`.

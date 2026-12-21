@@ -77,8 +77,7 @@ inline constexpr uint32_t kExp6000Mask = 0x60006000u;    // IEEE-754 fp16 512.0 
 inline constexpr uint32_t kBias576H2   = 0x60806080u;    // IEEE-754 fp16 576.0 = 512.0 + 0.5 * 128
 
 VTQ_HD VTQ_FI uint32_t sign64_word(int w) {
-  constexpr uint32_t S[2] = {0xD4B26E19u, 0x71E8A34Du};
-  return S[w & 1];
+  return (w & 1) ? 0x71E8A34Du : 0xD4B26E19u;
 }
 
 // Volta mma.sync.aligned.m8n8k4 Quadpair fragment mapping for lane in 0..31:
@@ -587,17 +586,17 @@ VTQ_HD inline void decode_block_rot(const uint8_t* blk, float y_rot[128]) {
 }
 
 template <int TYPE>
-VTQ_HD inline void dequant_block(const uint8_t* blk, float y[128]) {
+VTQ_HD inline void dequant_block(const uint8_t* blk, float* y) {
   decode_block_rot<TYPE>(blk, y);
   rot128_2x64_inv(y);
 }
 
-inline void dequant_block_vtq_t2(const uint8_t* blk, float* y)   { dequant_block<kVTQ_T2>(blk, reinterpret_cast<float (&)[128]>(*y)); }
-inline void dequant_block_vtq_t2p5(const uint8_t* blk, float* y) { dequant_block<kVTQ_T2P5>(blk, reinterpret_cast<float (&)[128]>(*y)); }
-inline void dequant_block_vtq_t3(const uint8_t* blk, float* y)   { dequant_block<kVTQ_T3>(blk, reinterpret_cast<float (&)[128]>(*y)); }
-inline void dequant_block_vtq_t3p5(const uint8_t* blk, float* y) { dequant_block<kVTQ_T3P5>(blk, reinterpret_cast<float (&)[128]>(*y)); }
-inline void dequant_block_vtq_t4(const uint8_t* blk, float* y)   { dequant_block<kVTQ_T4>(blk, reinterpret_cast<float (&)[128]>(*y)); }
-inline void dequant_block_vtq_t5(const uint8_t* blk, float* y)   { dequant_block<kVTQ_T5>(blk, reinterpret_cast<float (&)[128]>(*y)); }
+inline void dequant_block_vtq_t2(const uint8_t* blk, float* y)   { dequant_block<kVTQ_T2>(blk, y); }
+inline void dequant_block_vtq_t2p5(const uint8_t* blk, float* y) { dequant_block<kVTQ_T2P5>(blk, y); }
+inline void dequant_block_vtq_t3(const uint8_t* blk, float* y)   { dequant_block<kVTQ_T3>(blk, y); }
+inline void dequant_block_vtq_t3p5(const uint8_t* blk, float* y) { dequant_block<kVTQ_T3P5>(blk, y); }
+inline void dequant_block_vtq_t4(const uint8_t* blk, float* y)   { dequant_block<kVTQ_T4>(blk, y); }
+inline void dequant_block_vtq_t5(const uint8_t* blk, float* y)   { dequant_block<kVTQ_T5>(blk, y); }
 
 // ============================================================================================================
 // Layer 2: O(1) Pure-Memcpy Canonical <-> Pre-Swizzled [M=8 x K=128] Volta Quadpair Super-Tile Swizzler!

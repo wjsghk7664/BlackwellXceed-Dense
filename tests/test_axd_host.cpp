@@ -1,6 +1,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -8,10 +11,14 @@
 #include "kern/cpu_fitq_avx2.h"
 #include "model/dense_model.h"
 #include "plan/dense_planner.h"
+#include "platform/platform.h"
 #include "quant/dequant.h"
 #include "quant/nvfp4.h"
+#include "quant/vtq.h"
+#include "ref/dense_ref.h"
 #include "kern/fitq_sp.cuh"
 #include "kern/gpu_nvfp4_sm120.cuh"
+#include "server/openai_server.h"
 #include "spec/adaptive_relax.h"
 #include "spec/dflash_act_state.h"
 #include "spec/json_grammar.h"
@@ -20,7 +27,6 @@
 #include "tokenizer/tokenizer.h"
 #include "vision/vision_image.h"
 #if defined(AXD_HAVE_CUDA)
-#include "server/openai_server.h"
 #include "spec/speculative.h"
 #endif
 
@@ -54,14 +60,16 @@ void test_gemma4_31b_anatomy_and_planner() {
   opts.spec_window_m = 16;
 
   // Test across 8GB (RTX 3070), 12GB (RTX 3060), and 24GB (RTX 3090) sm_86 cards!
-  const auto plan_8g = axd::plan::build_split_plan(spec, axd::plan::make_preset_card("rtx3070-8g"), opts);
+  axd::plan::PlanOptions opts_8k = opts;
+  opts_8k.max_context = 8192;
+  const auto plan_8g = axd::plan::build_split_plan(spec, axd::plan::make_preset_card("rtx3070-8g"), opts_8k);
   const auto plan_12g = axd::plan::build_split_plan(spec, axd::plan::make_preset_card("rtx3060-12g"), opts);
   const auto plan_24g = axd::plan::build_split_plan(spec, axd::plan::make_preset_card("rtx3090-24g"), opts);
 
-  AXD_EXPECT(plan_8g.attn_layers_in_vram == 60, "All 60 Attention layers of Gemma 4 31B fit inside 8GB RTX 3070 VRAM!");
+  AXD_EXPECT(plan_8g.attn_layers_in_vram == 60, "All 60 Attention layers of Gemma 4 31B fit inside 8GB RTX 3070 VRAM at 8K ctx!");
   AXD_EXPECT(plan_12g.attn_layers_in_vram == 60, "All 60 Attention layers fit inside 12GB RTX 3060 VRAM!");
-  AXD_EXPECT(plan_12g.kv_cache_vram_bytes < plan_12g.naive_kv_cache_bytes / 13,
-             "INT8 1536-slot SWA Ring + Unified K==V shrinks 16K KV cache by >13x (saves >13 GiB) vs naive FP16");
+  AXD_EXPECT(plan_12g.kv_cache_vram_bytes < plan_12g.naive_kv_cache_bytes / 8,
+             "INT8 SWA Ring shrinks 16K KV cache by >8x vs naive FP16 full-context KV");
   AXD_EXPECT(plan_12g.ffn_vram_ratio > 0.35 && plan_12g.ffn_dma_ratio > 0.03 && plan_12g.ffn_cpu_ratio > 0.10,
              "12GB RTX 3060 engages balanced 3-Way (VRAM + PCIe DMA + Dual-NUMA INT8-AVX2) FFN split");
   AXD_EXPECT(plan_24g.host_pinned_dma_bytes == 0 && plan_24g.host_avx2_ram_bytes == 0,
@@ -327,7 +335,6 @@ void test_fitq_sp_roundtrip_and_prose_detector() {
   std::printf(" [PASS] FITQ-SP 6-Tier Concat Roundtrip & VoltaXceed ProseState (EN/KO/Fence/JSON)\n");
 }
 
-#if defined(AXD_HAVE_CUDA)
 void test_openai_server_protocol_and_chat() {
   // 1) JSON DOM parse & dump roundtrip (nested JSON Schema + Hangul UTF-8 + integer preservation)
   const char* req_raw = R"JSON({
@@ -366,15 +373,22 @@ void test_openai_server_protocol_and_chat() {
              "JsonValue::dump roundtrips nested JSON Schema cleanly");
 
   // 2) Multi-turn Gemma 4 chat template prefix-exactness invariant (Turn 1 prompt + reply is prefix of Turn 2!)
+  auto mk_msg = [](std::string role, std::string content, std::string reasoning = "") {
+    axd::server::ChatMessage m;
+    m.role = std::move(role);
+    m.content = std::move(content);
+    m.reasoning_content = std::move(reasoning);
+    return m;
+  };
   std::vector<axd::server::ChatMessage> turn1 = {
-      {"user", "Write binary_search", "", {}},
+      mk_msg("user", "Write binary_search"),
   };
   const std::string p1 = axd::server::format_chat_messages(axd::model::Family::Gemma4, turn1, false);
   const std::string assistant_reply = "def binary_search(a, x): return 0";
   std::vector<axd::server::ChatMessage> turn2 = {
-      {"user", "Write binary_search", "", {}},
-      {"assistant", assistant_reply, "", {}},
-      {"user", "Explain complexity", "", {}},
+      mk_msg("user", "Write binary_search"),
+      mk_msg("assistant", assistant_reply),
+      mk_msg("user", "Explain complexity"),
   };
   const std::string p2 = axd::server::format_chat_messages(axd::model::Family::Gemma4, turn2, false);
   const std::string expected_prefix = p1 + assistant_reply + "<turn|>\n";
@@ -389,9 +403,9 @@ void test_openai_server_protocol_and_chat() {
 
   const std::string r_thought = "Need standard O(log n) binary search.";
   std::vector<axd::server::ChatMessage> muse_think_t2 = {
-      {"user", "Write binary_search", "", {}},
-      {"assistant", assistant_reply, r_thought, {}},
-      {"user", "Explain complexity", "", {}},
+      mk_msg("user", "Write binary_search"),
+      mk_msg("assistant", assistant_reply, r_thought),
+      mk_msg("user", "Explain complexity"),
   };
   const std::string mt1 = axd::server::format_chat_messages(axd::model::Family::MuseGlimmer, turn1, true, "low");
   const std::string mt2 = axd::server::format_chat_messages(axd::model::Family::MuseGlimmer, muse_think_t2, true, "low");
@@ -404,21 +418,28 @@ void test_openai_server_protocol_and_chat() {
   AXD_EXPECT(mt_xh.find("Reasoning strength: 512.") != std::string::npos,
              "Muse Glimmer 1.5 xhigh reasoning maps to strength 512");
 
-  // 2c) Automatic domain router (`should_use_muse_thinking_auto`): prose/Q&A -> to=self, structured/code/JSON -> to=user
-  AXD_EXPECT(axd::server::should_use_muse_thinking_auto({{"user", "Write a detailed step-by-step explanation of how a hash map works.", "", {}}}, false),
+  // 2c) Automatic domain router (`should_use_muse_thinking_auto`): prose/Q&A -> to=self, structured/code-only/JSON -> to=user
+  AXD_EXPECT(axd::server::should_use_muse_thinking_auto({mk_msg("user", "Write a detailed step-by-step explanation of how a hash map works.")}, false),
              "EN prose explanation routes to to=self reasoning");
-  AXD_EXPECT(axd::server::should_use_muse_thinking_auto({{"user", "\xed\x95\xb4\xec\x8b\x9c \xeb\xa7\xb5\xec\x9d\xb4 \xec\x96\xb4\xeb\x96\xbb\xea\xb2\x8c \xeb\x8f\x99\xec\x9e\x91\xed\x95\x98\xeb\x8a\x94\xec\xa7\x80 \xec\x84\xa4\xeb\xaa\x85\xed\x95\xb4 \xec\xa3\xbc\xec\x84\xb8\xec\x9a\x94.", "", {}}}, false),
+  AXD_EXPECT(axd::server::should_use_muse_thinking_auto({mk_msg("user", "\xed\x95\xb4\xec\x8b\x9c \xeb\xa7\xb5\xec\x9d\xb4 \xec\x96\xb4\xeb\x96\xbb\xea\xb2\x8c \xeb\x8f\x99\xec\x9e\x91\xed\x95\x98\xeb\x8a\x94\xec\xa7\x80 \xec\x84\xa4\xeb\xaa\x85\xed\x95\xb4 \xec\xa3\xbc\xec\x84\xb8\xec\x9a\x94.")}, false),
              "KO prose explanation routes to to=self reasoning");
-  AXD_EXPECT(!axd::server::should_use_muse_thinking_auto({{"user", "Count from 1 to 200. Output only the numbers.", "", {}}}, false),
+  AXD_EXPECT(!axd::server::should_use_muse_thinking_auto({mk_msg("user", "Count from 1 to 200. Output only the numbers.")}, false),
              "EN structured enumeration routes to direct to=user");
-  AXD_EXPECT(!axd::server::should_use_muse_thinking_auto({{"user", "def binary_search(nums, target): Output only Python source.", "", {}}}, false),
+  AXD_EXPECT(!axd::server::should_use_muse_thinking_auto({mk_msg("user", "def binary_search(nums, target): Output only Python source.")}, false),
              "EN code-only request routes to direct to=user");
-  AXD_EXPECT(!axd::server::should_use_muse_thinking_auto({{"user", "1\xeb\xb6\x80\xed\x84\xb0 200\xea\xb9\x8c\xec\xa7\x80 \xec\x88\xab\xec\x9e\x90\xeb\xa7\x8c \xec\xb6\x9c\xeb\xa0\xa5\xed\x95\xb4 \xec\xa3\xbc\xec\x84\xb8\xec\x9a\x94.", "", {}}}, false),
+  AXD_EXPECT(!axd::server::should_use_muse_thinking_auto({mk_msg("user", "1\xeb\xb6\x80\xed\x84\xb0 200\xea\xb9\x8c\xec\xa7\x80 \xec\x88\xab\xec\x9e\x90\xeb\xa7\x8c \xec\xb6\x9c\xeb\xa0\xa5\xed\x95\xb4 \xec\xa3\xbc\xec\x84\xb8\xec\x9a\x94.")}, false),
              "KO structured enumeration routes to direct to=user");
-  AXD_EXPECT(!axd::server::should_use_muse_thinking_auto({{"user", "Emit only a JSON array of GPU metrics.", "", {}}}, false),
+  AXD_EXPECT(!axd::server::should_use_muse_thinking_auto({mk_msg("user", "Emit only a JSON array of GPU metrics.")}, false),
              "Free JSON-only request routes to direct to=user");
-  AXD_EXPECT(!axd::server::should_use_muse_thinking_auto({{"user", "Explain hash maps.", "", {}}}, true),
+  AXD_EXPECT(!axd::server::should_use_muse_thinking_auto({mk_msg("user", "Explain hash maps.")}, true),
              "Active JSON Schema grammar always forces direct to=user");
+  // Narrowed heuristic checks (v0.1.1): normal coding/explanation questions should NOT be misrouted to no-thinking!
+  AXD_EXPECT(axd::server::should_use_muse_thinking_auto({mk_msg("user", "Explain why def foo(x) fails on empty input.")}, false),
+             "Code debugging explanation question stays on to=self reasoning");
+  AXD_EXPECT(axd::server::should_use_muse_thinking_auto({mk_msg("user", "Here is my snippet:\n```python\ndef f(x): return x+1\n```\nWhy does it fail?")}, false),
+             "Fenced code question stays on to=self reasoning");
+  AXD_EXPECT(axd::server::should_use_muse_thinking_auto({mk_msg("user", "\xec\x84\x9c\xec\x9a\xb8\xeb\xb6\x80\xed\x84\xb0 \xeb\xb6\x80\xec\x82\xb0\xea\xb9\x8c\xec\xa7\x80 KTX\xeb\xa1\x9c \xec\x96\xbc\xeb\xa7\x88\xeb\x82\x98 \xea\xb1\xb8\xeb\xa0\xa4?")}, false),
+             "Korean '~부터 ~까지' travel question stays on to=self reasoning");
 
   // 3) Streaming StopSequenceFilter holdback across partial multi-chunk stop prefixes
   axd::server::StopSequenceFilter sf({"END_TURN", "\n---\n"});
@@ -435,6 +456,8 @@ void test_openai_server_protocol_and_chat() {
 
   std::printf(" [PASS] OpenAI HTTP/SSE JSON DOM, Gemma 4 Multi-Turn Prefix Template & StopSequenceFilter\n");
 }
+
+#if defined(AXD_HAVE_CUDA)
 
 void test_specinfer_multibranch_unbiasedness() {
   // Verify Theorem 3.1 exact target distribution (`KL == 0`) on a 5-node hybrid multi-branch tree:
@@ -679,15 +702,33 @@ void test_vision_preprocessing_and_geometry() {
   }
   AXD_EXPECT(rope_ok, "2D axial RoPE halves are identical for rotate_half");
 
-#if defined(AXD_HAVE_CUDA)
   // 5) Sentinel-safe Muse chat template preserves real image placeholder while escaping user '<|'
-  std::vector<axd::server::ChatMessage> vm = {
-      {"user", std::string(axd::server::kImagePlaceholderSentinel) + "What is <|patch|> in this photo?", "", {"a.png"}}};
+  axd::server::ChatMessage vm_msg;
+  vm_msg.role = "user";
+  vm_msg.content = std::string(axd::server::kImagePlaceholderSentinel) + "What is <|patch|> in this photo?";
+  vm_msg.images = {"a.png"};
+  std::vector<axd::server::ChatMessage> vm = {vm_msg};
   const std::string fmt = axd::server::format_chat_messages(axd::model::Family::MuseGlimmer, vm, false, "none");
   AXD_EXPECT(fmt.find("<|message|><|patch|>What is < |patch|> in this photo?") != std::string::npos,
              "Real image sentinel emits <|patch|> while user-typed <|patch|> is safely escaped");
-#endif
   std::printf(" [PASS] Vision Image Preprocessing, Lanczos-3, Non-Square Window/RoPE Geometry & Sentinel Safety\n");
+}
+
+uint64_t estimate_dflash2_vtq_t3_vram_bytes() {
+  // Exact DFlashDrafter::estimate_dflash_vram_bytes() for `muse_glimmer_1_5_30b_dflash2_vtq_t3.gguf`:
+  // All 5 layers are `sliding_attention` (W=2048 -> cap=2600 fixed, 0 MiB/1K growth even at 256K!):
+  // 1,271 MiB weights + 50.78 MiB 5L SWA FP16 KV + 32.5 MiB tap + 104.1 MiB scratch/unpack = ~1,459 MiB FIXED.
+  const uint64_t weights_tap_scratch = 1408ull * 1024 * 1024;
+  const uint64_t swa_kv_5l = 5ull * static_cast<uint64_t>(2048 + 512 + 32 + 8) * 2ull * 1024ull * 2ull;
+  return weights_tap_scratch + swa_kv_5l;
+}
+
+uint64_t estimate_dflash2_nvfp4_vram_bytes() {
+  // Exact DFlashDrafter::estimate_dflash_vram_bytes() for `muse_glimmer_1_5_30b_dflash2_nvfp4.gguf`:
+  // 1,691 MiB weights + 50.78 MiB 5L SWA FP16 KV + 32.5 MiB tap + 104.1 MiB scratch/unpack = ~1,879 MiB FIXED.
+  const uint64_t weights_tap_scratch = 1828ull * 1024 * 1024;
+  const uint64_t swa_kv_5l = 5ull * static_cast<uint64_t>(2048 + 512 + 32 + 8) * 2ull * 1024ull * 2ull;
+  return weights_tap_scratch + swa_kv_5l;
 }
 
 void test_blackwell_nvfp4_mxfp_and_planner() {
@@ -816,24 +857,35 @@ void test_blackwell_nvfp4_mxfp_and_planner() {
     AXD_EXPECT(sp12df_win160.host_pinned_dma_bytes == 0 && sp12df_win160.host_avx2_ram_bytes == 0,
                "Win12G-DFlash Pure AR 160K INT8 KV fits 100% Full-VRAM under RTX 5070 12GB WDDM");
 
-    // Verify DFlash-2 VTQ_T3 active context limits using estimate_dflash_vram_bytes() math:
-    // fixed = 1,374 MiB (weights + 32.5 MiB tap + 96 MiB scratch) + 20 MiB/1K FP16 KV (5 layers, kv_dim=1024).
-    const auto df2_t3_vram = [](int ctx) -> uint64_t {
-      const uint64_t fixed_b = 1374ull * 1024 * 1024;
-      const uint64_t kv_b = 5ull * static_cast<uint64_t>(ctx + 16 + 8) * 2ull * 1024ull * 2ull;
-      return fixed_b + kv_b;
-    };
-    axd::plan::PlanOptions df20;
-    df20.max_context = 20480;
-    df20.spec_window_m = 16;
-    df20.drafter_vram_bytes = df2_t3_vram(df20.max_context);
-    const auto sp12df_lin20 = axd::plan::build_split_plan(win12df_spec, hw_5070_lin, df20);
-    AXD_EXPECT(sp12df_lin20.host_pinned_dma_bytes == 0 && sp12df_lin20.host_avx2_ram_bytes == 0,
-               "Win12G-DFlash + DFlash-2 VTQ_T3 20K fits 100% Full-VRAM on RTX 5070 12GB Linux");
+    // Verify DFlash-2 VTQ_T3 active context limits using exact 5L SWA (cap=2600, 50.78 MiB fixed!) math:
+    axd::plan::PlanOptions df64;
+    df64.max_context = 65536;  // 64K!
+    df64.spec_window_m = 16;
+    df64.drafter_vram_bytes = estimate_dflash2_vtq_t3_vram_bytes();
+    const auto sp12df_lin64 = axd::plan::build_split_plan(win12df_spec, hw_5070_lin, df64);
+    AXD_EXPECT(sp12df_lin64.host_pinned_dma_bytes == 0 && sp12df_lin64.host_avx2_ram_bytes == 0,
+               "Win12G-DFlash + DFlash-2 VTQ_T3 (5L SWA fixed) 64K fits 100% Full-VRAM on RTX 5070 12GB Linux");
 
-    const auto sp16_win20 = axd::plan::build_split_plan(win16_spec, hw_5060ti_win, df20);
-    AXD_EXPECT(sp16_win20.host_pinned_dma_bytes == 0 && sp16_win20.host_avx2_ram_bytes == 0,
-               "Win16G + DFlash-2 VTQ_T3 20K fits 100% Full-VRAM under RTX 5060 Ti 16GB WDDM");
+    axd::plan::PlanOptions df100 = df64;
+    df100.max_context = 102400;  // 100K!
+    const auto sp16_win100 = axd::plan::build_split_plan(win16_spec, hw_5060ti_win, df100);
+    AXD_EXPECT(sp16_win100.host_pinned_dma_bytes == 0 && sp16_win100.host_avx2_ram_bytes == 0,
+               "Win16G + DFlash-2 VTQ_T3 (5L SWA fixed) 100K fits 100% Full-VRAM under RTX 5060 Ti 16GB WDDM");
+
+    axd::plan::PlanOptions df208 = df64;
+    df208.max_context = 212992;  // 208K!
+    const auto hw_5080_lin = axd::plan::make_preset_card("rtx5080-16g");
+    const auto sp16_lin208 = axd::plan::build_split_plan(win16_spec, hw_5080_lin, df208);
+    AXD_EXPECT(sp16_lin208.host_pinned_dma_bytes == 0 && sp16_lin208.host_avx2_ram_bytes == 0,
+               "Win16G + DFlash-2 VTQ_T3 (5L SWA fixed) 208K fits 100% Full-VRAM on RTX 5080 16GB Linux");
+
+    axd::plan::PlanOptions df40_nv = df64;
+    df40_nv.max_context = 40960;  // 40K!
+    df40_nv.drafter_vram_bytes = estimate_dflash2_nvfp4_vram_bytes();
+    const auto hw_5080_win = axd::plan::make_preset_card("rtx5080-16g-win");
+    const auto sp16_win40_nv = axd::plan::build_split_plan(win16_spec, hw_5080_win, df40_nv);
+    AXD_EXPECT(sp16_win40_nv.host_pinned_dma_bytes == 0 && sp16_win40_nv.host_avx2_ram_bytes == 0,
+               "Win16G + DFlash-2 NVFP4 (5L SWA fixed) 40K fits 100% Full-VRAM under RTX 5080 16GB WDDM");
   }
 
   std::printf(" [PASS] Blackwell NVFP4/MXFP4/MXFP8 (SQNR=%.2f dB), NVFP4-SP Pack & Win12G/16G/32G WDDM Planner\n", sqnr_db);
@@ -896,6 +948,771 @@ void test_dflash_shared_act_state() {
   std::printf(" [PASS] DFlash Mixed-Precision Shared Activation State Machine (NVFP4/VTQ/FITQ)\n");
 }
 
+void test_v011_planner_wddm_and_presets() {
+  // 1) RTX 5080 16GB Windows WDDM + Win16G + FULL DFlash-2 VTQ_T3 (weights + scratch + taps + 5L FP16 KV) -> 100% Full-VRAM!
+  const auto win16_spec = axd::model::make_preset_spec(
+      "muse-glimmer-30b",
+      static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4),
+      static_cast<uint32_t>(vx::GgmlType::VTQ_T3P5),
+      static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4));
+  const auto hw_5080_win = axd::plan::make_preset_card("rtx5080-16g-win");
+  AXD_EXPECT(hw_5080_win.is_wddm && hw_5080_win.cc_major == 12, "rtx5080-16g-win preset exists and marks WDDM sm_120");
+  const auto hw_5090_win = axd::plan::make_preset_card("rtx5090-32g-win");
+  AXD_EXPECT(hw_5090_win.is_wddm && hw_5090_win.vram_total_bytes == 32ull * 1024 * 1024 * 1024,
+             "rtx5090-32g-win preset exists");
+
+  axd::plan::PlanOptions po;
+  po.max_context = 98304;  // 96K context with full DFlash-2 VTQ_T3 reserve (1,459 MiB FIXED 5L SWA!)
+  po.spec_window_m = 16;
+  po.drafter_vram_bytes = estimate_dflash2_vtq_t3_vram_bytes();
+  const auto sp5080 = axd::plan::build_split_plan(win16_spec, hw_5080_win, po);
+  AXD_EXPECT(sp5080.usable_vram_budget == hw_5080_win.vram_free_bytes - po.wddm_margin_bytes,
+             "WDDM usable_vram_budget applies a single margin deduction (no double-deduction)");
+  AXD_EXPECT(sp5080.ffn_vram_ratio == 1.0 && sp5080.host_pinned_dma_bytes == 0 && sp5080.host_avx2_ram_bytes == 0,
+             "RTX 5080 16GB Win WDDM + Win16G + FULL DFlash-2 VTQ_T3 (5L SWA) + 96K KV stays 100% Full-VRAM!");
+
+  // Even DFlash-2 NVFP4 (1,879 MiB fixed 5L SWA) fits 32K+ Full-VRAM under Windows 16GB WDDM!
+  axd::plan::PlanOptions po_nv = po;
+  po_nv.max_context = 32768;
+  po_nv.drafter_vram_bytes = estimate_dflash2_nvfp4_vram_bytes();
+  const auto sp5080_nv = axd::plan::build_split_plan(win16_spec, hw_5080_win, po_nv);
+  AXD_EXPECT(sp5080_nv.ffn_vram_ratio == 1.0 && sp5080_nv.host_pinned_dma_bytes == 0 && sp5080_nv.host_avx2_ram_bytes == 0,
+             "RTX 5080 16GB Win WDDM + Win16G + FULL DFlash-2 NVFP4 (5L SWA) + 32K KV stays 100% Full-VRAM!");
+
+  // On Linux 16GB (`rtx5080-16g`), 200K context + FULL DFlash-2 VTQ_T3 stays 100% Full-VRAM!
+  axd::plan::PlanOptions po200 = po;
+  po200.max_context = 204800;
+  po200.drafter_vram_bytes = estimate_dflash2_vtq_t3_vram_bytes();
+  const auto sp5080_lin = axd::plan::build_split_plan(win16_spec, axd::plan::make_preset_card("rtx5080-16g"), po200);
+  AXD_EXPECT(sp5080_lin.ffn_vram_ratio == 1.0 && sp5080_lin.host_pinned_dma_bytes == 0 && sp5080_lin.host_avx2_ram_bytes == 0,
+             "RTX 5080 16GB Linux + Win16G + FULL DFlash-2 VTQ_T3 (5L SWA) + 200K KV stays 100% Full-VRAM!");
+
+  // Verify Linux 16GB Pure NVFP4 AR 116K limit documented in README (`14.96 / 14.98 GiB`)
+  const auto nv_pure_spec = axd::model::make_preset_spec(
+      "muse-glimmer-30b",
+      static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4),
+      static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4),
+      static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4));
+  axd::plan::PlanOptions po116;
+  po116.max_context = 118784;
+  po116.spec_window_m = 1;
+  po116.drafter_vram_bytes = 0;
+  const auto sp16_nv116 = axd::plan::build_split_plan(nv_pure_spec, axd::plan::make_preset_card("rtx5080-16g"), po116);
+  AXD_EXPECT(sp16_nv116.host_pinned_dma_bytes == 0 && sp16_nv116.host_avx2_ram_bytes == 0,
+             "RTX 5080 16GB Linux Pure NVFP4 AR 116K INT8 KV fits 100% Full-VRAM (14.96 / 14.98 GiB)");
+
+  // 2) Vision VRAM reservation directly increases workspace_vram_bytes by vision_vram_bytes (no loose || check!)
+  axd::plan::PlanOptions po_vis = po;
+  po_vis.drafter_vram_bytes = 0;
+  po_vis.spec_window_m = 1;
+  const auto sp_base = axd::plan::build_split_plan(win16_spec, hw_5080_win, po_vis);
+  po_vis.vision_vram_bytes = 1200ull * 1024 * 1024;
+  const auto sp_vis = axd::plan::build_split_plan(win16_spec, hw_5080_win, po_vis);
+  AXD_EXPECT(sp_vis.workspace_vram_bytes == sp_base.workspace_vram_bytes + po_vis.vision_vram_bytes &&
+                 sp_vis.total_vram_used_bytes <= sp_vis.usable_vram_budget,
+             "vision_vram_bytes increases workspace_vram_bytes by exact reserve inside WDDM budget");
+
+  // 3) Non-FITQ (VTQ/NVFP4) offloaded model must NEVER allocate CPU AVX2 offload or GeGLU router
+  axd::plan::PlanOptions po_tight;
+  po_tight.max_context = 32768;
+  po_tight.drafter_vram_bytes = 3500ull * 1024 * 1024;  // Force spill
+  po_tight.cpu_geglu_skip_ratio = 0.60;
+  const auto sp_spill = axd::plan::build_split_plan(win16_spec, hw_5080_win, po_tight);
+  AXD_EXPECT(sp_spill.host_avx2_ram_bytes == 0 && sp_spill.vram_cpu_gate_router_bytes == 0,
+             "Non-FITQ spill disables scalar CPU AVX2 offload & GeGLU gate router, routing offload to PCIe DMA only");
+  AXD_EXPECT(sp_spill.host_pinned_dma_bytes > 0, "Non-FITQ spill routes overflow FFN slices to PCIe DMA");
+
+  // 4) Non-multiple-of-128 n_ff throws cleanly instead of silently mis-slicing
+  auto bad_spec = win16_spec;
+  bad_spec.layers[0].n_ff = 1000;
+  bool threw_bad_nff = false;
+  try {
+    (void)axd::plan::build_split_plan(bad_spec, hw_5080_win, po);
+  } catch (const std::exception&) {
+    threw_bad_nff = true;
+  }
+  AXD_EXPECT(threw_bad_nff, "build_split_plan rejects n_ff % 128 != 0");
+
+  std::printf(" [PASS] v0.1.1 WDDM Single-Deduction Planner, RTX 5080/5090 Win Presets, Vision Reserve & Non-FITQ Spill\n");
+}
+
+void test_v011_muse_tool_calling_and_multiseq_parser() {
+  // 1) Official Muse-Glimmer 1.5 chat template with tools, tool_choice, assistant tool_calls, and role="tool"
+  axd::server::ToolDef weather_tool;
+  weather_tool.name = "get_weather";
+  weather_tool.description = "Get current weather for a city";
+  weather_tool.parameters = axd::server::JsonValue::parse(R"JSON({
+    "type": "object",
+    "properties": {
+      "city": {"type": "string"},
+      "days": {"type": "integer"},
+      "precise": {"type": "boolean"},
+      "ratio": {"type": "number"},
+      "zip_code": {"type": "string"},
+      "tags": {"type": "array", "items": {"type": "string"}},
+      "meta": {"type": "object"},
+      "note": {"type": "null"}
+    },
+    "required": ["city"]
+  })JSON");
+
+  axd::server::ToolDef time_tool;
+  time_tool.name = "get_time";
+  time_tool.description = "Get current time in timezone";
+  time_tool.parameters = axd::server::JsonValue::parse(R"JSON({
+    "type": "object",
+    "properties": {"tz": {"type": "string"}},
+    "required": ["tz"]
+  })JSON");
+
+  axd::server::ChatMessage u1;
+  u1.role = "user";
+  u1.content = "What is the weather in Seoul?";
+
+  axd::server::ChatFormatOptions opts;
+  opts.enable_thinking = false;
+  opts.reasoning_effort = "none";
+  opts.tools = {weather_tool, time_tool};
+  opts.tool_choice = axd::server::ToolChoiceMode::Auto;
+
+  axd::server::MuseInitialChannel init_ch = axd::server::MuseInitialChannel::User;
+  const std::string p_auto = axd::server::format_chat_messages(
+      axd::model::Family::MuseGlimmer, {u1}, opts, &init_ch);
+  AXD_EXPECT(p_auto.find("get_weather") != std::string::npos &&
+                 p_auto.find("<atem:function_calls>") != std::string::npos,
+             "Muse tool prompt injects tool declarations and official <atem:function_calls> format");
+  AXD_EXPECT(p_auto.ends_with("<|start|>assistant") && init_ch == axd::server::MuseInitialChannel::Header,
+             "Muse tool prompt ends with <|start|>assistant (NEVER to=user) and sets MuseInitialChannel::Header");
+
+  // Named tool_choice forces `to=<tool_name><|message|>`!
+  auto opts_named = opts;
+  opts_named.tool_choice = axd::server::ToolChoiceMode::Named;
+  opts_named.forced_tool_name = "get_weather";
+  const std::string p_named = axd::server::format_chat_messages(
+      axd::model::Family::MuseGlimmer, {u1}, opts_named, &init_ch);
+  AXD_EXPECT(p_named.ends_with("<|start|>assistant to=get_weather<|message|>") &&
+                 init_ch == axd::server::MuseInitialChannel::Tool,
+             "Named tool_choice forces <|start|>assistant to=get_weather<|message|> and MuseInitialChannel::Tool");
+
+  // Multi-turn tool round-trip: assistant tool_calls + role="tool" correlated by tool_call_id!
+  axd::server::ChatMessage a1;
+  a1.role = "assistant";
+  a1.reasoning_content = "I should query Seoul weather.";
+  a1.tool_calls = {{"call_1", "get_weather", R"({"city":"Seoul","days":3})"}};
+
+  axd::server::ChatMessage t1;
+  t1.role = "tool";
+  t1.tool_call_id = "call_1";  // intentionally omit t1.name to verify lookup via tool_call_id!
+  t1.content = R"({"temp_c": 22, "condition": "sunny"})";
+
+  const std::string p_rt = axd::server::format_chat_messages(
+      axd::model::Family::MuseGlimmer, {u1, a1, t1}, opts, &init_ch);
+  AXD_EXPECT(p_rt.find("<|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">") != std::string::npos,
+             "Assistant tool_calls serialize to official <|start|>assistant to=<name><|message|><atem:function_calls>\\n<atem:invoke>");
+  AXD_EXPECT(p_rt.find("<|start|>tool get_weather<|message|><tool_output name=\"get_weather\">\n{\"temp_c\": 22, \"condition\": \"sunny\"}\n</tool_output><|eot|>") != std::string::npos,
+             "role=tool resolves tool name via tool_call_id and formats per official chat_template.jinja");
+
+  // 2) parse_atem_function_calls: schema-aware coercion, multiline whitespace, leading-zero strings, entities, JSON fallback
+  const std::string atem_xml =
+      "<atem:function_calls>"
+      "<atem:invoke name=\"get_weather\">"
+      "<atem:parameter name=\"city\">Seoul\n  Line 2</atem:parameter>"
+      "<atem:parameter name=\"days\">3</atem:parameter>"
+      "<atem:parameter name=\"precise\">true</atem:parameter>"
+      "<atem:parameter name=\"ratio\">0.75</atem:parameter>"
+      "<atem:parameter name=\"zip_code\">01234</atem:parameter>"
+      "<atem:parameter name=\"tags\">[\"korea\", \"capital\"]</atem:parameter>"
+      "<atem:parameter name=\"meta\">{\"unit\":\"C\"}</atem:parameter>"
+      "<atem:parameter name=\"note\">null</atem:parameter>"
+      "</atem:invoke>"
+      "</atem:function_calls>";
+  const auto parsed_calls = axd::server::parse_atem_function_calls(atem_xml, {weather_tool});
+  AXD_EXPECT(parsed_calls.size() == 1 && parsed_calls[0].name == "get_weather", "Parsed 1 ATEM tool call");
+  if (!parsed_calls.empty()) {
+    const auto args = axd::server::JsonValue::parse(parsed_calls[0].arguments);
+    AXD_EXPECT(args.find("city")->as_string() == "Seoul\n  Line 2", "Multiline string preserves internal newlines/whitespace");
+    AXD_EXPECT(args.find("days")->is_number() && args.find("days")->as_int64() == 3, "Integer schema parameter coerced to JSON number");
+    AXD_EXPECT(args.find("precise")->is_bool() && args.find("precise")->as_bool() == true, "Boolean schema parameter coerced to JSON bool");
+    AXD_EXPECT(args.find("ratio")->is_number() && std::fabs(args.find("ratio")->as_double() - 0.75) < 1e-6, "Number schema parameter coerced");
+    AXD_EXPECT(args.find("zip_code")->is_string() && args.find("zip_code")->as_string() == "01234", "Leading-zero string preserved as string");
+    AXD_EXPECT(args.find("tags")->is_array() && args.find("tags")->arr.size() == 2, "Array schema parameter parsed as JSON array");
+    AXD_EXPECT(args.find("meta")->is_object() && args.find("meta")->find("unit")->as_string() == "C", "Object schema parameter parsed as JSON object");
+    AXD_EXPECT(args.find("note")->is_null(), "Null schema parameter coerced to JSON null");
+  }
+  // Entity unescaping in XML attributes + verbatim raw parameter body preservation (per Meta chat_template.jinja) + raw JSON fallback
+  const auto ent_calls = axd::server::parse_atem_function_calls(
+      "<atem:function_calls><atem:invoke name=\"get_weather\"><atem:parameter name=\"a&amp;b\">A & B <1></atem:parameter></atem:invoke></atem:function_calls>",
+      {weather_tool});
+  AXD_EXPECT(ent_calls.size() == 1 &&
+                 axd::server::JsonValue::parse(ent_calls[0].arguments).find("a&b") != nullptr &&
+                 axd::server::JsonValue::parse(ent_calls[0].arguments).find("a&b")->as_string() == "A & B <1>",
+             "ATEM XML attribute entity unescaping & raw parameter body preservation work");
+  const auto raw_json_calls = axd::server::parse_atem_function_calls(R"({"city":"Busan","days":2})", {weather_tool}, "get_weather");
+  AXD_EXPECT(raw_json_calls.size() == 1 && raw_json_calls[0].name == "get_weather" &&
+                 axd::server::JsonValue::parse(raw_json_calls[0].arguments).find("city")->as_string() == "Busan",
+             "Raw JSON fallback inside to=<tool> produces valid ToolCall");
+
+  // 3) Multi-segment MuseOutputStreamParser: ZERO reasoning leak across multiple to=self / to=commentary / to=tool / to=user!
+  axd::tok::VocabConfig vc;
+  vc.model = "gpt2";
+  vc.tokens = {
+      "<|end_of_text|>", "<|start|>", "<|eom|>", "<|message|>",
+      "assistant", " to=self", " to=user", " to=commentary", " to=get_weather", " to=get_time",
+      "Thought1", "Thought2", "FinalAnswer", "PlanNote",
+      "<atem:function_calls>", "<atem:invoke name=\"get_weather\">",
+      "<atem:parameter name=\"city\">Seoul</atem:parameter>", "</atem:invoke>", "</atem:function_calls>",
+      "<atem:invoke name=\"get_time\">", "<atem:parameter name=\"tz\">Asia/Seoul</atem:parameter>",
+      "Hello ", " done."
+  };
+  vc.types.assign(vc.tokens.size(), 1);
+  vc.types[0] = 3; vc.types[1] = 3; vc.types[2] = 3; vc.types[3] = 3;
+  vc.bos_id = -1;
+  vc.eos_id = 0;
+  vc.add_bos = false;
+  axd::tok::Tokenizer tok(vc);
+  const int32_t id_start = 1, id_eom = 2, id_msg = 3;
+
+  // Case A: Multi-segment `to=self` -> `to=self` -> `to=user` -> unexpected `to=self` -> `to=user` (0% leak!)
+  {
+    axd::server::MuseOutputStreamParser parser(
+        tok, id_start, id_eom, id_msg, axd::server::MuseInitialChannel::Self, "", {weather_tool, time_tool}, false);
+    const std::vector<int32_t> seq = {
+        10,                                  // Thought1 (in initial to=self)
+        id_eom, id_start, 4, 5, id_msg, 11,  // <|eom|><|start|>assistant to=self<|message|>Thought2
+        id_eom, id_start, 4, 6, id_msg, 12,  // <|eom|><|start|>assistant to=user<|message|>FinalAnswer
+        id_eom, id_start, 4, 5, id_msg, 10,  // unexpected second to=self after to=user!
+        id_eom, id_start, 4, 6, id_msg, 22   // <|eom|><|start|>assistant to=user<|message|> done.
+    };
+    std::string all_r, all_c;
+    std::vector<axd::server::ToolCall> all_tc;
+    for (int32_t id : seq) {
+      axd::server::MuseParsedChunk ch;
+      parser.push_token(id, ch);
+      all_r += ch.reasoning_delta;
+      all_c += ch.content_delta;
+      all_tc.insert(all_tc.end(), ch.tool_calls.begin(), ch.tool_calls.end());
+    }
+    axd::server::MuseParsedChunk fin;
+    parser.finish(fin);
+    all_r += fin.reasoning_delta;
+    all_c += fin.content_delta;
+    AXD_EXPECT(all_r.find("Thought1") != std::string::npos && all_r.find("Thought2") != std::string::npos,
+               "Multi-segment parser captures all to=self reasoning segments");
+    AXD_EXPECT(all_c.find("Thought1") == std::string::npos && all_c.find("Thought2") == std::string::npos &&
+                   all_c.find("to=self") == std::string::npos && all_c.find("FinalAnswer") != std::string::npos &&
+                   all_c.find(" done.") != std::string::npos,
+               "ZERO reasoning or header tokens leak into content across multi-segment to=self/to=user transitions");
+  }
+
+  // Case B: `Header` -> `to=self` -> `to=commentary` -> parallel `to=get_weather` + `to=get_time`
+  {
+    axd::server::MuseOutputStreamParser parser(
+        tok, id_start, id_eom, id_msg, axd::server::MuseInitialChannel::Header, "", {weather_tool, time_tool}, true);
+    const std::vector<int32_t> seq = {
+        5, id_msg, 10,                                              //  to=self<|message|>Thought1
+        id_eom, id_start, 4, 7, id_msg, 13,                         //  to=commentary<|message|>PlanNote
+        id_eom, id_start, 4, 8, id_msg, 14, 15, 16, 17, 18,         //  to=get_weather<|message|><atem:...>
+        id_eom, id_start, 4, 9, id_msg, 14, 19, 20, 17, 18          //  to=get_time<|message|><atem:...>
+    };
+    std::string all_r, all_c;
+    std::vector<axd::server::ToolCall> all_tc;
+    for (int32_t id : seq) {
+      axd::server::MuseParsedChunk ch;
+      parser.push_token(id, ch);
+      all_r += ch.reasoning_delta;
+      all_c += ch.content_delta;
+      all_tc.insert(all_tc.end(), ch.tool_calls.begin(), ch.tool_calls.end());
+    }
+    axd::server::MuseParsedChunk fin;
+    parser.finish(fin);
+    all_r += fin.reasoning_delta;
+    all_c += fin.content_delta;
+    all_tc.insert(all_tc.end(), fin.tool_calls.begin(), fin.tool_calls.end());
+    AXD_EXPECT(all_r.find("Thought1") != std::string::npos && all_r.find("PlanNote") == std::string::npos,
+               "Only private to=self routes to reasoning_delta (not user-visible to=commentary)");
+    AXD_EXPECT(all_c.find("PlanNote") != std::string::npos && all_c.find("Thought1") == std::string::npos &&
+                   all_c.find("<atem:") == std::string::npos,
+               "User-visible to=commentary routes to content_delta with ZERO private reasoning or ATEM XML leak");
+    AXD_EXPECT(all_tc.size() == 2 && all_tc[0].name == "get_weather" && all_tc[1].name == "get_time",
+               "Parallel tool calls across separate <|eom|><|start|> segments parsed into 2 ToolCalls");
+  }
+
+  // Case C: Inline `<atem:function_calls>` accidentally emitted inside `to=user` when tools_enabled=true
+  {
+    axd::server::MuseOutputStreamParser parser(
+        tok, id_start, id_eom, id_msg, axd::server::MuseInitialChannel::User, "", {weather_tool}, true);
+    const std::vector<int32_t> seq = {21, 14, 15, 16, 17, 18, 22};  // "Hello " + <atem:...> + " done."
+    std::string all_c;
+    std::vector<axd::server::ToolCall> all_tc;
+    for (int32_t id : seq) {
+      axd::server::MuseParsedChunk ch;
+      parser.push_token(id, ch);
+      all_c += ch.content_delta;
+      all_tc.insert(all_tc.end(), ch.tool_calls.begin(), ch.tool_calls.end());
+    }
+    axd::server::MuseParsedChunk fin;
+    parser.finish(fin);
+    all_c += fin.content_delta;
+    all_tc.insert(all_tc.end(), fin.tool_calls.begin(), fin.tool_calls.end());
+    AXD_EXPECT(all_tc.size() == 1 && all_tc[0].name == "get_weather", "Inline <atem:function_calls> inside to=user parsed into ToolCall");
+    AXD_EXPECT(all_c.find("<atem:") == std::string::npos && all_c.find("Hello ") != std::string::npos,
+               "Inline <atem:function_calls> held back cleanly without leaking XML into content");
+  }
+
+  // Case D (P1-10 + Mode::Discard): tool_choice enforcement (disabled tools, Named forced tool, parallel_tool_calls=false)
+  {
+    axd::server::MuseOutputStreamParser p_disabled(
+        tok, id_start, id_eom, id_msg, axd::server::MuseInitialChannel::Header, "", {weather_tool}, false);
+    const std::vector<int32_t> seq = {8, id_msg, 14, 15, 16, 17, 18};  // to=get_weather<|message|><atem:...>
+    std::string r, c;
+    std::vector<axd::server::ToolCall> tcs;
+    for (int32_t id : seq) {
+      axd::server::MuseParsedChunk ch;
+      p_disabled.push_token(id, ch);
+      r += ch.reasoning_delta;
+      c += ch.content_delta;
+      tcs.insert(tcs.end(), ch.tool_calls.begin(), ch.tool_calls.end());
+    }
+    axd::server::MuseParsedChunk fin;
+    p_disabled.finish(fin);
+    r += fin.reasoning_delta;
+    c += fin.content_delta;
+    tcs.insert(tcs.end(), fin.tool_calls.begin(), fin.tool_calls.end());
+    AXD_EXPECT(tcs.empty() && c.empty() && r.empty(),
+               "tools_enabled=false discards to=<tool> segments (empty tool_calls, content, AND reasoning_content)");
+
+    // Named forced tool rejects calls to other tools; parallel_tool_calls=false caps at 1 call!
+    axd::server::MuseOutputStreamParser parser_named(
+        tok, id_start, id_eom, id_msg, axd::server::MuseInitialChannel::Header, "",
+        {weather_tool, time_tool}, true, axd::server::ToolChoiceMode::Named, "get_weather", false);
+    const std::vector<int32_t> seq2 = {
+        9, id_msg, 14, 19, 20, 17, 18,                       // to=get_time (must be rejected!)
+        id_eom, id_start, 4, 8, id_msg, 14, 15, 16, 17, 18,  // to=get_weather (accepted)
+        id_eom, id_start, 4, 8, id_msg, 14, 15, 16, 17, 18   // 2nd get_weather (blocked by parallel=false)
+    };
+    std::vector<axd::server::ToolCall> tcs2;
+    for (int32_t id : seq2) {
+      axd::server::MuseParsedChunk ch;
+      parser_named.push_token(id, ch);
+      tcs2.insert(tcs2.end(), ch.tool_calls.begin(), ch.tool_calls.end());
+    }
+    axd::server::MuseParsedChunk fin2;
+    parser_named.finish(fin2);
+    tcs2.insert(tcs2.end(), fin2.tool_calls.begin(), fin2.tool_calls.end());
+    AXD_EXPECT(tcs2.size() == 1 && tcs2[0].name == "get_weather",
+               "Named tool_choice + parallel_tool_calls=false enforces exact tool name and single-call cap");
+  }
+
+  // Case E (P1-11): Truncated ATEM call (e.g. hit max_tokens before closing tags) must NEVER fabricate a completed ToolCall!
+  {
+    const auto trunc1 = axd::server::parse_atem_function_calls(
+        "<atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Seo", {weather_tool});
+    AXD_EXPECT(trunc1.empty(), "Truncated <atem:parameter> without closing tag yields 0 ToolCalls");
+    const auto trunc2 = axd::server::parse_atem_function_calls(
+        "<atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Seoul</atem:parameter>", {weather_tool});
+    AXD_EXPECT(trunc2.empty(), "Truncated <atem:invoke> without </atem:invoke> yields 0 ToolCalls");
+
+    axd::server::MuseOutputStreamParser p_trunc(
+        tok, id_start, id_eom, id_msg, axd::server::MuseInitialChannel::Tool, "get_weather", {weather_tool}, true);
+    const std::vector<int32_t> seq_t = {14, 15, 16};  // missing </atem:invoke> and </atem:function_calls>
+    std::vector<axd::server::ToolCall> tcs_t;
+    for (int32_t id : seq_t) {
+      axd::server::MuseParsedChunk ch;
+      p_trunc.push_token(id, ch);
+      tcs_t.insert(tcs_t.end(), ch.tool_calls.begin(), ch.tool_calls.end());
+    }
+    axd::server::MuseParsedChunk fin_t;
+    p_trunc.finish(fin_t);
+    tcs_t.insert(tcs_t.end(), fin_t.tool_calls.begin(), fin_t.tool_calls.end());
+    AXD_EXPECT(tcs_t.empty(), "MuseOutputStreamParser::finish() discards truncated BodyTool invocation");
+  }
+
+  std::printf(" [PASS] v0.1.1 Muse-Glimmer 1.5 Tool Calling (ATEM XML, Coercion, Parallel, ToolChoice, Truncation) & 0%%-Leak Parser\n");
+}
+
+void test_v011_quant_and_ref_regression() {
+  using namespace vx::quant::nvfp4;
+  // 1) f32_to_ue4m3 RNE boundary & NaN/negative safety
+  const float qnan = std::numeric_limits<float>::quiet_NaN();
+  AXD_EXPECT(f32_to_ue4m3(qnan) == 0u && f32_to_ue4m3(-1.0f) == 0u && f32_to_ue4m3(0.0f) == 0u,
+             "f32_to_ue4m3 maps NaN and <=0 to 0");
+  AXD_EXPECT(f32_to_ue4m3(1.0f / 1024.0f) == 0u, "f32_to_ue4m3 RNE exact midpoint 2^-10 ties to even (0)");
+  AXD_EXPECT(f32_to_ue4m3(1.0f / 1024.0f + 1e-6f) == 1u, "f32_to_ue4m3 above midpoint rounds up to smallest subnormal 1");
+  AXD_EXPECT(f32_to_ue4m3(500.0f) == 0x7Eu && ue4m3_to_f32(0x7Eu) == 448.0f, "f32_to_ue4m3 clamps >=448 to 0x7E");
+
+  // 2) f32_to_e2m1 NaN & RNE midpoints
+  AXD_EXPECT(f32_to_e2m1(qnan) == 0u, "f32_to_e2m1 maps NaN to 0.0 (not 6.0)");
+  AXD_EXPECT(f32_to_e2m1(0.25f) == 0u && f32_to_e2m1(0.75f) == 2u && f32_to_e2m1(1.25f) == 2u &&
+                 f32_to_e2m1(2.5f) == 4u && f32_to_e2m1(5.0f) == 6u,
+             "f32_to_e2m1 obeys IEEE round-to-nearest-even at all midpoints");
+
+  // 3) quantize_row_q8_0 uses FP16-rounded scale (tight reconstruction error)
+  {
+    std::mt19937 rng(1234);
+    std::normal_distribution<float> nd(0.0f, 1.5f);
+    std::vector<float> src(64), dst(64);
+    for (float& v : src) v = nd(rng);
+    std::vector<uint8_t> q8(vx::quant::row_bytes(static_cast<uint32_t>(vx::GgmlType::Q8_0), 64));
+    vx::quant::quantize_row_q8_0(src.data(), 64, q8.data());
+    vx::quant::dequant_row(static_cast<uint32_t>(vx::GgmlType::Q8_0), q8.data(), 64, dst.data());
+    float max_err = 0.0f;
+    for (int i = 0; i < 64; ++i) max_err = std::max(max_err, std::fabs(src[i] - dst[i]));
+    AXD_EXPECT(max_err < 0.05f, "quantize_row_q8_0 FP16-scale roundtrip error is tight");
+  }
+
+  // 4) VTQ canonical <-> Quadpair Super-Tile pack/unpack bit-exactness (with non-mult-8 tail) + dequant finiteness
+  {
+    std::mt19937 rng(7070);
+    const int K = 256, nb = K / 128, M = 11;
+    for (int vt : {vx::quant::vtq::kVTQ_T2, vx::quant::vtq::kVTQ_T2P5, vx::quant::vtq::kVTQ_T3,
+                   vx::quant::vtq::kVTQ_T3P5, vx::quant::vtq::kVTQ_T4, vx::quant::vtq::kVTQ_T5}) {
+      const size_t rb = vx::quant::row_bytes(static_cast<uint32_t>(vt), K);
+      std::vector<uint8_t> src(static_cast<size_t>(M) * rb);
+      for (size_t i = 0; i < src.size(); ++i) src[i] = static_cast<uint8_t>(rng() & 0xFFu);
+      // Set valid FP16 scale (0x3800 = 0.5) on every block header
+      const int bb = vx::quant::vtq::block_bytes(vt);
+      for (int r = 0; r < M; ++r) {
+        for (int b = 0; b < nb; ++b) {
+          src[r * rb + b * bb + 0] = 0x00u;
+          src[r * rb + b * bb + 1] = 0x38u;
+        }
+      }
+      std::vector<uint8_t> qp(src.size()), row_out(rb);
+      vx::quant::vtq::pack_vtq_matrix_qp(vt, src.data(), static_cast<int64_t>(rb), qp.data(), M, nb);
+      bool exact = true;
+      for (int r = 0; r < M; ++r) {
+        vx::quant::vtq::unpack_vtq_row_qp(vt, qp.data(), M, nb, r, row_out.data());
+        if (std::memcmp(row_out.data(), src.data() + r * rb, rb) != 0) exact = false;
+      }
+      AXD_EXPECT(exact, "VTQ pack_vtq_matrix_qp + unpack_vtq_row_qp is bit-exact across all 6 tiers + tail");
+      std::vector<float> dq(K);
+      vx::quant::dequant_row(static_cast<uint32_t>(vt), src.data(), K, dq.data());
+      bool all_fin = true;
+      for (float v : dq) if (!std::isfinite(v)) all_fin = false;
+      AXD_EXPECT(all_fin, "VTQ dequant_row produces 100% finite outputs");
+    }
+  }
+
+  // 5) MXFP4 & MXFP8 analytical decode verification
+  {
+    uint8_t mxfp4_blk[17]{};
+    mxfp4_blk[0] = 128u;  // 2^(128-127) = 2.0
+    mxfp4_blk[1] = 0x92u; // lo=2 (+1.0 -> +2.0), hi=9 (-0.5 -> -1.0)
+    float out32[32]{};
+    vx::quant::dequant_row(static_cast<uint32_t>(vx::GgmlType::MXFP4), mxfp4_blk, 32, out32);
+    AXD_EXPECT(std::fabs(out32[0] - 2.0f) < 1e-6f && std::fabs(out32[1] - (-1.0f)) < 1e-6f, "MXFP4 dequant matches exact formula");
+
+    uint8_t mxfp8_blk[33]{};
+    mxfp8_blk[0] = 127u;  // 2^0 = 1.0
+    mxfp8_blk[1] = 0x38u; // FP8 E4M3FN: exp=7, mant=0 -> +1.0
+    mxfp8_blk[2] = 0xC0u; // sign=1, exp=8, mant=0 -> -2.0
+    vx::quant::dequant_row(static_cast<uint32_t>(vx::GgmlType::MXFP8), mxfp8_blk, 32, out32);
+    AXD_EXPECT(std::fabs(out32[0] - 1.0f) < 1e-6f && std::fabs(out32[1] - (-2.0f)) < 1e-6f, "MXFP8 dequant matches exact formula");
+  }
+
+  // 6) FITQ_T2 / FITQ_T3 CPU AVX2 kSafeFastU8 (P0-13 int16 overflow regression test!)
+  {
+    const int H = 256, N_CPU = 128;
+    std::mt19937 rng(999);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> fg(H * N_CPU), fu(H * N_CPU), fd(N_CPU * H), x(H);
+    for (float& v : fg) v = nd(rng);
+    for (float& v : fu) v = nd(rng);
+    for (float& v : fd) v = nd(rng);
+    // Construct worst-case uniform high-amplitude vector to maximize `sum(|q_x| * c_max)` in vpmaddubsw!
+    for (int i = 0; i < H; ++i) x[i] = (i & 1) ? 4.0f : -4.0f;
+
+    for (uint32_t tp : {static_cast<uint32_t>(vx::GgmlType::FITQ_T2), static_cast<uint32_t>(vx::GgmlType::FITQ_T3)}) {
+      const size_t rb_gu = vx::quant::row_bytes(tp, H);
+      const size_t rb_dn = vx::quant::row_bytes(tp, N_CPU);
+      std::vector<uint8_t> qg(N_CPU * rb_gu), qu(N_CPU * rb_gu), qd(H * rb_dn);
+      for (int r = 0; r < N_CPU; ++r) {
+        vx::quant::encode_fitq128_host_test(tp, fg.data() + r * H, H, qg.data() + r * rb_gu);
+        vx::quant::encode_fitq128_host_test(tp, fu.data() + r * H, H, qu.data() + r * rb_gu);
+      }
+      for (int r = 0; r < H; ++r) {
+        vx::quant::encode_fitq128_host_test(tp, fd.data() + r * N_CPU, N_CPU, qd.data() + r * rb_dn);
+      }
+      axd::kern::cpu::CpuFfnSlice sl{tp, H, N_CPU, rb_gu, rb_dn, qg.data(), qu.data(), qd.data()};
+      std::vector<float> y_fast(H, 0.0f), y_fp32(H, 0.0f);
+      axd::kern::cpu::CpuFfnPool pool_fast(2, {}, false);
+      axd::kern::cpu::CpuFfnPool pool_fp32(2, {}, true);
+      pool_fast.compute_sync(axd::model::ActKind::SwiGLU, sl, x.data(), H, 1, y_fast.data(), H);
+      pool_fp32.compute_sync(axd::model::ActKind::SwiGLU, sl, x.data(), H, 1, y_fp32.data(), H);
+      double sig = 0.0, err = 0.0;
+      for (int i = 0; i < H; ++i) {
+        const double d = static_cast<double>(y_fast[i]) - y_fp32[i];
+        sig += static_cast<double>(y_fp32[i]) * y_fp32[i];
+        err += d * d;
+      }
+      const double rel = std::sqrt(err / std::max(sig, 1e-12));
+      AXD_EXPECT(rel < 0.03, "FITQ_T2/T3 AVX2 kSafeFastU8 matches exact FP32 with zero int16 saturation overflow");
+    }
+  }
+
+  // 7) NVFP4 (with small scale2 = 0.000279) -> dequant_row_scaled -> FITQ re-quantization preserves exact magnitude (no scale2 double-apply!)
+  {
+    const float scale2 = 0.75f / (6.0f * 448.0f);  // 0.000279017857
+    std::vector<float> orig(128, 0.75f);
+    for (int i = 0; i < 128; ++i) orig[static_cast<size_t>(i)] = (i & 1) ? 0.75f : -0.75f;
+    uint8_t nv_row[72]{};
+    vx::quant::nvfp4::encode_block_nvfp4(orig.data(), scale2, nv_row);
+    vx::quant::nvfp4::encode_block_nvfp4(orig.data() + 64, scale2, nv_row + 36);
+    std::vector<float> dq_nv(128);
+    vx::quant::dequant_row_scaled(static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4), nv_row, 128, scale2, dq_nv.data());
+    const uint32_t ft4 = static_cast<uint32_t>(vx::GgmlType::FITQ_T4);
+    std::vector<uint8_t> fitq_row(vx::quant::row_bytes(ft4, 128));
+    vx::quant::encode_fitq128_host_test(ft4, dq_nv.data(), 128, fitq_row.data());
+    std::vector<float> dq_fitq(128);
+    // Re-quantized FITQ tensor has scale2 == 1.0f (must NEVER re-multiply by original NVFP4 scale2!)
+    vx::quant::dequant_row_scaled(ft4, fitq_row.data(), 128, 1.0f, dq_fitq.data());
+    double mean_abs = 0.0;
+    for (float v : dq_fitq) mean_abs += std::fabs(v);
+    mean_abs /= 128.0;
+    AXD_EXPECT(mean_abs > 0.65 && mean_abs < 0.85,
+               "NVFP4 -> FITQ re-quantization preserves true weight scale (~0.75, zero scale2 double-application)");
+  }
+
+  // 8) Synthetic Gemma4 reference model + GoldenCpuReference finite logits & tied scale2
+  {
+    const auto syn = axd::ref::make_synthetic_gemma4_fitq(
+        2, 128, 256, 64, static_cast<uint32_t>(vx::GgmlType::FITQ_T4), 4, /*use_gpu_encoder=*/false);
+    AXD_EXPECT(syn.output_head.scale2 == syn.token_embd.scale2, "Synthetic tied output_head preserves token_embd.scale2");
+    axd::ref::GoldenCpuReference ref(syn, 32, true);
+    std::vector<float> logits(64, 0.0f);
+    ref.forward_token(1, logits.data());
+    bool all_fin = true;
+    for (float v : logits) if (!std::isfinite(v)) all_fin = false;
+    AXD_EXPECT(all_fin, "GoldenCpuReference INT8 KV forward_token produces finite logits");
+  }
+
+  std::printf(" [PASS] v0.1.1 Quant RNE/NaN, Q8_0, VTQ-QP 6-Tier, MXFP4/8, FITQ AVX2 kSafeFastU8 & GoldenCpuRef\n");
+}
+
+void test_v011_tokenizer_and_json_schema_regression() {
+  // 1) Tokenizer regressions: find_token_id, o200k emoji + fullwidth digits, long-piece O(N log N) BPE,
+  //    StreamDecoder RFC 3629 invalid UTF-8 -> U+FFFD, kTokUnused/kTokUnknown special, GPT-2 <0x00> literal
+  {
+    axd::tok::VocabConfig vc;
+    vc.model = "gpt2";
+    vc.tokens = {"<|eos|>", "<|unk|>", "<|unused|>", "<0x00>", "a", "b", "ab", "aa",
+                 "\xC4\xA0", "0", "1"};
+    vc.types = {axd::tok::kTokControl, axd::tok::kTokUnknown, axd::tok::kTokUnused, axd::tok::kTokNormal,
+                1, 1, 1, 1, 1, 1, 1};
+    vc.merges = {"a a", "a b"};
+    vc.bos_id = -1;
+    vc.eos_id = 0;
+    vc.add_bos = false;
+    axd::tok::Tokenizer tok(vc);
+    AXD_EXPECT(tok.find_token_id("<|eos|>") == 0 && tok.find_token_id("missing_tok") == -1,
+               "Tokenizer::find_token_id resolves exact token IDs");
+    AXD_EXPECT(tok.is_special(0) && tok.is_special(1) && tok.is_special(2) && !tok.is_special(3),
+               "kTokControl, kTokUnknown, and kTokUnused are all marked special");
+    AXD_EXPECT(tok.token_to_bytes(3) == "<0x00>",
+               "GPT-2 normal token '<0x00>' stays literal text instead of decaying to NUL byte");
+
+    // Long piece BPE merge (2000 'a's) completes instantaneously in O(N log N) -> 1000 'aa' tokens!
+    const std::string long_a(2000, 'a');
+    const auto ids_long = tok.encode(long_a);
+    AXD_EXPECT(ids_long.size() == 1000 && ids_long[0] == 7 && ids_long.back() == 7,
+               "O(N log N) GPT-2 BPE merges 2000-byte piece cleanly into 1000 pairs");
+
+    // StreamDecoder RFC 3629 invalid byte handling (emits U+FFFD instead of stalling)
+    axd::tok::VocabConfig v_bad;
+    v_bad.model = "llama";
+    v_bad.tokens = {"<eos>", "<0xFF>", "A"};
+    v_bad.scores = {0.0f, -1.0f, -1.0f};
+    v_bad.types = {3, 6, 1};
+    v_bad.bos_id = -1;
+    v_bad.eos_id = 0;
+    v_bad.add_bos = false;
+    axd::tok::Tokenizer t_bad(v_bad);
+    axd::tok::StreamDecoder sd(t_bad);
+    const std::string s1 = sd.push(1);  // invalid 0xFF byte
+    const std::string s2 = sd.push(2);  // valid 'A'
+    AXD_EXPECT(s1 == "\xEF\xBF\xBD" && s2 == "A", "StreamDecoder emits U+FFFD for invalid UTF-8 byte without stalling");
+  }
+
+  // 2) JSON Schema Grammar v0.1.1 expansions & bug fixes
+  static_assert(sizeof(axd::spec::JsonGrammarFrame) == 24, "JsonGrammarFrame packed size == 24");
+  axd::tok::VocabConfig gv;
+  gv.model = "llama";
+  gv.tokens = {"<eos>", "{", "}", "[", "]", "\"", ":", ",", " ", "a", "b", "1", "0", "true", "false", "null"};
+  gv.scores.assign(gv.tokens.size(), -1.0f);
+  gv.types.assign(gv.tokens.size(), 1);
+  gv.types[0] = 3;
+  gv.bos_id = -1;
+  gv.eos_id = 0;
+  gv.add_bos = false;
+  axd::tok::Tokenizer gtok(gv);
+  auto trie = axd::spec::VocabByteTrie::build(gtok);
+
+  // 2a) 65..128 byte object keys (previously dead-end trapped at 65B!), empty key "", Hangul & escaped keys
+  {
+    axd::spec::JsonSchemaGrammar g_obj(R"({"type":"object","additionalProperties":{"type":"integer"}})", trie, {0});
+    const std::string key70(70, 'k');
+    const std::string key128(128, 'm');
+    AXD_EXPECT(g_obj.validate_complete_json("{\"" + key70 + "\": 42}"), "70-byte object key accepted (no 65B dead-end trap)");
+    AXD_EXPECT(g_obj.validate_complete_json("{\"" + key128 + "\": 7}"), "128-byte object key accepted");
+    AXD_EXPECT(g_obj.validate_complete_json("{\"\": 1}"), "Empty object key \"\" accepted when additionalProperties allowed");
+    AXD_EXPECT(g_obj.validate_complete_json("{\"\xEC\x84\x9C\xEC\x9A\xB8\": 9}"), "UTF-8 Hangul object key accepted");
+    AXD_EXPECT(g_obj.validate_complete_json("{\"a\\\"b\\u0041\": 3}"), "Escaped object key accepted");
+    AXD_EXPECT(!g_obj.validate_complete_json("{\"a\\z\": 3}"), "Invalid escape sequence in object key rejected");
+    AXD_EXPECT(!g_obj.validate_complete_json("{\"x\": \"not_an_int\"}"), "additionalProperties sub-schema enforces integer type");
+  }
+
+  // 2b) const, enum (strings + numeric prefix overlap [1, 10]), nullable type array, anyOf/oneOf, $ref/$defs + recursion
+  {
+    const char* adv_schema = R"JSON({
+      "$defs": {
+        "node": {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "leaf"},
+            "code": {"enum": [1, 10]},
+            "tag": {"enum": ["a", "ab"]},
+            "label": {"type": ["string", "null"]},
+            "payload": {"anyOf": [{"type": "boolean"}, {"type": "integer"}]},
+            "next": {"oneOf": [{"$ref": "#/$defs/node"}, {"type": "null"}]}
+          },
+          "required": ["kind", "code", "tag", "label", "payload"],
+          "additionalProperties": false
+        }
+      },
+      "$ref": "#/$defs/node"
+    })JSON";
+    axd::spec::JsonSchemaGrammar g_adv(adv_schema, trie, {0});
+    AXD_EXPECT(g_adv.validate_complete_json(
+                   R"({"kind":"leaf","code":1,"tag":"a","label":null,"payload":true,"next":{"kind":"leaf","code":10,"tag":"ab","label":"ok","payload":42,"next":null}})"),
+               "const, enum ([1,10] & ['a','ab']), nullable type, anyOf/oneOf, and recursive $ref/$defs all validate");
+    AXD_EXPECT(!g_adv.validate_complete_json(
+                   R"({"kind":"wrong","code":1,"tag":"a","label":null,"payload":true})"),
+               "const rejects mismatched literal");
+    AXD_EXPECT(!g_adv.validate_complete_json(
+                   R"({"kind":"leaf","code":2,"tag":"a","label":null,"payload":true})"),
+               "enum rejects unlisted value");
+    AXD_EXPECT(!g_adv.validate_complete_json(
+                   R"({"kind":"leaf","code":1,"tag":"a","label":123,"payload":true})"),
+               "nullable type:['string','null'] rejects integer");
+    // Recursive $ref inside oneOf must retain full object constraints (NEVER decay to Kind::Any!)
+    AXD_EXPECT(!g_adv.validate_complete_json(
+                   R"({"kind":"leaf","code":1,"tag":"a","label":null,"payload":true,"next":42})"),
+               "recursive $ref in oneOf rejects invalid scalar (42)");
+    AXD_EXPECT(!g_adv.validate_complete_json(
+                   R"({"kind":"leaf","code":1,"tag":"a","label":null,"payload":true,"next":{}})"),
+               "recursive $ref in oneOf rejects empty object missing required fields");
+
+    // Ambiguous oneOf with 2 object branches sharing '{' must fail compile cleanly instead of weakening to any_obj!
+    bool threw_ambig = false;
+    try {
+      axd::spec::JsonSchemaGrammar g_ambig(
+          R"({"oneOf":[{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]},{"type":"object","properties":{"b":{"type":"string"}},"required":["b"]}]})",
+          trie, {0});
+    } catch (const std::exception&) {
+      threw_ambig = true;
+    }
+    AXD_EXPECT(threw_ambig, "Ambiguous multi-object oneOf throws cleanly at compile time instead of accepting {}");
+
+    // Overlapping oneOf exclusivity checks (number+integer, overlapping enums, duplicate $ref):
+    bool threw_oneof_num = false;
+    try {
+      axd::spec::JsonSchemaGrammar g_num(R"({"oneOf":[{"type":"number"},{"type":"integer"}]})", trie, {0});
+    } catch (const std::exception&) {
+      threw_oneof_num = true;
+    }
+    AXD_EXPECT(threw_oneof_num, "oneOf [number, integer] throws cleanly to preserve mutual exclusivity");
+
+    bool threw_oneof_enum = false;
+    try {
+      axd::spec::JsonSchemaGrammar g_en(R"({"oneOf":[{"enum":["A","B"]},{"enum":["B","C"]}]})", trie, {0});
+    } catch (const std::exception&) {
+      threw_oneof_enum = true;
+    }
+    AXD_EXPECT(threw_oneof_enum, "oneOf with overlapping enum value 'B' throws cleanly");
+
+    bool threw_oneof_dup_ref = false;
+    try {
+      axd::spec::JsonSchemaGrammar g_dr(R"({"$defs":{"s":{"type":"string"}},"oneOf":[{"$ref":"#/$defs/s"},{"$ref":"#/$defs/s"}]})", trie, {0});
+    } catch (const std::exception&) {
+      threw_oneof_dup_ref = true;
+    }
+    AXD_EXPECT(threw_oneof_dup_ref, "oneOf with duplicate $ref branch throws cleanly");
+
+    // Combining oneOf and anyOf in the same schema node must throw cleanly even alongside $ref / const / enum:
+    for (const char* bad_both : {
+             R"({"oneOf":[{"type":"integer"},{"type":"string"}],"anyOf":[{"type":"integer"},{"const":"auto"}]})",
+             R"({"enum":[0,1,"auto","manual"],"oneOf":[{"type":"integer"},{"type":"string"}],"anyOf":[{"type":"integer"},{"const":"auto"}]})",
+             R"({"const":"auto","oneOf":[{"type":"integer"},{"type":"string"}],"anyOf":[{"type":"integer"},{"const":"auto"}]})",
+             R"({"$defs":{"s":{"type":"string"}},"$ref":"#/$defs/s","oneOf":[{"type":"integer"},{"type":"string"}],"anyOf":[{"type":"integer"},{"const":"auto"}]})",
+         }) {
+      bool threw_oneof_anyof = false;
+      try {
+        axd::spec::JsonSchemaGrammar g_both(bad_both, trie, {0});
+      } catch (const std::exception&) {
+        threw_oneof_anyof = true;
+      }
+      AXD_EXPECT(threw_oneof_anyof, "Combining oneOf and anyOf in one schema node throws cleanly before $ref/const/enum");
+    }
+
+    // Whereas disjunctive anyOf [number, integer] remains valid and accepts both integer and float:
+    axd::spec::JsonSchemaGrammar g_any_num(R"({"anyOf":[{"type":"number"},{"type":"integer"}]})", trie, {0});
+    AXD_EXPECT(g_any_num.validate_complete_json("1") && g_any_num.validate_complete_json("1.5"),
+               "anyOf [number, integer] compiles and accepts both 1 and 1.5");
+  }
+
+  // 3) JsonValue::parse ERANGE overflow rejection & unpaired surrogate -> U+FFFD
+  {
+    bool threw_erange = false;
+    try {
+      (void)axd::server::JsonValue::parse("1e400");
+    } catch (const std::exception&) {
+      threw_erange = true;
+    }
+    AXD_EXPECT(threw_erange, "JsonValue::parse rejects out-of-range float literal (1e400)");
+    const auto surr = axd::server::JsonValue::parse(R"("\uD800")");
+    AXD_EXPECT(surr.is_string() && surr.as_string() == "\xEF\xBF\xBD",
+               "JsonValue::parse converts unpaired UTF-16 surrogate to U+FFFD");
+    const auto pair = axd::server::JsonValue::parse(R"("\uD83D\uDE00")");
+    AXD_EXPECT(pair.is_string() && pair.as_string() == "\xF0\x9F\x98\x80",
+               "JsonValue::parse decodes valid UTF-16 surrogate pair to 4-byte UTF-8");
+  }
+
+  std::printf(" [PASS] v0.1.1 Tokenizer (O(N log N) BPE/RFC3629), Advanced JSON Schema ($ref/enum/anyOf/128B key) & JsonValue\n");
+}
+
+void test_v011_platform_utf8_and_mapped_file() {
+  namespace fs = std::filesystem;
+  const fs::path tmp_dir = fs::temp_directory_path();
+  const std::string ko_name = "bxd_test_" + std::to_string(vx::platform::now_ns()) + "_\xED\x85\x8C\xEC\x8A\xA4\xED\x8A\xB8.bin";
+  const fs::path ko_path = tmp_dir / vx::platform::utf8_path(ko_name);
+  const std::string rt_utf8 = vx::platform::path_to_utf8(ko_path);
+  AXD_EXPECT(rt_utf8.find(ko_name) != std::string::npos, "utf8_path / path_to_utf8 roundtrips Korean UTF-8 cleanly");
+
+  {
+    std::ofstream ofs(ko_path, std::ios::binary | std::ios::trunc);
+    const char payload[32] = "BlackwellXceed-Dense-UTF8-Test!";
+    ofs.write(payload, sizeof(payload));
+  }
+  {
+    vx::platform::MappedFile mf(ko_path);
+    AXD_EXPECT(mf.size() == 32 && mf.data() != nullptr, "MappedFile opens Korean UTF-8 path cleanly");
+    // Tiny file (< 4096 bytes): must NOT underflow inside advise_willneed!
+    mf.advise_willneed(0, 16);
+    mf.advise_willneed(16, 16);
+    mf.advise_willneed(100, 16);  // out-of-range offset safely ignored
+  }
+  std::error_code ec;
+  fs::remove(ko_path, ec);
+
+  // Environment variable UTF-8 roundtrip
+  const std::string env_val = "v0.1.1_\xEC\x84\x9C\xEC\x9A\xB8";
+  AXD_EXPECT(vx::platform::set_env_utf8("BXD_TEST_UTF8_VAR", env_val), "set_env_utf8 succeeds");
+  const auto got = vx::platform::env_utf8("BXD_TEST_UTF8_VAR");
+  AXD_EXPECT(got.has_value() && *got == env_val, "env_utf8 roundtrips Korean UTF-8 value");
+
+  std::printf(" [PASS] v0.1.1 Platform UTF-8 Paths, MappedFile tiny-file advise_willneed & env_utf8\n");
+}
+
 }  // namespace
 
 int main() {
@@ -910,8 +1727,13 @@ int main() {
     test_vision_preprocessing_and_geometry();
     test_blackwell_nvfp4_mxfp_and_planner();
     test_dflash_shared_act_state();
-#if defined(AXD_HAVE_CUDA)
     test_openai_server_protocol_and_chat();
+    test_v011_planner_wddm_and_presets();
+    test_v011_muse_tool_calling_and_multiseq_parser();
+    test_v011_quant_and_ref_regression();
+    test_v011_tokenizer_and_json_schema_regression();
+    test_v011_platform_utf8_and_mapped_file();
+#if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();
 #endif

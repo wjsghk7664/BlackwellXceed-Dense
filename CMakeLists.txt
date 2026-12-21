@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(BlackwellXceedDense VERSION 0.1.0 LANGUAGES CXX)
+project(BlackwellXceedDense VERSION 0.1.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -21,8 +21,8 @@ endif()
 
 if(MSVC)
   add_compile_options(
-    "$<$<COMPILE_LANGUAGE:CXX>:/W4;/permissive-;/utf-8;/EHsc;/bigobj;/arch:AVX2>"
-    "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8,/EHsc,/permissive-,/bigobj,/arch:AVX2,/wd4100,/wd4189,/wd4244,/wd4267,/wd4324,/wd4456,/wd4458>"
+    "$<$<COMPILE_LANGUAGE:CXX>:/W4;/permissive-;/utf-8;/Zc:__cplusplus;/EHsc;/bigobj;/arch:AVX2>"
+    "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8,/Zc:__cplusplus,/EHsc,/permissive-,/bigobj,/arch:AVX2,/wd4100,/wd4189,/wd4244,/wd4267,/wd4324,/wd4456,/wd4458>"
   )
   if(BXD_WERROR)
     add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/WX>")
@@ -38,7 +38,7 @@ else()
   endif()
 endif()
 
-set(_BXD_BUILD_ID "0.1.0-sm120a")
+set(_BXD_BUILD_ID "0.1.1-sm120a")
 set_source_files_properties(
   src/platform/platform_common.cpp
   PROPERTIES COMPILE_DEFINITIONS "VX_BUILD_ID=\"${_BXD_BUILD_ID}\""
@@ -74,10 +74,21 @@ if(BXD_CUDA)
   set(CMAKE_CUDA_ARCHITECTURES "${BXD_CUDA_ARCH}")
   set(CMAKE_CUDA_RUNTIME_LIBRARY Static)
   if(MSVC)
-    add_link_options(/NODEFAULTLIB:LIBCMT)
+    add_link_options(
+      "$<$<CONFIG:Debug>:/NODEFAULTLIB:LIBCMTD>"
+      "$<$<NOT:$<CONFIG:Debug>>:/NODEFAULTLIB:LIBCMT>"
+    )
   endif()
   enable_language(CUDA)
   set(CMAKE_CUDA_STANDARD 20)
+  set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+  set(CMAKE_CUDA_EXTENSIONS OFF)
+  list(JOIN BXD_CUDA_ARCH "," _bxd_arch_csv)
+  set_source_files_properties(
+    src/probe/probe_cuda.cu
+    PROPERTIES COMPILE_DEFINITIONS
+      "VX_VERSION_STR=\"${PROJECT_VERSION}\";CX_BRAND_NAME=\"BlackwellXceed-Dense\";CX_BRAND_SLUG=\"blackwellxceed-dense\";VX_COMPILED_CUDA_ARCHS=\"${_bxd_arch_csv}\""
+  )
   message(STATUS "BlackwellXceed-Dense CUDA ${CUDAToolkit_VERSION} architectures: ${CMAKE_CUDA_ARCHITECTURES}")
 endif()
 
@@ -96,12 +107,13 @@ add_library(bxdhost STATIC
   src/kern/cpu_fitq_avx2.cpp
   src/spec/json_grammar.cpp
   src/spec/prose.cpp
+  src/server/openai_server.cpp
   src/ref/dense_ref.cpp
   src/vision/vision_image.cpp
 )
 target_include_directories(bxdhost PUBLIC src third_party)
 if(WIN32)
-  target_link_libraries(bxdhost PUBLIC synchronization ws2_32)
+  target_link_libraries(bxdhost PUBLIC synchronization ws2_32 shell32)
 else()
   find_package(Threads REQUIRED)
   target_link_libraries(bxdhost PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
@@ -117,7 +129,6 @@ if(BXD_CUDA)
     src/vision/vision_encoder.cu
     src/spec/dflash_drafter.cu
     src/spec/speculative.cpp
-    src/server/openai_server.cpp
     src/cli/axd_kcheck.cu
   )
   target_compile_definitions(bxdcuda PUBLIC AXD_HAVE_CUDA=1 VXD_HAVE_CUDA=1 BXD_HAVE_CUDA=1 VX_HAVE_CUDA=1)
@@ -135,7 +146,12 @@ if(BXD_CUDA)
   target_link_libraries(vtq_encoder PRIVATE CUDA::cudart_static)
 endif()
 
-add_executable(bxd src/cli/axd_main.cpp)
+set(_BXD_WIN_MANIFEST "")
+if(MSVC)
+  set(_BXD_WIN_MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/cmake/utf8.manifest")
+endif()
+
+add_executable(bxd src/cli/axd_main.cpp ${_BXD_WIN_MANIFEST})
 if(BXD_CUDA)
   target_link_libraries(bxd PRIVATE bxdcuda bxdhost bxdcuda)
 else()
@@ -143,7 +159,7 @@ else()
 endif()
 
 enable_testing()
-add_executable(bxd-host-tests tests/test_axd_host.cpp)
+add_executable(bxd-host-tests tests/test_axd_host.cpp ${_BXD_WIN_MANIFEST})
 if(BXD_CUDA)
   target_link_libraries(bxd-host-tests PRIVATE bxdcuda bxdhost bxdcuda)
 else()

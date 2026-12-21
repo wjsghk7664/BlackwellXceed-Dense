@@ -84,6 +84,7 @@ class DirectFile {
   void close();
   intptr_t fd_ = -1;  // Linux file descriptor / Windows HANDLE
   uint64_t size_ = 0;
+  mutable std::mutex read_mu_;
 };
 void* aligned_bytes(uint64_t bytes, uint64_t alignment);  // zeroed; freed with free_aligned_bytes; throws on failure
 void free_aligned_bytes(void* p);

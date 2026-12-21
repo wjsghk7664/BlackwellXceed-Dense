@@ -57,20 +57,35 @@ BXD_HD constexpr bool is_blackwell_fp(int type) {
 // 0..7: +0.0, +0.5, +1.0, +1.5, +2.0, +3.0, +4.0, +6.0
 // 8..15: -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0
 BXD_HD BXD_FI float e2m1_to_f32(uint8_t nib) {
-  constexpr float kLut[16] = {
-       0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
-      -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
-  };
-  return kLut[nib & 0xFu];
+  // Explicit switch avoids CUDA 12.8 sm_120a cicc -O3 local constexpr array spills/miscompiles.
+  float mag = 0.0f;
+  switch (nib & 0x7u) {
+    case 0: mag = 0.0f; break;
+    case 1: mag = 0.5f; break;
+    case 2: mag = 1.0f; break;
+    case 3: mag = 1.5f; break;
+    case 4: mag = 2.0f; break;
+    case 5: mag = 3.0f; break;
+    case 6: mag = 4.0f; break;
+    default: mag = 6.0f; break;
+  }
+  return (nib & 0x8u) ? -mag : mag;
 }
 
 // Exact IEEE-754 FP16 bit patterns for FP4 E2M1:
 BXD_HD BXD_FI uint16_t e2m1_to_f16_bits(uint8_t nib) {
-  constexpr uint16_t kLut[16] = {
-      0x0000u, 0x3800u, 0x3C00u, 0x3E00u, 0x4000u, 0x4200u, 0x4400u, 0x4600u,
-      0x8000u, 0xB800u, 0xBC00u, 0xBE00u, 0xC000u, 0xC200u, 0xC400u, 0xC600u
-  };
-  return kLut[nib & 0xFu];
+  uint16_t mag = 0x0000u;
+  switch (nib & 0x7u) {
+    case 0: mag = 0x0000u; break;
+    case 1: mag = 0x3800u; break;
+    case 2: mag = 0x3C00u; break;
+    case 3: mag = 0x3E00u; break;
+    case 4: mag = 0x4000u; break;
+    case 5: mag = 0x4200u; break;
+    case 6: mag = 0x4400u; break;
+    default: mag = 0x4600u; break;
+  }
+  return static_cast<uint16_t>(mag | ((nib & 0x8u) ? 0x8000u : 0x0000u));
 }
 
 // Exact FP8 E4M3FN (bias=7, no Inf, 0x7F/0xFF=NaN -> 0.0f) to FP32:
@@ -120,16 +135,19 @@ BXD_HD BXD_FI float ue8m0_to_f32(uint8_t e) {
   return out;
 }
 
-// Quantize non-negative float `x >= 0` to nearest FP8 UE4M3 (max 448.0f):
+// Quantize non-negative float `x >= 0` to nearest FP8 UE4M3 (max 448.0f, IEEE round-to-nearest-even):
 BXD_HD BXD_FI uint8_t f32_to_ue4m3(float x) {
   if (!(x > 0.0f)) return 0u;
   if (x >= 448.0f) return 0x7Eu;  // exp=15, mant=6 -> 2^8 * 1.75 = 448
   if (x < (1.0f / 512.0f)) {
-    return (x >= (1.0f / 1024.0f)) ? 1u : 0u;
+    return (x > (1.0f / 1024.0f)) ? 1u : 0u;  // RNE: exact midpoint 2^-10 ties to even (0)
   }
   if (x < (1.0f / 64.0f)) {
-    // Subnormal: mant * 2^-9, mant in 1..7
-    int m = static_cast<int>(x * 512.0f + 0.5f);
+    // Subnormal: mant * 2^-9, mant in 1..7 (round-to-nearest-even)
+    const float scaled = x * 512.0f;
+    int m = static_cast<int>(scaled);
+    const float frac = scaled - static_cast<float>(m);
+    if (frac > 0.5f || (frac == 0.5f && (m & 1))) ++m;
     if (m >= 8) return 0x08u;  // smallest normal = 2^-6
     return static_cast<uint8_t>(m);
   }
@@ -138,7 +156,7 @@ BXD_HD BXD_FI uint8_t f32_to_ue4m3(float x) {
   int exp = static_cast<int>((bits >> 23) & 0xFFu) - 120;  // bias 7
   uint32_t mant23 = bits & 0x7FFFFFu;
   // Round-to-nearest-even to 3 mantissa bits (shift 20):
-  uint32_t round_bit = 0x80000u + ((mant23 >> 20) & 1u);
+  uint32_t round_bit = 0x7FFFFu + ((mant23 >> 20) & 1u);
   uint32_t r = mant23 + round_bit;
   if (r & 0x800000u) {
     r = 0;
@@ -153,6 +171,7 @@ BXD_HD BXD_FI uint8_t f32_to_ue4m3(float x) {
 
 // Quantize float `x` to nearest FP4 E2M1 nibble (round-to-nearest-even midpoints: 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0):
 BXD_HD BXD_FI uint8_t f32_to_e2m1(float x) {
+  if (!(x == x)) return 0u;  // NaN -> 0.0
   const uint8_t s = (x < 0.0f) ? 8u : 0u;
   const float a = (x < 0.0f) ? -x : x;
   uint8_t code = 0u;
@@ -226,9 +245,19 @@ inline void decode_block_mxfp8(const uint8_t* src33, float* dst32) {
 
 #if defined(__CUDACC__)
 
-// Hardware 1-cycle FP4 E2M1x2 -> FP16x2 conversion on Blackwell sm_120a (fallback LUT on sm_86/sm_89):
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && defined(BXD_HAVE_CUDA_FP4_HDR) && ( \
+    defined(__CUDA_ARCH_FEAT_SM100_ALL) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL) || \
+    (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && ( \
+      (__CUDA_ARCH_FAMILY_SPECIFIC__ >= 1000 && __CUDA_ARCH_FAMILY_SPECIFIC__ < 1100) || \
+      (__CUDA_ARCH_FAMILY_SPECIFIC__ >= 1200 && __CUDA_ARCH_FAMILY_SPECIFIC__ < 1300))))
+#define BXD_DEV_HAS_FP4_CVT 1
+#else
+#define BXD_DEV_HAS_FP4_CVT 0
+#endif
+
+// Hardware 1-cycle FP4 E2M1x2 -> FP16x2 conversion on Blackwell sm_100a/sm_120a (fallback LUT on generic/older archs):
 __device__ __forceinline__ __half2 e2m1x2_to_half2_dev(uint8_t packed2) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && defined(BXD_HAVE_CUDA_FP4_HDR)
+#if BXD_DEV_HAS_FP4_CVT
   const __half2_raw raw = __nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>(packed2), __NV_E2M1);
   return __half2(raw);
 #else
@@ -252,9 +281,9 @@ __device__ __forceinline__ __half2 e4m3x2_to_half2_dev(uint16_t packed2) {
 #endif
 }
 
-// Fast device 2x FP32 -> packed E2M1x2 byte on Blackwell sm_120a:
+// Fast device 2x FP32 -> packed E2M1x2 byte on Blackwell sm_100a/sm_120a:
 __device__ __forceinline__ uint8_t f32x2_to_e2m1x2_dev(float f0, float f1) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && defined(BXD_HAVE_CUDA_FP4_HDR)
+#if BXD_DEV_HAS_FP4_CVT
   return static_cast<uint8_t>(__nv_cvt_float2_to_fp4x2(make_float2(f0, f1), __NV_E2M1, cudaRoundNearest));
 #else
   return static_cast<uint8_t>((f32_to_e2m1(f0) & 0xFu) | ((f32_to_e2m1(f1) & 0xFu) << 4));

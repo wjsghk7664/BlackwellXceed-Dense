@@ -4,8 +4,8 @@
 // Major v0.2 Speed Upgrades:
 //   1. Memory-Controller NUMA Node Discovery: automatically sums ONLY local-DRAM NUMA nodes (e.g. Nodes 0 + 2 = 52.0 GB/s
 //      on Threadripper 2970WX, avoiding IO-less Compute Dies 1 & 3 Infinity Fabric contention!) + `vpmaddubsw` INT8 AVX2 rate.
-//   2. Tight AmpereXceed-proven 512 MiB WDDM safety margin + default INT8 KV cache + exact 2-layer DMA ping-pong sizing
-//      -> rescues +1.85 GiB of extra weight VRAM on a 12 GB RTX 3060!
+//   2. Single-deduction WDDM safety margin (640 MiB default above live NVML physical free VRAM) + default INT8 KV cache + exact 2-layer DMA ping-pong sizing
+//      -> rescues +1.85 GiB of extra weight VRAM on consumer 12 GB / 16 GB Windows WDDM GPUs!
 //   3. Sensitivity-Aware Mixed-Tier Placement: pins 100% of Global full-attention layers' FFNs in VRAM first before placing
 //      Local SWA FFNs, minimizing spill bytes.
 //   4. Optional VRAM-Gated GeGLU Dynamic Sparsity ("Runtime MoEification"): keeps `W_gate_cpu` (`1/3` of CPU FFN) in VRAM
@@ -40,7 +40,8 @@ struct PlanOptions {
   bool kv_fp8_or_q8 = true;              // v0.2 default ON: INT8 KV (+fp16 head scale) rescues ~650+ MiB VRAM!
   bool unified_global_kv = true;
   uint64_t drafter_vram_bytes = 160ull * 1024 * 1024;  // Compact 1-2L DFlash2/MTP head or 0 for Suffix/Self-Spec
-  uint64_t wddm_margin_bytes = 832ull * 1024 * 1024;   // Physical GDDR6 guard above WDDM eviction watermark!
+  uint64_t vision_vram_bytes = 0;                      // Optional VRAM reserve for VisionEncoder (--mmproj)
+  uint64_t wddm_margin_bytes = 640ull * 1024 * 1024;   // Single physical GDDR safety margin above WDDM eviction watermark!
   bool enable_pcie_dma_overlap = true;
   bool enable_cpu_avx2_overlap = true;
   // Runtime GeGLU Gate-Driven Sparsity on CPU-spilled FFN neurons (`0.0` = 100% dense lossless; e.g. `0.60` = skip 60% near-zero GeGLU channels -> keep top 40% active!):

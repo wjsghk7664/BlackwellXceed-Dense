@@ -128,6 +128,16 @@ def add_unit_offset_f32_bytes(f32_bytes: bytes, n: int) -> bytes:
 
 
 def load_vtq_encoder_lib(lib_path: str):
+    if os.name == "nt" and hasattr(os, "add_dll_directory"):
+        lib_dir = str(Path(lib_path).resolve().parent)
+        if os.path.isdir(lib_dir):
+            os.add_dll_directory(lib_dir)
+        cuda_path = os.environ.get("CUDA_PATH") or os.environ.get("CUDA_HOME")
+        if cuda_path:
+            for sub in ("bin", os.path.join("bin", "x64")):
+                cdir = os.path.join(cuda_path, sub)
+                if os.path.isdir(cdir):
+                    os.add_dll_directory(cdir)
     lib = ctypes.CDLL(lib_path)
     for fn_name in ("vtq128_encode_bf16", "vtq128_encode_f16", "vtq128_encode_f32"):
         fn = getattr(lib, fn_name)
@@ -172,7 +182,7 @@ def load_safetensors_headers(model_dir: Path):
     return tensors
 
 
-def build_muse_tokenizer_kvs(model_dir: Path, tcfg: dict):
+def build_muse_tokenizer_kvs(model_dir: Path, tcfg: dict, cfg_raw: dict | None = None):
     tok_json = model_dir / "tokenizer.json"
     if not tok_json.exists():
         raise FileNotFoundError(f"Missing {tok_json}")
@@ -208,10 +218,22 @@ def build_muse_tokenizer_kvs(model_dir: Path, tcfg: dict):
         for item in m.get("merges", [])
     ]
 
-    bos_id = int(tcfg.get("bos_token_id", 200000))
-    eos_cfg = tcfg.get("eos_token_id", 200001)
-    eos_id = int(eos_cfg[0]) if isinstance(eos_cfg, list) else int(eos_cfg)
-    pad_id = int(tcfg.get("pad_token_id", 200018))
+    root_cfg = cfg_raw if cfg_raw is not None else {}
+
+    def _pick_tok_id(key: str, default: int) -> int:
+        val = tcfg.get(key)
+        if val is None:
+            val = root_cfg.get(key)
+        if isinstance(val, list):
+            for elem in val:
+                if elem is not None:
+                    return int(elem)
+            return int(default)
+        return int(default) if val is None else int(val)
+
+    bos_id = _pick_tok_id("bos_token_id", 200000)
+    eos_id = _pick_tok_id("eos_token_id", 200001)
+    pad_id = _pick_tok_id("pad_token_id", 200018)
 
     kvs = [
         kv_str("tokenizer.ggml.model", "gpt2"),
@@ -328,7 +350,7 @@ def main():
         kv_f32(f"{arch}.output_multiplier", out_mult),
         kv_f32(f"{arch}.final_logit_softcapping", softcap),
     ]
-    kvs.extend(build_muse_tokenizer_kvs(model_dir, tcfg))
+    kvs.extend(build_muse_tokenizer_kvs(model_dir, tcfg, cfg_raw))
 
     tensors = load_safetensors_headers(model_dir)
     prefix = "model.language_model." if "model.language_model.embed_tokens.weight" in tensors else "model."

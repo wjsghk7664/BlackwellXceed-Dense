@@ -44,17 +44,17 @@
 
 `bxd`는 `embed_tokens` (`0.70 GiB`)를 Host RAM에 배치(`O(1)` 조회, VRAM `0.00 GiB`)하고 타깃 30B의 KV 캐시(`39`개 SWA `win=2048` + `13`개 Global 레이어)를 대칭 **`INT8`**로 압축합니다.
 - **타깃 30B INT8 KV 캐시**: 고정 SWA `50.8 MiB` (`2048` + 프리필/투기 링) + **`1K 토큰당 6.70 MiB`** (`4K = 78 MiB`, `32K = 266 MiB`, `64K = 480 MiB`, `128K = 0.89 GiB`, `256K = 1.75 GiB`).
-- **타깃 30B (INT8 KV) + `DFlash-2` 5L (FP16 KV)**: 고정 `50.8 MiB` + **`1K 토큰당 26.70 MiB`** (`4K = 158 MiB`, `16K = 478 MiB`, `32K = 0.88 GiB`, `64K = 1.72 GiB`, `256K = 6.72 GiB`).
+- **`DFlash-2` 5레이어 드래프터 (전 층 SWA, 고정 KV — `1K당 0.00 MiB` 증가)**: `DFlash-2`의 5개 레이어는 전부 Sliding-Window Attention (`sliding_window = 2048`, 링 `cap = 2600` = **`50.8 MiB` 고정 FP16 KV**)이므로 `256K`에서도 KV가 증가하지 않습니다. 가중치·SWA KV·탭·스크래치 포함 고정 VRAM 총량은 **`1.42 GiB`** (`DFlash-2 VTQ_T3`) 또는 **`1.83 GiB`** (`DFlash-2 NVFP4`)이며, 컨텍스트 증가분은 타깃 KV인 **`1K 토큰당 6.70 MiB`**만 발생합니다.
 
-*아래 Full-VRAM (`0%` 오프로딩) 최대 컨텍스트는 `bxd plan` 프리셋 가용 예산 기준입니다(`rtx5090-32g`: `30.67 GiB`, `rtx5060ti-16g-win`: `14.03 GiB` WDDM / Linux `15.03 GiB`, `rtx5070-12g-win`: `10.27 GiB` WDDM / `rtx5070-12g` Linux `11.08 GiB`).*
+*아래 Full-VRAM (`0%` 오프로딩) 최대 컨텍스트는 `bxd plan` 프리셋 가용 예산 기준입니다(`rtx5090-32g`: `30.41 GiB`, `rtx5060ti-16g-win` / `rtx5080-16g-win`: `14.22 GiB` WDDM / `rtx5060ti-16g` / `rtx5080-16g` Linux `14.98 GiB`, `rtx5070-12g-win`: `10.46 GiB` WDDM / `rtx5070-12g` Linux `11.08 GiB`). `256K–512K` 초장문 또는 다중 엔진 공존 시에는 `BXD_MAX_BATCH=1024`(또는 `512`)로 프리필 활성화 워크스페이스를 제한할 수 있습니다.*
 
 | GPU / 프리셋 | 기본 VRAM (`ctx=4K`) | 최대 Full-VRAM 컨텍스트 (`+ DFlash-2`) | 최대 Full-VRAM 컨텍스트 (`Pure AR`, 드래프터 미사용) |
 |---|---:|---:|---:|
-| **RTX 5090 32GB** — 순수 `NVFP4` (`4.50 bpw`) | **`16.05 GiB`** *(+DF2)* / `14.23 GiB` *(AR)* | **`256K`** *(원본 최대 컨텍스트 + 50L 비전 `1.61 GiB` 동시 상주!)* | **`256K`** *(15.90 / 30.67 GiB)* |
-| **16 GB GPU** — `Win16G` (`NVFP4+VTQ`, `3.85 bpw`) | **`13.94 GiB`** *(+DF2 NVFP4)* / `12.11 GiB` *(AR)* | **`4K~6K`** Win (`14.03G` 가드) / **`44K`** Linux *(실측 `15.03G`)* · DF2 `VTQ_T3` 시 Win **`20K`** (`13.95 / 14.03G`) | **`256K`** *(13.76 / 14.03 GiB — Win 16GB WDDM에서도 256K 가능!)* |
-| **16 GB GPU (Linux)** — 순수 `NVFP4` (`4.50 bpw`) | `14.23 GiB` *(AR)* | *(Full-VRAM DFlash-2는 `Win16G` 권장)* | **`120K`** *(14.99 / 15.03 GiB)* |
-| **12 GB GPU** — `Win12G` 고품질 (`3.22 bpw`, `VTQ_T3`+`T3P5`) | **`10.06 GiB`** *(AR)* | *(DFlash-2 사용 시 `Win12G-DFlash` 권장)* | **`32K`** *(Win WDDM `10.24 / 10.27G`)* / **`128K`** *(Linux `10.87 / 11.08G`)* |
-| **12 GB GPU** — `Win12G-DFlash` (`2.94 bpw`, `VTQ_T3`/`T2P5`+`T3P5`) | `9.15 GiB` *(AR)* / **`10.57 GiB`** *(+DF2 `VTQ_T3`)* | **`20K`** *(Linux `10.99 / 11.08G` Full-VRAM)* · *(Win 12GB WDDM: 자동 3-Way 하이브리드 ~3~5% 스트리밍)* | **`160K`** *(Win WDDM `10.17 / 10.27G`)* / **`256K`** *(Linux `10.80 / 11.08G`)* |
+| **RTX 5090 32GB** — 순수 `NVFP4` (`4.50 bpw`) | **`16.05 GiB`** *(+DF2)* / `14.23 GiB` *(AR)* | **`256K`** *(원본 최대 컨텍스트 + 50L 비전 `1.61 GiB` 동시 상주!)* | **`256K`** *(15.88 / 30.41 GiB)* |
+| **16 GB GPU** — `Win16G` (`NVFP4+VTQ`, `3.85 bpw`) | **`13.53 GiB`** *(+DF2 `VTQ_T3`)* · **`13.94 GiB`** *(+DF2 `NVFP4`)* · `12.11 GiB` *(AR)* | **`100K`** Win (DF2 `VTQ_T3` `14.17 / 14.22G`) · **`40K`** Win (DF2 `NVFP4` `14.18 / 14.22G`) · **`208K`** Linux (DF2 `VTQ_T3` `14.87 / 14.98G`) · **`148K`** Linux (DF2 `NVFP4` `14.89 / 14.98G`) | **`256K`** *(13.76 / 14.22 GiB — Win 16GB WDDM에서도 256K 가능!)* |
+| **16 GB GPU (Linux)** — 순수 `NVFP4` (`4.50 bpw`) | `14.23 GiB` *(AR)* | *(Full-VRAM DFlash-2는 `Win16G` 권장)* | **`116K`** *(14.96 / 14.98 GiB)* |
+| **12 GB GPU** — `Win12G` 고품질 (`3.22 bpw`, `VTQ_T3`+`T3P5`) | **`10.06 GiB`** *(AR)* | *(DFlash-2 사용 시 `Win12G-DFlash` 권장)* | **`64K`** *(Win WDDM `10.45 / 10.46G`)* / **`128K`** *(Linux `10.87 / 11.08G`)* |
+| **12 GB GPU** — `Win12G-DFlash` (`2.94 bpw`, `VTQ_T3`/`T2P5`+`T3P5`) | `9.15 GiB` *(AR)* / **`10.57 GiB`** *(+DF2 `VTQ_T3`)* | **`64K`** *(Linux `10.97 / 11.08G` Full-VRAM, DF2 `VTQ_T3`)* · *(Win 12GB WDDM: 자동 PCIe DMA ~2~4% 스트리밍)* | **`192K`** *(Win WDDM `10.39 / 10.46G`)* / **`256K`** *(Linux `10.80 / 11.08G`)* |
 
 ---
 
@@ -235,6 +235,7 @@ BXD_W4A4_MODE=2 "$BXD" run --model ./out/muse_glimmer_1_5_30b_blackwell_nvfp4.gg
 | `BXD_W4A4_TILE` | `auto` *(기본)* / `compact` / `large` | 실기 마이크로 오토튜너 수동 오버라이드 (`compact` 2-CTA/SM vs `large` 3-스테이지 링) |
 | `BXD_W4A4_GM` | 양의 정수 *(기본: 자동)* | L2 가변형 2D CTA 스위즐 그룹 크기(`group_m`) 수동 지정 |
 | `BXD_W4A4_VERBOSE` | `1` | 첫 프리필 시 실기 W4A4 오토튜너 측정 결과를 콘솔에 출력 |
+| `BXD_MAX_BATCH` | `256`–`4096` *(기본: 자동)* | 프리필 활성화 배치 상한 수동 제한(64 배수 내림); `256K–512K` 초장문이나 다중 엔진 동시 구동 시 VRAM 절약 |
 
 ---
 

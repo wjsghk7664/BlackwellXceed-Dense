@@ -70,6 +70,7 @@ struct VisionEncoderConfig {
   int device = 0;
   VisionOffloadMode offload_mode = VisionOffloadMode::Auto;
   int explicit_vram_layers = -1;  // >= 0 overrides automatic layer count
+  uint64_t vram_margin_bytes = 0; // Optional extra VRAM headroom to preserve (0 = auto WDDM margin)
 };
 
 struct VisionPlacementSummary {
@@ -115,7 +116,7 @@ class VisionEncoder {
   VisionEncodeResult encode_rgb(const RgbImage& img);
 
   // Convenience: load from file path or data:image/...;base64 URI and encode.
-  VisionEncodeResult encode_source(std::string_view src);
+  VisionEncodeResult encode_source(std::string_view src, bool allow_local_files = true);
 
   // Format a concise one-line placement summary for CLI / server logs.
   std::string format_summary() const;

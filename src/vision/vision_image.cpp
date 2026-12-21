@@ -149,7 +149,7 @@ RgbImage decode_image_bytes(std::span<const uint8_t> bytes) {
   return img;
 }
 
-RgbImage load_image_from_source(std::string_view src) {
+RgbImage load_image_from_source(std::string_view src, bool allow_local_files) {
   while (!src.empty() && (src.front() == ' ' || src.front() == '\t' || src.front() == '\r' || src.front() == '\n')) {
     src.remove_prefix(1);
   }
@@ -158,6 +158,7 @@ RgbImage load_image_from_source(std::string_view src) {
   }
   if (src.empty()) vx::fail("vision: empty image source");
 
+  constexpr size_t kMaxImageFileBytes = 64ull * 1024 * 1024;
   if (src.starts_with("data:")) {
     const size_t comma = src.find(',');
     if (comma == std::string_view::npos) vx::fail("vision: malformed data URI (missing comma)");
@@ -165,11 +166,18 @@ RgbImage load_image_from_source(std::string_view src) {
     if (meta.find(";base64") == std::string_view::npos) {
       vx::fail("vision: data URI must be base64-encoded (got '{}')", meta);
     }
-    const auto raw = base64_decode(src.substr(comma + 1));
+    const std::string_view payload = src.substr(comma + 1);
+    if ((payload.size() * 3) / 4 > kMaxImageFileBytes) {
+      vx::fail("vision: base64 image payload exceeds {} MiB limit", kMaxImageFileBytes / (1024 * 1024));
+    }
+    const auto raw = base64_decode(payload);
     return decode_image_bytes(raw);
   }
   if (src.starts_with("http://") || src.starts_with("https://")) {
-    vx::fail("vision: remote HTTP(S) image URLs are not fetched directly; pass a data:image/...;base64 URI or local file path");
+    vx::fail("vision: remote HTTP(S) image URLs are not fetched directly; pass a data:image/...;base64 URI");
+  }
+  if (!allow_local_files) {
+    vx::fail("vision: local filesystem image paths are disabled by server policy; pass a data:image/...;base64 URI (or start server with --allow-local-images)");
   }
 
   std::string path_str(src);
@@ -184,6 +192,10 @@ RgbImage load_image_from_source(std::string_view src) {
   if (!f) vx::fail("vision: cannot open image file '{}'", path_str);
   const std::streamsize sz = f.tellg();
   if (sz <= 0) vx::fail("vision: empty image file '{}'", path_str);
+  if (static_cast<uint64_t>(sz) > kMaxImageFileBytes) {
+    vx::fail("vision: image file '{}' too large ({} bytes, limit {} MiB)",
+             path_str, static_cast<uint64_t>(sz), kMaxImageFileBytes / (1024 * 1024));
+  }
   f.seekg(0, std::ios::beg);
   std::vector<uint8_t> raw(static_cast<size_t>(sz));
   if (!f.read(reinterpret_cast<char*>(raw.data()), sz)) {
@@ -217,8 +229,9 @@ std::pair<int, int> smart_resize_muse(int height, int width, int factor, int max
     }
   }
   if (cands.empty()) {
-    cands.emplace(std::max(1, static_cast<int>(std::llround(ideal_h))),
-                  std::max(1, static_cast<int>(std::llround(ideal_w))));
+    const int ph = std::clamp(static_cast<int>(std::llround(ideal_h)), 1, max_tokens);
+    const int pw = std::clamp(static_cast<int>(std::llround(ideal_w)), 1, std::max(1, max_tokens / ph));
+    cands.emplace(ph, pw);
   }
 
   const double target_aspect = static_cast<double>(height) / static_cast<double>(width);

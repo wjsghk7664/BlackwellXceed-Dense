@@ -84,13 +84,13 @@ MappedFile::MappedFile(const fs::path& p) : path_(p) {
   };
   FdGuard fd_guard{::open(p.c_str(), O_RDONLY | O_CLOEXEC)};
   const int fd = fd_guard.fd;
-  if (fd < 0) fail("cannot open {}", p.string());
+  if (fd < 0) fail("cannot open {}", path_to_utf8(p));
   struct stat st {};
-  if (::fstat(fd, &st) != 0) fail("cannot stat {}", p.string());
+  if (::fstat(fd, &st) != 0) fail("cannot stat {}", path_to_utf8(p));
   size_ = static_cast<uint64_t>(st.st_size);
   if (size_ > 0) {
     void* m = ::mmap(nullptr, size_, PROT_READ, MAP_SHARED, fd, 0);
-    if (m == MAP_FAILED) fail("cannot map {}", p.string());
+    if (m == MAP_FAILED) fail("cannot map {}", path_to_utf8(p));
     data_ = static_cast<const uint8_t*>(m);
     struct MapRollback {
       MappedFile* self;
@@ -203,7 +203,9 @@ void MappedFile::advise_willneed(uint64_t offset, uint64_t length) const {
   const uint64_t clamped_len = std::min(length, size_ - offset);
   const uint64_t end_raw = offset + clamped_len;
   const uint64_t b = offset & ~(kPage - 1);
-  const uint64_t e = (end_raw > size_ - (kPage - 1)) ? size_ : std::min(size_, (end_raw + kPage - 1) & ~(kPage - 1));
+  const uint64_t e = (size_ <= kPage - 1 || end_raw > size_ - (kPage - 1))
+                         ? size_
+                         : std::min(size_, (end_raw + kPage - 1) & ~(kPage - 1));
   if (e > b) {
     {
       std::lock_guard<std::mutex> lk(keep_mu_);
@@ -236,11 +238,11 @@ DirectFile::DirectFile(const fs::path& p) {
     // Fallback for filesystems that do not support O_DIRECT (e.g., tmpfs, ZFS with default recordsize, overlayfs)
     fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
   }
-  if (fd < 0) fail("cannot open {} for direct I/O", p.string());
+  if (fd < 0) fail("cannot open {} for direct I/O", path_to_utf8(p));
   struct stat st {};
   if (::fstat(fd, &st) != 0) {
     ::close(fd);
-    fail("cannot stat {}", p.string());
+    fail("cannot stat {}", path_to_utf8(p));
   }
   fd_ = fd;
   size_ = static_cast<uint64_t>(st.st_size);
@@ -254,6 +256,7 @@ DirectFile::~DirectFile() { close(); }
 DirectFile::DirectFile(DirectFile&& o) noexcept { *this = std::move(o); }
 DirectFile& DirectFile::operator=(DirectFile&& o) noexcept {
   if (this != &o) {
+    std::scoped_lock lk(read_mu_, o.read_mu_);
     close();
     fd_ = o.fd_;
     size_ = o.size_;
@@ -639,13 +642,13 @@ std::string hostname() {
 }
 
 fs::path cache_dir() {
-  if (const char* x = std::getenv("XDG_CACHE_HOME"); x && *x) return fs::path(x) / "voltaxceed";
-  if (const char* h = std::getenv("HOME"); h && *h) return fs::path(h) / ".cache" / "voltaxceed";
+  if (const char* x = std::getenv("XDG_CACHE_HOME"); x && *x) return fs::path(x) / "blackwellxceed";
+  if (const char* h = std::getenv("HOME"); h && *h) return fs::path(h) / ".cache" / "blackwellxceed";
   std::error_code ec;
   fs::path base = fs::temp_directory_path(ec);
   if (ec || base.empty()) base = "/tmp";
   const uid_t uid = ::geteuid();
-  const fs::path p = base / ("voltaxceed-" + std::to_string(static_cast<unsigned long>(uid)));
+  const fs::path p = base / ("blackwellxceed-" + std::to_string(static_cast<unsigned long>(uid)));
   (void)::mkdir(p.c_str(), 0700);
   struct stat st {};
   if (::lstat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode) && st.st_uid == uid) {
@@ -656,9 +659,9 @@ fs::path cache_dir() {
   static fs::path fallback_dir;
   std::lock_guard<std::mutex> lk(fallback_mu);
   if (fallback_dir.empty()) {
-    std::string tmpl = (base / ("voltaxceed-" + std::to_string(static_cast<unsigned long>(uid)) + "-XXXXXX")).string();
+    std::string tmpl = (base / ("blackwellxceed-" + std::to_string(static_cast<unsigned long>(uid)) + "-XXXXXX")).string();
     if (char* created = ::mkdtemp(tmpl.data())) fallback_dir = fs::path(created);
-    else fail("cannot create private cache directory under {}", base.string());
+    else fail("cannot create private cache directory under {}", path_to_utf8(base));
   }
   return fallback_dir;
 }

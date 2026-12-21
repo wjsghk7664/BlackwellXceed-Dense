@@ -1574,11 +1574,12 @@ struct HwAdaptiveW4A4Caps {
 };
 
 inline HwAdaptiveW4A4Caps query_hw_adaptive_w4a4_caps() {
-  static int cached_dev = -1;
-  static HwAdaptiveW4A4Caps cached{};
+  static bool valid[16] = {};
+  static HwAdaptiveW4A4Caps cached[16] = {};
   int dev = 0;
   (void)cudaGetDevice(&dev);
-  if (dev == cached_dev) return cached;
+  const int slot = (dev >= 0 && dev < 16) ? dev : 0;
+  if (valid[slot]) return cached[slot];
 
   HwAdaptiveW4A4Caps c;
   int v = 0;
@@ -1595,9 +1596,9 @@ inline HwAdaptiveW4A4Caps query_hw_adaptive_w4a4_caps() {
     const int g = std::atoi(env_g);
     if (g > 0) c.gm_override = g;
   }
-  cached = c;
-  cached_dev = dev;
-  return cached;
+  cached[slot] = c;
+  valid[slot] = true;
+  return cached[slot];
 }
 
 inline int select_w4a4_group_m(const HwAdaptiveW4A4Caps& hw, int M, int K, bool two_term, bool use_large) {
@@ -1843,8 +1844,9 @@ inline bool launch_nvfp4_w4a4_gemm_sm120(
             d_x_f32, ldx_f32, M, K, bufs.a_scale2, bufs.a1_codes, bufs.a1_scales, bufs.a2_codes, bufs.a2_scales);
       }
     }
-    static int large_2t_ready = 0;  // 0=uninit, 1=ok, -1=fallback
-    if (large_2t_ready == 0 && (plan.use_large || plan.can_autotune)) {
+    static int large_2t_ready[16] = {};  // 0=uninit, 1=ok, -1=fallback
+    const int r_slot = (cur_dev >= 0 && cur_dev < 16) ? cur_dev : 0;
+    if (large_2t_ready[r_slot] == 0 && (plan.use_large || plan.can_autotune)) {
       constexpr int kSmem = static_cast<int>(sizeof(Nvfp4W4A4SmemLarge2T));
       const cudaError_t e1 = cudaFuncSetAttribute(
           k_nvfp4_w4a4_gemm_2t_128x128_s3_sm120<OutSegT>,
@@ -1853,10 +1855,10 @@ inline bool launch_nvfp4_w4a4_gemm_sm120(
           k_nvfp4_w4a4_gemm_2t_128x128_s3_sm120<OutSegT>,
           cudaFuncAttributePreferredSharedMemoryCarveout, 100);
       if (e1 == cudaSuccess) {
-        large_2t_ready = 1;
+        large_2t_ready[r_slot] = 1;
       } else {
         (void)cudaGetLastError();
-        large_2t_ready = -1;
+        large_2t_ready[r_slot] = -1;
       }
     }
     auto run_2t_large = [&]() {
@@ -1874,7 +1876,7 @@ inline bool launch_nvfp4_w4a4_gemm_sm120(
           d_weight_sp, N, K, bufs.a1_codes, bufs.a1_scales, bufs.a2_codes, bufs.a2_scales,
           bufs.a_scale2, M, bufs.a_scale_stride, plan.gm_compact, out_segs, accumulate);
     };
-    if (plan.can_autotune && large_2t_ready == 1 && !accumulate && cached_choice == 0 && stream_not_capturing(stream)) {
+    if (plan.can_autotune && large_2t_ready[r_slot] == 1 && !accumulate && cached_choice == 0 && stream_not_capturing(stream)) {
       cudaEvent_t ev0 = nullptr, ev1 = nullptr;
       if (cudaEventCreate(&ev0) == cudaSuccess && cudaEventCreate(&ev1) == cudaSuccess) {
         run_2t_compact();
@@ -1905,7 +1907,7 @@ inline bool launch_nvfp4_w4a4_gemm_sm120(
       if (ev0) (void)cudaEventDestroy(ev0);
       if (ev1) (void)cudaEventDestroy(ev1);
     }
-    const bool run_large = (large_2t_ready == 1) &&
+    const bool run_large = (large_2t_ready[r_slot] == 1) &&
                            (plan.can_autotune && cached_choice != 0 ? (cached_choice == 1) : plan.use_large);
     if (run_large) run_2t_large();
     else run_2t_compact();
@@ -1919,8 +1921,9 @@ inline bool launch_nvfp4_w4a4_gemm_sm120(
             d_x_f32, ldx_f32, M, K, bufs.a_scale2, bufs.a1_codes, bufs.a1_scales, nullptr, nullptr);
       }
     }
-    static int large_1t_ready = 0;  // 0=uninit, 1=ok, -1=fallback
-    if (large_1t_ready == 0 && (plan.use_large || plan.can_autotune)) {
+    static int large_1t_ready[16] = {};  // 0=uninit, 1=ok, -1=fallback
+    const int r_slot = (cur_dev >= 0 && cur_dev < 16) ? cur_dev : 0;
+    if (large_1t_ready[r_slot] == 0 && (plan.use_large || plan.can_autotune)) {
       constexpr int kSmem = static_cast<int>(sizeof(Nvfp4W4A4SmemLarge1T));
       const cudaError_t e1 = cudaFuncSetAttribute(
           k_nvfp4_w4a4_gemm_1t_128x256_s3_sm120<OutSegT>,
@@ -1929,10 +1932,10 @@ inline bool launch_nvfp4_w4a4_gemm_sm120(
           k_nvfp4_w4a4_gemm_1t_128x256_s3_sm120<OutSegT>,
           cudaFuncAttributePreferredSharedMemoryCarveout, 100);
       if (e1 == cudaSuccess) {
-        large_1t_ready = 1;
+        large_1t_ready[r_slot] = 1;
       } else {
         (void)cudaGetLastError();
-        large_1t_ready = -1;
+        large_1t_ready[r_slot] = -1;
       }
     }
     auto run_1t_large = [&]() {
@@ -1950,7 +1953,7 @@ inline bool launch_nvfp4_w4a4_gemm_sm120(
           d_weight_sp, N, K, bufs.a1_codes, bufs.a1_scales, nullptr, nullptr,
           bufs.a_scale2, M, bufs.a_scale_stride, plan.gm_compact, out_segs, accumulate);
     };
-    if (plan.can_autotune && large_1t_ready == 1 && !accumulate && cached_choice == 0 && stream_not_capturing(stream)) {
+    if (plan.can_autotune && large_1t_ready[r_slot] == 1 && !accumulate && cached_choice == 0 && stream_not_capturing(stream)) {
       cudaEvent_t ev0 = nullptr, ev1 = nullptr;
       if (cudaEventCreate(&ev0) == cudaSuccess && cudaEventCreate(&ev1) == cudaSuccess) {
         run_1t_compact();
@@ -1981,7 +1984,7 @@ inline bool launch_nvfp4_w4a4_gemm_sm120(
       if (ev0) (void)cudaEventDestroy(ev0);
       if (ev1) (void)cudaEventDestroy(ev1);
     }
-    const bool run_large = (large_1t_ready == 1) &&
+    const bool run_large = (large_1t_ready[r_slot] == 1) &&
                            (plan.can_autotune && cached_choice != 0 ? (cached_choice == 1) : plan.use_large);
     if (run_large) run_1t_large();
     else run_1t_compact();

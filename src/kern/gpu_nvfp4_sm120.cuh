@@ -790,6 +790,7 @@ __global__ void __launch_bounds__(256, 4) k_mxfp4_gemv_sm120(
 #pragma unroll
         for (int mask = 16; mask > 0; mask >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, mask);
         if (lane == 0) {
+          v *= out_segs.scale_at(row);
           float* dst = out_segs.ptr(m0 + r, row);
           *dst = accumulate ? (*dst + v) : v;
         }
@@ -859,6 +860,7 @@ __global__ void __launch_bounds__(256, 4) k_mxfp8_gemv_sm120(
 #pragma unroll
         for (int mask = 16; mask > 0; mask >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, mask);
         if (lane == 0) {
+          v *= out_segs.scale_at(row);
           float* dst = out_segs.ptr(m0 + r, row);
           *dst = accumulate ? (*dst + v) : v;
         }

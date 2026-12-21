@@ -311,6 +311,8 @@ int run_gpu_kcheck(int device) {
     auto synth = ref::make_synthetic_gemma4_fitq(/*n_layer=*/4, /*n_embd=*/512, /*n_ff=*/1536, /*n_vocab=*/256,
                                                  /*fitq_type=*/62, /*swa_window=*/8, /*use_gpu_encoder=*/true);
     plan::SplitPlan forced_plan{};
+    forced_plan.attn_layers_in_vram = synth.spec.n_layer;
+    forced_plan.pinned_head_vram_bytes = synth.spec.bytes_head + synth.spec.bytes_norms;
     forced_plan.layers.resize(4);
     for (int l = 0; l < 4; ++l) {
       forced_plan.layers[l].layer_idx = l;
@@ -425,6 +427,8 @@ int run_gpu_kcheck(int device) {
     auto muse = ref::make_synthetic_muse_glimmer_fitq(/*n_layer=*/4, /*n_embd=*/512, /*n_ff=*/1536, /*n_vocab=*/256,
                                                       /*fitq_type=*/61, /*swa_window=*/8, /*use_gpu_encoder=*/true);
     plan::SplitPlan v100_plan{};
+    v100_plan.attn_layers_in_vram = muse.spec.n_layer;
+    v100_plan.pinned_head_vram_bytes = muse.spec.bytes_head + muse.spec.bytes_norms;
     v100_plan.layers.resize(4);
     for (int l = 0; l < 4; ++l) {
       v100_plan.layers[l].layer_idx = l;
@@ -685,6 +689,8 @@ int run_gpu_kcheck(int device) {
     auto muse_vtq = ref::make_synthetic_muse_glimmer_fitq(/*n_layer=*/4, /*n_embd=*/512, /*n_ff=*/1536, /*n_vocab=*/256,
                                                           /*fitq_type=*/68, /*swa_window=*/8, /*use_gpu_encoder=*/true);
     plan::SplitPlan vtq_plan{};
+    vtq_plan.attn_layers_in_vram = muse_vtq.spec.n_layer;
+    vtq_plan.pinned_head_vram_bytes = muse_vtq.spec.bytes_head + muse_vtq.spec.bytes_norms;
     vtq_plan.layers.resize(4);
     for (int l = 0; l < 4; ++l) {
       vtq_plan.layers[l].layer_idx = l;
@@ -1136,20 +1142,28 @@ int run_gpu_kcheck(int device) {
       const int32_t b_ref_last = static_cast<int32_t>(std::max_element(b_ref_l.begin(), b_ref_l.end()) - b_ref_l.begin());
       const double b_pf_kl = kl_divergence_logits(b_ref_l.data(), b_pf_l.data(), 256);
 
-      bw_eng.reset_kv();
+      // For strict M=1 vs B=16 SpecTree bit-invariance, VTQ's fast M=1 HFMA2 (`M1-f16dot`, cos=0.9999999) can differ by
+      // ~1e-5 from M=16 m8n8k4 Tensor Core on near-tied random synthetic logits; mirror Suite 2 by verifying VTQ SpecTree
+      // bit-invariance under exact FP32 accumulation while keeping Pure NVFP4 in full fast W4A16 mode.
+      engine::EngineConfig bsc_cfg = bcfg;
+      if (vx::quant::vtq::is_vtq(static_cast<int>(mc.ffn_t))) {
+        bsc_cfg.exact_fp32_fitq = true;
+      }
+      engine::HybridDenseEngine bw_spec_eng(muse_bw, bw_plan, bsc_cfg);
       std::vector<int32_t> bw_ar;
-      int32_t bc = bw_eng.prefill(b_toks, nullptr);
+      int32_t bc = bw_spec_eng.prefill(b_toks, nullptr);
       bw_ar.push_back(bc);
       while (bw_ar.size() < 16) {
-        bc = bw_eng.decode_one(bc, nullptr);
+        bc = bw_spec_eng.decode_one(bc, nullptr);
         bw_ar.push_back(bc);
       }
-      engine::HybridDenseEngine bw_drafter(muse_bw, bw_plan, bcfg);
+      bw_spec_eng.reset_kv();
+      engine::HybridDenseEngine bw_drafter(muse_bw, bw_plan, bsc_cfg);
       spec::SpecConfig bscfg;
       bscfg.window_size = 16;
       bscfg.draft_chain_len = 7;
       bscfg.temperature = 0.0f;
-      const auto bspec_res = spec::generate_speculative(bw_eng, &bw_drafter, b_toks, 16, -1, bscfg);
+      const auto bspec_res = spec::generate_speculative(bw_spec_eng, &bw_drafter, b_toks, 16, -1, bscfg);
       int b_spec_mm = 0;
       for (size_t i = 0; i < bw_ar.size(); ++i) {
         if (i >= bspec_res.tokens.size() || bw_ar[i] != bspec_res.tokens[i]) ++b_spec_mm;
