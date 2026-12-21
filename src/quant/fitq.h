@@ -22,6 +22,7 @@
 #include <cstring>
 
 #if defined(__CUDACC__)
+#include <cuda_fp16.h>
 #define VX_FITQ_HD __host__ __device__
 #define VX_FITQ_FI __forceinline__
 #else

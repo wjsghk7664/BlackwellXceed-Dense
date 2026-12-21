@@ -714,12 +714,21 @@ void test_vision_preprocessing_and_geometry() {
   std::printf(" [PASS] Vision Image Preprocessing, Lanczos-3, Non-Square Window/RoPE Geometry & Sentinel Safety\n");
 }
 
-uint64_t estimate_dflash2_vtq_t3_vram_bytes(int ctx) {
-  // Matches DFlashDrafter::estimate_dflash_vram_bytes():
-  // 1,374 MiB fixed (1,270 MiB VTQ_T3 weights + 32.5 MiB tap + 71.5 MiB scratch) + 20 MiB/1K FP16 KV (5 layers, kv_dim=1024).
-  const uint64_t fixed_b = 1374ull * 1024 * 1024;
-  const uint64_t kv_b = 5ull * static_cast<uint64_t>(ctx + 16 + 8) * 2ull * 1024ull * 2ull;
-  return fixed_b + kv_b;
+uint64_t estimate_dflash2_vtq_t3_vram_bytes() {
+  // Exact DFlashDrafter::estimate_dflash_vram_bytes() for `muse_glimmer_1_5_30b_dflash2_vtq_t3.gguf`:
+  // All 5 layers are `sliding_attention` (W=2048 -> cap=2600 fixed, 0 MiB/1K growth even at 256K!):
+  // 1,271 MiB weights + 50.78 MiB 5L SWA FP16 KV + 32.5 MiB tap + 104.1 MiB scratch/unpack = ~1,459 MiB FIXED.
+  const uint64_t weights_tap_scratch = 1408ull * 1024 * 1024;
+  const uint64_t swa_kv_5l = 5ull * static_cast<uint64_t>(2048 + 512 + 32 + 8) * 2ull * 1024ull * 2ull;
+  return weights_tap_scratch + swa_kv_5l;
+}
+
+uint64_t estimate_dflash2_nvfp4_vram_bytes() {
+  // Exact DFlashDrafter::estimate_dflash_vram_bytes() for `muse_glimmer_1_5_30b_dflash2_nvfp4.gguf`:
+  // 1,691 MiB weights + 50.78 MiB 5L SWA FP16 KV + 32.5 MiB tap + 104.1 MiB scratch/unpack = ~1,879 MiB FIXED.
+  const uint64_t weights_tap_scratch = 1828ull * 1024 * 1024;
+  const uint64_t swa_kv_5l = 5ull * static_cast<uint64_t>(2048 + 512 + 32 + 8) * 2ull * 1024ull * 2ull;
+  return weights_tap_scratch + swa_kv_5l;
 }
 
 void test_blackwell_nvfp4_mxfp_and_planner() {
@@ -848,18 +857,35 @@ void test_blackwell_nvfp4_mxfp_and_planner() {
     AXD_EXPECT(sp12df_win160.host_pinned_dma_bytes == 0 && sp12df_win160.host_avx2_ram_bytes == 0,
                "Win12G-DFlash Pure AR 160K INT8 KV fits 100% Full-VRAM under RTX 5070 12GB WDDM");
 
-    // Verify DFlash-2 VTQ_T3 active context limits using shared estimate_dflash2_vtq_t3_vram_bytes() math:
-    axd::plan::PlanOptions df20;
-    df20.max_context = 20480;
-    df20.spec_window_m = 16;
-    df20.drafter_vram_bytes = estimate_dflash2_vtq_t3_vram_bytes(df20.max_context);
-    const auto sp12df_lin20 = axd::plan::build_split_plan(win12df_spec, hw_5070_lin, df20);
-    AXD_EXPECT(sp12df_lin20.host_pinned_dma_bytes == 0 && sp12df_lin20.host_avx2_ram_bytes == 0,
-               "Win12G-DFlash + DFlash-2 VTQ_T3 20K fits 100% Full-VRAM on RTX 5070 12GB Linux");
+    // Verify DFlash-2 VTQ_T3 active context limits using exact 5L SWA (cap=2600, 50.78 MiB fixed!) math:
+    axd::plan::PlanOptions df64;
+    df64.max_context = 65536;  // 64K!
+    df64.spec_window_m = 16;
+    df64.drafter_vram_bytes = estimate_dflash2_vtq_t3_vram_bytes();
+    const auto sp12df_lin64 = axd::plan::build_split_plan(win12df_spec, hw_5070_lin, df64);
+    AXD_EXPECT(sp12df_lin64.host_pinned_dma_bytes == 0 && sp12df_lin64.host_avx2_ram_bytes == 0,
+               "Win12G-DFlash + DFlash-2 VTQ_T3 (5L SWA fixed) 64K fits 100% Full-VRAM on RTX 5070 12GB Linux");
 
-    const auto sp16_win20 = axd::plan::build_split_plan(win16_spec, hw_5060ti_win, df20);
-    AXD_EXPECT(sp16_win20.host_pinned_dma_bytes == 0 && sp16_win20.host_avx2_ram_bytes == 0,
-               "Win16G + DFlash-2 VTQ_T3 20K fits 100% Full-VRAM under RTX 5060 Ti 16GB WDDM");
+    axd::plan::PlanOptions df100 = df64;
+    df100.max_context = 102400;  // 100K!
+    const auto sp16_win100 = axd::plan::build_split_plan(win16_spec, hw_5060ti_win, df100);
+    AXD_EXPECT(sp16_win100.host_pinned_dma_bytes == 0 && sp16_win100.host_avx2_ram_bytes == 0,
+               "Win16G + DFlash-2 VTQ_T3 (5L SWA fixed) 100K fits 100% Full-VRAM under RTX 5060 Ti 16GB WDDM");
+
+    axd::plan::PlanOptions df208 = df64;
+    df208.max_context = 212992;  // 208K!
+    const auto hw_5080_lin = axd::plan::make_preset_card("rtx5080-16g");
+    const auto sp16_lin208 = axd::plan::build_split_plan(win16_spec, hw_5080_lin, df208);
+    AXD_EXPECT(sp16_lin208.host_pinned_dma_bytes == 0 && sp16_lin208.host_avx2_ram_bytes == 0,
+               "Win16G + DFlash-2 VTQ_T3 (5L SWA fixed) 208K fits 100% Full-VRAM on RTX 5080 16GB Linux");
+
+    axd::plan::PlanOptions df40_nv = df64;
+    df40_nv.max_context = 40960;  // 40K!
+    df40_nv.drafter_vram_bytes = estimate_dflash2_nvfp4_vram_bytes();
+    const auto hw_5080_win = axd::plan::make_preset_card("rtx5080-16g-win");
+    const auto sp16_win40_nv = axd::plan::build_split_plan(win16_spec, hw_5080_win, df40_nv);
+    AXD_EXPECT(sp16_win40_nv.host_pinned_dma_bytes == 0 && sp16_win40_nv.host_avx2_ram_bytes == 0,
+               "Win16G + DFlash-2 NVFP4 (5L SWA fixed) 40K fits 100% Full-VRAM under RTX 5080 16GB WDDM");
   }
 
   std::printf(" [PASS] Blackwell NVFP4/MXFP4/MXFP8 (SQNR=%.2f dB), NVFP4-SP Pack & Win12G/16G/32G WDDM Planner\n", sqnr_db);
@@ -936,22 +962,30 @@ void test_v011_planner_wddm_and_presets() {
              "rtx5090-32g-win preset exists");
 
   axd::plan::PlanOptions po;
-  po.max_context = 28672;  // 28K context with full DFlash-2 VTQ_T3 reserve (1,374 MiB + 560 MiB 5L FP16 KV = 1,934 MiB)
+  po.max_context = 98304;  // 96K context with full DFlash-2 VTQ_T3 reserve (1,459 MiB FIXED 5L SWA!)
   po.spec_window_m = 16;
-  po.drafter_vram_bytes = estimate_dflash2_vtq_t3_vram_bytes(po.max_context);
+  po.drafter_vram_bytes = estimate_dflash2_vtq_t3_vram_bytes();
   const auto sp5080 = axd::plan::build_split_plan(win16_spec, hw_5080_win, po);
   AXD_EXPECT(sp5080.usable_vram_budget == hw_5080_win.vram_free_bytes - po.wddm_margin_bytes,
              "WDDM usable_vram_budget applies a single margin deduction (no double-deduction)");
   AXD_EXPECT(sp5080.ffn_vram_ratio == 1.0 && sp5080.host_pinned_dma_bytes == 0 && sp5080.host_avx2_ram_bytes == 0,
-             "RTX 5080 16GB Win WDDM + Win16G + FULL DFlash-2 VTQ_T3 + 28K KV stays 100% Full-VRAM!");
+             "RTX 5080 16GB Win WDDM + Win16G + FULL DFlash-2 VTQ_T3 (5L SWA) + 96K KV stays 100% Full-VRAM!");
 
-  // On Linux 16GB (`rtx5080-16g`), 32K context + FULL DFlash-2 VTQ_T3 (2,015 MiB) stays 100% Full-VRAM!
-  axd::plan::PlanOptions po32 = po;
-  po32.max_context = 32768;
-  po32.drafter_vram_bytes = estimate_dflash2_vtq_t3_vram_bytes(po32.max_context);
-  const auto sp5080_lin = axd::plan::build_split_plan(win16_spec, axd::plan::make_preset_card("rtx5080-16g"), po32);
+  // Even DFlash-2 NVFP4 (1,879 MiB fixed 5L SWA) fits 32K+ Full-VRAM under Windows 16GB WDDM!
+  axd::plan::PlanOptions po_nv = po;
+  po_nv.max_context = 32768;
+  po_nv.drafter_vram_bytes = estimate_dflash2_nvfp4_vram_bytes();
+  const auto sp5080_nv = axd::plan::build_split_plan(win16_spec, hw_5080_win, po_nv);
+  AXD_EXPECT(sp5080_nv.ffn_vram_ratio == 1.0 && sp5080_nv.host_pinned_dma_bytes == 0 && sp5080_nv.host_avx2_ram_bytes == 0,
+             "RTX 5080 16GB Win WDDM + Win16G + FULL DFlash-2 NVFP4 (5L SWA) + 32K KV stays 100% Full-VRAM!");
+
+  // On Linux 16GB (`rtx5080-16g`), 200K context + FULL DFlash-2 VTQ_T3 stays 100% Full-VRAM!
+  axd::plan::PlanOptions po200 = po;
+  po200.max_context = 204800;
+  po200.drafter_vram_bytes = estimate_dflash2_vtq_t3_vram_bytes();
+  const auto sp5080_lin = axd::plan::build_split_plan(win16_spec, axd::plan::make_preset_card("rtx5080-16g"), po200);
   AXD_EXPECT(sp5080_lin.ffn_vram_ratio == 1.0 && sp5080_lin.host_pinned_dma_bytes == 0 && sp5080_lin.host_avx2_ram_bytes == 0,
-             "RTX 5080 16GB Linux + Win16G + FULL DFlash-2 VTQ_T3 (2,015 MiB) + 32K KV stays 100% Full-VRAM!");
+             "RTX 5080 16GB Linux + Win16G + FULL DFlash-2 VTQ_T3 (5L SWA) + 200K KV stays 100% Full-VRAM!");
 
   // Verify Linux 16GB Pure NVFP4 AR 116K limit documented in README (`14.96 / 14.98 GiB`)
   const auto nv_pure_spec = axd::model::make_preset_spec(

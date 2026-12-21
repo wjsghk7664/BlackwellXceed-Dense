@@ -4,8 +4,10 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -594,6 +596,22 @@ struct HybridDenseEngine::Impl {
 
     // Compute exact incremental VRAM for promoting `max_batch` above `kPrefillChunkSize` (512):
     // accounts for activations, SWA ring growth across all sliding layers, DFlash tap buffer, and unpack scratch!
+    // Optional explicit ceiling `BXD_MAX_BATCH` (256..4096, rounded to multiple of 64) lets users cap prefill activation
+    // VRAM on extreme 256K-512K contexts or multi-engine GPU co-residency.
+    int env_max_batch_cap = 0;
+    const char* mb_env = std::getenv("BXD_MAX_BATCH");
+    if (!mb_env || !*mb_env) mb_env = std::getenv("VXD_MAX_BATCH");
+    if (mb_env && *mb_env) {
+      char* endp = nullptr;
+      const long parsed = std::strtol(mb_env, &endp, 10);
+      if (endp != mb_env && (*endp == '\0' || std::isspace(static_cast<unsigned char>(*endp))) && parsed > 0) {
+        const int clamped = static_cast<int>(std::clamp<long>(parsed, 256l, 4096l));
+        env_max_batch_cap = std::max(256, (clamped / 64) * 64);
+        if (env_max_batch_cap < max_batch) {
+          max_batch = env_max_batch_cap;
+        }
+      }
+    }
     const uint64_t plan_reserved = plan.drafter_vram_bytes + plan.opts.vision_vram_bytes;
     const uint64_t extra_reserved = (cfg.reserved_vram_after_engine > plan_reserved)
                                         ? (cfg.reserved_vram_after_engine - plan_reserved)
@@ -602,7 +620,9 @@ struct HybridDenseEngine::Impl {
                                    ? (plan.usable_vram_budget - plan.total_vram_used_bytes)
                                    : 0ull;
     const uint64_t spare_vram = (raw_spare > extra_reserved) ? (raw_spare - extra_reserved) : 0ull;
-    if (plan.host_pinned_dma_bytes == 0 && plan.host_avx2_ram_bytes == 0 && spare_vram > (384ull << 20)) {
+    const int promo_cap = (env_max_batch_cap > 0) ? env_max_batch_cap : 4096;
+    if (promo_cap > kPrefillChunkSize &&
+        plan.host_pinned_dma_bytes == 0 && plan.host_avx2_ram_bytes == 0 && spare_vram > (384ull << 20)) {
       int est_max_q = 0, est_max_kv = 0, est_max_ff = 0;
       bool est_attn_gate = false;
       bool est_any_fitq = vx::quant::fitq::is_fitq(static_cast<int>(rw.output_head.type));
@@ -644,8 +664,14 @@ struct HybridDenseEngine::Impl {
           (!est_any_fitq && !est_any_vtq)
               ? std::max<uint64_t>(kern::nvfp4_w4a4::required_act_scratch_bytes(kPrefillChunkSize, est_max_k, true), 32ull << 20)
               : std::min<uint64_t>(static_cast<uint64_t>(est_max_ff) * spec.n_embd * sizeof(__half), 160ull << 20);
-      for (const int cand_mb : {4096, 2048, 1024}) {
-        if (cand_mb <= kPrefillChunkSize) continue;
+      std::vector<int> cands = {4096, 2048, 1024};
+      if (env_max_batch_cap > kPrefillChunkSize &&
+          std::find(cands.begin(), cands.end(), env_max_batch_cap) == cands.end()) {
+        cands.push_back(env_max_batch_cap);
+        std::sort(cands.begin(), cands.end(), std::greater<int>());
+      }
+      for (const int cand_mb : cands) {
+        if (cand_mb <= kPrefillChunkSize || cand_mb > promo_cap) continue;
         const uint64_t delta_tok = static_cast<uint64_t>(cand_mb - kPrefillChunkSize);
         const uint64_t cand_scratch_b =
             (!est_any_fitq && !est_any_vtq)

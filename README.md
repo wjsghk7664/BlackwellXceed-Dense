@@ -44,17 +44,17 @@ Consumer 12 GB / 16 GB **`NVFP4+VTQ`** bundles are pre-converted on HuggingFace 
 
 `bxd` keeps `embed_tokens` (`0.70 GiB`) in Host RAM (`O(1)` lookup, `0.00 GiB` VRAM) and quantizes the target 30B KV cache (`39` SWA `win=2048` + `13` Global layers) to symmetric **`INT8`**:
 - **Target 30B INT8 KV Cache**: `50.8 MiB` fixed SWA (`2048` + prefill/spec ring) + **`6.70 MiB / 1K tokens`** (`4K = 78 MiB`, `32K = 266 MiB`, `64K = 480 MiB`, `128K = 0.89 GiB`, `256K = 1.75 GiB`).
-- **Target 30B (INT8 KV) + `DFlash-2` 5L (FP16 KV)**: `50.8 MiB` fixed + **`26.70 MiB / 1K tokens`** (`4K = 158 MiB`, `16K = 478 MiB`, `32K = 0.88 GiB`, `64K = 1.72 GiB`, `256K = 6.72 GiB`).
+- **`DFlash-2` 5-Layer Drafter (100% SWA, FIXED KV — `0.00 MiB / 1K` growth)**: All 5 drafter layers use Sliding-Window Attention (`sliding_window = 2048`, ring `cap = 2600` = **`50.8 MiB` fixed FP16 KV** even at `256K`). Total fixed drafter footprint (weights + SWA KV + tap + scratch): **`1.42 GiB`** (`DFlash-2 VTQ_T3`) or **`1.83 GiB`** (`DFlash-2 NVFP4`). Combined KV growth remains **`6.70 MiB / 1K tokens`**.
 
-*All Full-VRAM (`0%` offload) context limits below are verified against `bxd plan` preset budgets (`rtx5090-32g`: `30.41 GiB`; `rtx5060ti-16g-win` / `rtx5080-16g-win`: `14.22 GiB` WDDM / `rtx5060ti-16g` / `rtx5080-16g` Linux `14.98 GiB`; `rtx5070-12g-win`: `10.46 GiB` WDDM / `rtx5070-12g` Linux `11.08 GiB`).*
+*All Full-VRAM (`0%` offload) context limits below are verified against `bxd plan` preset budgets (`rtx5090-32g`: `30.41 GiB`; `rtx5060ti-16g-win` / `rtx5080-16g-win`: `14.22 GiB` WDDM / `rtx5060ti-16g` / `rtx5080-16g` Linux `14.98 GiB`; `rtx5070-12g-win`: `10.46 GiB` WDDM / `rtx5070-12g` Linux `11.08 GiB`). For extreme `256K–512K` contexts or multi-engine co-residency, set `BXD_MAX_BATCH=1024` (or `512`) to cap prefill activation workspace.*
 
 | GPU / Preset | Base VRAM (`ctx=4K`) | Max Full-VRAM Context (`+ DFlash-2`) | Max Full-VRAM Context (`Pure AR`, no DFlash-2) |
 |---|---:|---:|---:|
 | **RTX 5090 32GB** — Pure `NVFP4` (`4.50 bpw`) | **`16.05 GiB`** *(+DF2)* / `14.23 GiB` *(AR)* | **`256K`** *(Full Native + 50L Vision `1.61 GiB` co-resident!)* | **`256K`** *(15.88 / 30.41 GiB)* |
-| **16 GB GPU** — `Win16G` (`NVFP4+VTQ`, `3.85 bpw`) | **`13.94 GiB`** *(+DF2 NVFP4)* / `12.11 GiB` *(AR)* | **`12K`** Win (`14.13 / 14.22G` w/ DF2 `NVFP4`) · **`28K`** Win (`14.16 / 14.22G` w/ DF2 `VTQ_T3`) · **`44K`** Linux (`14.97 / 14.98G` w/ DF2 `NVFP4`) | **`256K`** *(13.76 / 14.22 GiB — fits Win 16GB WDDM!)* |
+| **16 GB GPU** — `Win16G` (`NVFP4+VTQ`, `3.85 bpw`) | **`13.53 GiB`** *(+DF2 `VTQ_T3`)* · **`13.94 GiB`** *(+DF2 `NVFP4`)* · `12.11 GiB` *(AR)* | **`100K`** Win (`14.17 / 14.22G` w/ DF2 `VTQ_T3`) · **`40K`** Win (`14.18 / 14.22G` w/ DF2 `NVFP4`) · **`208K`** Linux (`14.87 / 14.98G` w/ DF2 `VTQ_T3`) · **`148K`** Linux (`14.89 / 14.98G` w/ DF2 `NVFP4`) | **`256K`** *(13.76 / 14.22 GiB — fits Win 16GB WDDM!)* |
 | **16 GB GPU (Linux)** — Pure `NVFP4` (`4.50 bpw`) | `14.23 GiB` *(AR)* | *(Use `Win16G` for Full-VRAM DFlash-2)* | **`116K`** *(14.96 / 14.98 GiB)* |
 | **12 GB GPU** — `Win12G` High-Q (`3.22 bpw`, `VTQ_T3`+`T3P5`) | **`10.06 GiB`** *(AR)* | *(Use `Win12G-DFlash` for DFlash-2)* | **`64K`** *(Win WDDM `10.45 / 10.46G`)* / **`128K`** *(Linux `10.87 / 11.08G`)* |
-| **12 GB GPU** — `Win12G-DFlash` (`2.94 bpw`, `VTQ_T3`/`T2P5`+`T3P5`) | `9.15 GiB` *(AR)* / **`10.57 GiB`** *(+DF2 `VTQ_T3`)* | **`20K`** *(Linux `10.99 / 11.08G` Full-VRAM)* · *(Win 12GB WDDM: auto PCIe DMA stream ~2–4%)* | **`192K`** *(Win WDDM `10.39 / 10.46G`)* / **`256K`** *(Linux `10.80 / 11.08G`)* |
+| **12 GB GPU** — `Win12G-DFlash` (`2.94 bpw`, `VTQ_T3`/`T2P5`+`T3P5`) | `9.15 GiB` *(AR)* / **`10.57 GiB`** *(+DF2 `VTQ_T3`)* | **`64K`** *(Linux `10.97 / 11.08G` Full-VRAM w/ DF2 `VTQ_T3`)* · *(Win 12GB WDDM: auto PCIe DMA stream ~2–4%)* | **`192K`** *(Win WDDM `10.39 / 10.46G`)* / **`256K`** *(Linux `10.80 / 11.08G`)* |
 
 ---
 
@@ -235,6 +235,7 @@ BXD_W4A4_MODE=2 "$BXD" run --model ./out/muse_glimmer_1_5_30b_blackwell_nvfp4.gg
 | `BXD_W4A4_TILE` | `auto` *(default)* / `compact` / `large` | Overrides live per-SKU W4A4 tile autotuner (`compact` 2-CTA/SM vs `large` 3-stage ring) |
 | `BXD_W4A4_GM` | positive int *(default: auto)* | Overrides L2-adaptive 2D CTA swizzle group size (`group_m`) |
 | `BXD_W4A4_VERBOSE` | `1` | Prints live per-SKU W4A4 autotuner timing measurements on first prefill |
+| `BXD_MAX_BATCH` | `256`–`4096` *(default: auto)* | Caps prefill activation batch size (rounded to multiple of 64) to save VRAM on `256K–512K` contexts or multi-engine GPU co-residency |
 
 ---
 
