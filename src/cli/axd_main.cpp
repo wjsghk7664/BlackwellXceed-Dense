@@ -115,13 +115,19 @@ LoadedPrompt load_prompt_case(const std::string& path) {
 
   const auto root = axd::server::JsonValue::parse(raw);
   if (!root.is_object()) vx::fail("Prompt JSON '{}' root must be an object", path);
-  const auto* pval = root.find("p");
-  if (!pval || !pval->is_string()) pval = root.find("prompt");
+  const axd::server::JsonValue* item = &root;
+  if (const auto* items = root.find("items"); items && items->is_array() && !items->arr.empty() && items->arr[0].is_object()) {
+    item = &items->arr[0];
+  }
+  const auto* pval = item->find("p");
+  if (!pval || !pval->is_string()) pval = item->find("prompt");
   if (!pval || !pval->is_string()) vx::fail("Prompt JSON '{}' has no string \"p\" field", path);
   lp.text = pval->str;
 
-  if (const auto* js = root.find("json_schema"); js && js->is_object()) {
+  if (const auto* js = item->find("json_schema"); js && js->is_object()) {
     lp.json_schema = js->dump();
+  } else if (const auto* js_root = root.find("json_schema"); js_root && js_root->is_object()) {
+    lp.json_schema = js_root->dump();
   }
   return lp;
 }
@@ -161,7 +167,7 @@ axd::plan::SplitPlan build_companion_drafter_plan(const axd::model::DenseModelSp
 
 void print_usage() {
   std::printf(
-      "BlackwellXceed-Dense (`bxd` v0.2.0) - Blackwell sm_120a (RTX 50xx/PRO 6000) & sm_121a (DGX Spark GB10) Universal Dense LLM Engine\n"
+      "BlackwellXceed-Dense (`bxd` v0.3.0) - Blackwell sm_120a (RTX 50xx/PRO 6000) & sm_121a (DGX Spark GB10) Universal Dense LLM Engine\n"
       "\n"
       "Commands:\n"
       "  bxd probe\n"
@@ -170,26 +176,26 @@ void print_usage() {
       "           [--card live|rtx5070-12g-win|rtx5060ti-16g-win|rtx5080-16g-win|rtx5080-16g|rtx5090-32g-win|rtx5090-32g|dgx-spark-128g|all-blackwell]\n"
       "           [--attn-type NVFP4] [--ffn-type VTQ_T3P5] [--global-ffn-type NVFP4] [--head-type NVFP4]\n"
       "           [--ctx 32768] [--spec-m 16] [--drafter-mib 1270] [--vram-margin-mb 640] [--geglu-skip 0.0] [--kv-q8|--kv-f16]\n"
-      "      Compute exact Windows WDDM / Linux Full-VRAM or 3-Way Hybrid + DFlash-2 split & roofline tok/s.\n"
+      "      Compute exact Windows WDDM / Linux Full-VRAM or 3-Way Hybrid + DFlash split & roofline tok/s.\n"
       "  bxd kcheck [--device 0]\n"
-      "      Run Blackwell sm_120a NVFP4-SP / MXFP4 / MXFP8 / VTQ m16n8k16 / Mixed Muse-Glimmer & B=16 SpecTree checks.\n"
+      "      Run Blackwell sm_120a NVFP4-SP / MXFP4 / MXFP8 / VTQ m16n8k16 / Gemma 4 d256+d512 / Mixed Muse-Glimmer & B=16 SpecTree checks.\n"
       "  bxd vision-check --mmproj <vision.gguf> --image <img.png> [--device 0]\n"
-      "                   [--vision-mode auto|vram|hybrid|stream] [--dump-f32 <out.bin>]\n"
-      "      Encode an image with the 50L QAT MXFP8/NVFP4/VTQ Vision Encoder, inspect VRAM/RAM placement, or dump FP32 features.\n"
+      "                   [--vision-mode auto|vram|hybrid|stream] [--vision-tokens 280] [--dump-f32 <out.bin>]\n"
+      "      Encode an image with the Gemma 4 27L or Muse-Glimmer 50L Vision Encoder, inspect VRAM/RAM placement, or dump FP32 features.\n"
       "  bxd speedbench [--preset muse-glimmer-30b] [--ffn-type VTQ_T3P5] [--steps 16] [--device 0]\n"
       "      Live physical full-footprint throughput benchmark on hardware.\n"
       "  bxd quantize <input.gguf> <output.gguf> [--attn-type VTQ_T4] [--ffn-type VTQ_T3P5]\n"
       "               [--global-ffn-type VTQ_T3P5] [--head-type VTQ_T4] [--device 0]\n"
       "      Native GPU-accelerated FITQ/VTQ mixed-tier GGUF converter.\n"
-      "  bxd run --model <file.gguf> [--drafter <dflash2.gguf|suffix|none>]\n"
-      "          [--mmproj <vision.gguf>] [--vision-mode auto|vram|hybrid|stream] [--image <img.png>]\n"
+      "  bxd run --model <file.gguf> [--drafter <dflash.gguf|suffix|none>]\n"
+      "          [--mmproj <vision.gguf>] [--vision-mode auto|vram|hybrid|stream] [--vision-tokens 280] [--image <img.png>]\n"
       "          [--prompt \"...\" | --prompt-file <sparkdash.json>] [--chat|--no-chat]\n"
       "          [--reasoning-effort auto|low|medium|high|xhigh|none] [--max-tokens 128] [--ctx 8192]\n"
       "          [--temp 0.0] [--spec-m 16] [--vram-margin-mb 640] [--reps 1] [--cooldown-temp 0] [--cooldown-sec 0]\n"
       "          [--relax 0.0] [--relax-prose 0.0] [--no-relax] [--kv-q8|--kv-f16] [--device 0]\n"
-      "      Run end-to-end Full-VRAM / 3-Way Hybrid + DFlash-2 + Vision inference / sparkDash benchmark.\n"
-      "  bxd serve --model <file.gguf> [--drafter <dflash2.gguf|suffix|none>]\n"
-      "            [--mmproj <vision.gguf>] [--vision-mode auto|vram|hybrid|stream] [--allow-local-images]\n"
+      "      Run end-to-end Full-VRAM / 3-Way Hybrid + DFlash + Vision inference / sparkDash benchmark.\n"
+      "  bxd serve --model <file.gguf> [--drafter <dflash.gguf|suffix|none>]\n"
+      "            [--mmproj <vision.gguf>] [--vision-mode auto|vram|hybrid|stream] [--vision-tokens 280] [--allow-local-images]\n"
       "            [--host 127.0.0.1] [--port 8080] [--ctx 8192] [--spec-m 16] [--vram-margin-mb 640]\n"
       "            [--relax 0.0] [--relax-prose 0.0] [--no-relax] [--kv-q8|--kv-f16]\n"
       "            [--model-id <name>] [--api-key <token>] [--geglu-skip 0.0] [--device 0]\n"
@@ -915,6 +921,7 @@ int cmd_vision_check(int argc, char** argv) {
   int reps = 1;
   axd::vision::VisionOffloadMode vmode = axd::vision::VisionOffloadMode::Auto;
   int explicit_vram_layers = -1;
+  int vision_tokens = 0;
 
   for (int i = 2; i < argc; ++i) {
     const std::string_view a = argv[i];
@@ -929,6 +936,7 @@ int cmd_vision_check(int argc, char** argv) {
     else if (a == "--reps") reps = std::max(1, std::stoi(std::string(next())));
     else if (a == "--vision-mode") vmode = axd::vision::parse_vision_offload_mode(next());
     else if (a == "--vision-vram-layers") explicit_vram_layers = std::stoi(std::string(next()));
+    else if (a == "--vision-tokens") vision_tokens = std::stoi(std::string(next()));
     else vx::fail("bxd vision-check: unknown argument '{}'", a);
   }
   if (mmproj_path.empty()) vx::fail("bxd vision-check: --mmproj <vision.gguf> is required");
@@ -940,6 +948,7 @@ int cmd_vision_check(int argc, char** argv) {
   vcfg.device = device;
   vcfg.offload_mode = vmode;
   vcfg.explicit_vram_layers = explicit_vram_layers;
+  vcfg.max_soft_tokens = vision_tokens;
   axd::vision::VisionEncoder venc(vmf, vcfg);
   const auto tl1 = std::chrono::steady_clock::now();
   std::printf("%s (loaded in %.2f s)\n", venc.format_summary().c_str(),
@@ -995,6 +1004,7 @@ int cmd_run(int argc, char** argv) {
   std::string mmproj_path;
   axd::vision::VisionOffloadMode vision_mode = axd::vision::VisionOffloadMode::Auto;
   int vision_vram_layers = -1;
+  int vision_tokens = 0;
   std::vector<std::string> image_paths;
   std::string prompt_text = "Write a fast binary search function in C++:";
   std::vector<std::string> prompt_files;
@@ -1005,6 +1015,7 @@ int cmd_run(int argc, char** argv) {
   int device = 0;
   int threads = 0;
   int spec_m = 16;
+  bool explicit_spec_m = false;
   int reps = 1;
   int cooldown_temp = 0;
   int cooldown_sec = 0;
@@ -1034,6 +1045,7 @@ int cmd_run(int argc, char** argv) {
     else if (a == "--mmproj") mmproj_path = std::string(next());
     else if (a == "--vision-mode") vision_mode = axd::vision::parse_vision_offload_mode(next());
     else if (a == "--vision-vram-layers") vision_vram_layers = std::stoi(std::string(next()));
+    else if (a == "--vision-tokens") vision_tokens = std::stoi(std::string(next()));
     else if (a == "--image") image_paths.push_back(std::string(next()));
     else if (a == "--prompt") prompt_text = std::string(next());
     else if (a == "--prompt-file") prompt_files.push_back(std::string(next()));
@@ -1042,7 +1054,7 @@ int cmd_run(int argc, char** argv) {
     else if (a == "--device") device = std::stoi(std::string(next()));
     else if (a == "--threads") threads = std::stoi(std::string(next()));
     else if (a == "--prefill-only") prefill_only_lens.push_back(std::stoi(std::string(next())));
-    else if (a == "--spec-m") spec_m = std::stoi(std::string(next()));
+    else if (a == "--spec-m") { spec_m = std::stoi(std::string(next())); explicit_spec_m = true; }
     else if (a == "--vram-margin-mb") vram_margin_bytes = static_cast<uint64_t>(std::stoull(std::string(next()))) * 1024ull * 1024ull;
     else if (a == "--reps") reps = std::max(1, std::stoi(std::string(next())));
     else if (a == "--cooldown-temp") cooldown_temp = std::max(0, std::stoi(std::string(next())));
@@ -1092,6 +1104,12 @@ int cmd_run(int argc, char** argv) {
   auto pr = vx::probe::probe_host(po);
   vx::probe::probe_gpus(pr, po);
   const auto hw = axd::plan::envelope_from_probe(pr, device);
+  // Auto-promote default speculative tree window to `M = 32` (`NP = 4` single weight read!) on Unified-Memory
+  // / bandwidth-bound high-memory Blackwell (e.g. DGX Spark GB10 128GB LPDDR5X)!
+  if (!explicit_spec_m && drafter_arg != "none" &&
+      (hw.is_unified || (hw.cc_major >= 12 && hw.vram_total_bytes >= (22ull << 30) && hw.gddr_bw_gbs > 0.0 && hw.gddr_bw_gbs < 400.0))) {
+    spec_m = 32;
+  }
   std::string gpu_pci_id;
   for (const auto& g : pr.gpus) {
     if (g.index == device) {
@@ -1133,7 +1151,7 @@ int cmd_run(int argc, char** argv) {
         vx::gguf::ModelFiles::open(vx::platform::utf8_path(drafter_arg)));
     if (axd::spec::is_dflash_gguf(*draft_mf)) {
       use_dflash = true;
-      drafter_vram_reserve = axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx);
+      drafter_vram_reserve = axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, kv_q8);
     } else {
       const auto d_bound = axd::model::bind_dense_gguf(*draft_mf);
       if (d_bound.spec.n_vocab != bound.spec.n_vocab) {
@@ -1147,10 +1165,18 @@ int cmd_run(int argc, char** argv) {
   }
 
   uint64_t vision_vram_reserve = 0;
-  if (!mmproj_path.empty() && vision_mode == axd::vision::VisionOffloadMode::Vram) {
+  if (!mmproj_path.empty()) {
     std::error_code ec;
     const auto mm_sz = std::filesystem::file_size(vx::platform::utf8_path(mmproj_path), ec);
-    if (!ec && mm_sz > 0) vision_vram_reserve = mm_sz + (256ull * 1024 * 1024);
+    if (vision_mode == axd::vision::VisionOffloadMode::Vram) {
+      if (!ec && mm_sz > 0) vision_vram_reserve = mm_sz + (256ull * 1024 * 1024);
+    } else {
+      // Reserve fixed tensors + ping-pong slab + chunk scratch + transient image activations (including 4K images!)
+      // so `HybridDenseEngine` max_batch/unpack promotion never starves Stream/Hybrid/Auto vision encoding!
+      vision_vram_reserve = (bound.spec.family == axd::model::Family::MuseGlimmer)
+                                ? (384ull * 1024 * 1024)
+                                : (320ull * 1024 * 1024);
+    }
   }
 
   axd::plan::PlanOptions popts;
@@ -1171,10 +1197,14 @@ int cmd_run(int argc, char** argv) {
   ecfg.max_context = max_ctx;
   ecfg.cpu_threads = threads;
   ecfg.reserved_vram_after_engine = drafter_vram_reserve + vision_vram_reserve;
-  if (!mmproj_path.empty() && vision_mode != axd::vision::VisionOffloadMode::Stream && vision_vram_reserve == 0) {
+  if (!mmproj_path.empty() && vision_mode != axd::vision::VisionOffloadMode::Stream &&
+      vision_mode != axd::vision::VisionOffloadMode::Vram) {
     std::error_code ec;
     const auto mm_sz = std::filesystem::file_size(vx::platform::utf8_path(mmproj_path), ec);
-    if (!ec && mm_sz > 0) ecfg.reserved_vram_after_engine += std::min<uint64_t>(mm_sz + (128ull << 20), 512ull << 20);
+    if (!ec && mm_sz > 0) {
+      const uint64_t desired_vis = std::min<uint64_t>(mm_sz + (128ull << 20), 512ull << 20);
+      if (desired_vis > vision_vram_reserve) ecfg.reserved_vram_after_engine += (desired_vis - vision_vram_reserve);
+    }
   }
   if (const char* ef = getenv_bxd_vxd("BXD_EXACT_FP32", "VXD_EXACT_FP32"); ef && std::atoi(ef) != 0) {
     ecfg.exact_fp32_fitq = true;
@@ -1188,8 +1218,9 @@ int cmd_run(int argc, char** argv) {
   mf_holder.reset();
   auto& target_eng = *target_eng_ptr;
   const auto t_load1 = std::chrono::steady_clock::now();
-  std::printf("[ENGINE] Ready in %.2f s (pf_pinned=%d/%d, i8_unpacked=%d/%d)\n",
+  std::printf("[ENGINE] Ready in %.2f s (max_batch=%d, pf_pinned=%d/%d, i8_unpacked=%d/%d)\n",
               std::chrono::duration<double>(t_load1 - t_load0).count(),
+              target_eng.stats().max_batch,
               target_eng.stats().pf_pinned_layers, bound.spec.n_layer,
               target_eng.stats().unpacked_i8_layers, bound.spec.n_layer);
 
@@ -1247,6 +1278,10 @@ int cmd_run(int argc, char** argv) {
     vcfg.offload_mode = vision_mode;
     vcfg.explicit_vram_layers = vision_vram_layers;
     vcfg.vram_margin_bytes = vram_margin_bytes;
+    vcfg.max_soft_tokens = vision_tokens;
+    if (target_eng.spec().family == axd::model::Family::Gemma4) {
+      vcfg.max_soft_tokens_cap = target_eng.stats().max_batch;
+    }
     vision_eng = std::make_unique<axd::vision::VisionEncoder>(vmf, vcfg);
     if (vision_eng->spec().text_hidden_size != target_eng.spec().n_embd) {
       vx::fail("vision mmproj text_hidden_size ({}) != target n_embd ({})",
@@ -1276,10 +1311,19 @@ int cmd_run(int argc, char** argv) {
   const auto chat_style = axd::server::detect_chat_template_style(bound.spec.family, tok);
   std::vector<int32_t> extra_eos = axd::server::collect_family_extra_eos(bound.spec.family, chat_style, tok);
   int32_t muse_start_id = -1, muse_eom_id = -1, muse_msg_id = -1;
+  axd::server::Gemma4ControlTokens g4_ctrl;
   if (bound.spec.family == axd::model::Family::MuseGlimmer) {
     muse_start_id = tok.find_token_id("<|start|>");
     muse_eom_id = tok.find_token_id("<|eom|>");
     muse_msg_id = tok.find_token_id("<|message|>");
+  } else if (bound.spec.family == axd::model::Family::Gemma4) {
+    g4_ctrl.channel_open_id = tok.find_token_id("<|channel>");
+    g4_ctrl.channel_close_id = tok.find_token_id("<channel|>");
+    g4_ctrl.tool_call_open_id = tok.find_token_id("<|tool_call>");
+    g4_ctrl.tool_call_close_id = tok.find_token_id("<tool_call|>");
+    g4_ctrl.tool_resp_open_id = tok.find_token_id("<|tool_response>");
+    g4_ctrl.tool_resp_close_id = tok.find_token_id("<tool_response|>");
+    g4_ctrl.quote_escape_id = tok.find_token_id("<|\"|>");
   }
   std::vector<int32_t> all_end_toks = extra_eos;
   if (tok.eos_id() >= 0 && std::find(all_end_toks.begin(), all_end_toks.end(), tok.eos_id()) == all_end_toks.end()) {
@@ -1332,10 +1376,13 @@ int cmd_run(int argc, char** argv) {
           fopts.template_style = chat_style;
           formatted = axd::server::format_chat_messages(bound.spec.family, msgs, fopts, &muse_init_chan);
         }
-      } else if (!cli_encoded_images.empty() && formatted.find("<|patch|>") == std::string::npos) {
-        std::string prefix;
-        for (size_t k = 0; k < cli_encoded_images.size(); ++k) prefix += "<|patch|>";
-        formatted = prefix + formatted;
+      } else if (!cli_encoded_images.empty()) {
+        const std::string_view raw_ph = (bound.spec.family == axd::model::Family::Gemma4) ? "<|image|>" : "<|patch|>";
+        if (formatted.find(raw_ph) == std::string::npos) {
+          std::string prefix;
+          for (size_t k = 0; k < cli_encoded_images.size(); ++k) prefix.append(raw_ph);
+          formatted = prefix + formatted;
+        }
       }
 
       auto prompt_ids = tok.encode(formatted);
@@ -1404,6 +1451,18 @@ int cmd_run(int argc, char** argv) {
         mp.finish(ch);
         decoded_thinking += ch.reasoning_delta;
         decoded += ch.content_delta;
+      } else if (bound.spec.family == axd::model::Family::Gemma4 && use_chat && !grammar) {
+        axd::server::Gemma4OutputStreamParser gp(&tok, g4_ctrl, /*parse_channels=*/true);
+        axd::server::MuseParsedChunk ch;
+        for (int32_t tid : best_res.tokens) {
+          if (std::find(all_end_toks.begin(), all_end_toks.end(), tid) != all_end_toks.end()) break;
+          gp.push_token(tid, ch);
+          decoded_thinking += ch.reasoning_delta;
+          decoded += ch.content_delta;
+        }
+        gp.finish(ch);
+        decoded_thinking += ch.reasoning_delta;
+        decoded += ch.content_delta;
       } else {
         decoded = tok.decode(best_res.tokens, true);
       }
@@ -1466,6 +1525,7 @@ int cmd_serve(int argc, char** argv) {
   std::string mmproj_path;
   axd::vision::VisionOffloadMode vision_mode = axd::vision::VisionOffloadMode::Auto;
   int vision_vram_layers = -1;
+  int vision_tokens = 0;
   axd::server::ServerConfig srv_cfg;
   srv_cfg.host = "127.0.0.1";
   srv_cfg.port = 8080;
@@ -1475,6 +1535,7 @@ int cmd_serve(int argc, char** argv) {
   int device = 0;
   int threads = 0;
   int spec_m = 16;
+  bool explicit_spec_m = false;
   double geglu_skip = 0.0;
   bool kv_q8 = true;
   bool explicit_relax_prose = false;
@@ -1491,6 +1552,7 @@ int cmd_serve(int argc, char** argv) {
     else if (a == "--mmproj") mmproj_path = std::string(next());
     else if (a == "--vision-mode") vision_mode = axd::vision::parse_vision_offload_mode(next());
     else if (a == "--vision-vram-layers") vision_vram_layers = std::stoi(std::string(next()));
+    else if (a == "--vision-tokens") vision_tokens = std::stoi(std::string(next()));
     else if (a == "--allow-local-images") srv_cfg.allow_local_images = true;
     else if (a == "--host") srv_cfg.host = std::string(next());
     else if (a == "--port") port_int = std::stoi(std::string(next()));
@@ -1499,7 +1561,7 @@ int cmd_serve(int argc, char** argv) {
     else if (a == "--ctx") max_ctx = std::stoi(std::string(next()));
     else if (a == "--device") device = std::stoi(std::string(next()));
     else if (a == "--threads") threads = std::stoi(std::string(next()));
-    else if (a == "--spec-m") spec_m = std::stoi(std::string(next()));
+    else if (a == "--spec-m") { spec_m = std::stoi(std::string(next())); explicit_spec_m = true; }
     else if (a == "--vram-margin-mb") vram_margin_bytes = static_cast<uint64_t>(std::stoull(std::string(next()))) * 1024ull * 1024ull;
     else if (a == "--relax") {
       srv_cfg.default_relax_r = std::stof(std::string(next()));
@@ -1527,6 +1589,12 @@ int cmd_serve(int argc, char** argv) {
   auto pr = vx::probe::probe_host(po);
   vx::probe::probe_gpus(pr, po);
   const auto hw = axd::plan::envelope_from_probe(pr, device);
+  // Auto-promote default speculative tree window to `M = 32` (`NP = 4` single weight read!) on Unified-Memory
+  // / bandwidth-bound high-memory Blackwell (e.g. DGX Spark GB10 128GB LPDDR5X)!
+  if (!explicit_spec_m && drafter_arg != "none" &&
+      (hw.is_unified || (hw.cc_major >= 12 && hw.vram_total_bytes >= (22ull << 30) && hw.gddr_bw_gbs > 0.0 && hw.gddr_bw_gbs < 400.0))) {
+    spec_m = 32;
+  }
 
   auto mf_holder = std::make_unique<vx::gguf::ModelFiles>(
       vx::gguf::ModelFiles::open(vx::platform::utf8_path(model_path)));
@@ -1556,7 +1624,7 @@ int cmd_serve(int argc, char** argv) {
         vx::gguf::ModelFiles::open(vx::platform::utf8_path(drafter_arg)));
     if (axd::spec::is_dflash_gguf(*draft_mf)) {
       use_dflash = true;
-      drafter_vram_reserve = axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx);
+      drafter_vram_reserve = axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, kv_q8);
     } else {
       const auto d_bound = axd::model::bind_dense_gguf(*draft_mf);
       if (d_bound.spec.n_vocab != bound.spec.n_vocab) {
@@ -1570,10 +1638,18 @@ int cmd_serve(int argc, char** argv) {
   }
 
   uint64_t vision_vram_reserve = 0;
-  if (!mmproj_path.empty() && vision_mode == axd::vision::VisionOffloadMode::Vram) {
+  if (!mmproj_path.empty()) {
     std::error_code ec;
     const auto mm_sz = std::filesystem::file_size(vx::platform::utf8_path(mmproj_path), ec);
-    if (!ec && mm_sz > 0) vision_vram_reserve = mm_sz + (256ull * 1024 * 1024);
+    if (vision_mode == axd::vision::VisionOffloadMode::Vram) {
+      if (!ec && mm_sz > 0) vision_vram_reserve = mm_sz + (256ull * 1024 * 1024);
+    } else {
+      // Reserve fixed tensors + ping-pong slab + chunk scratch + transient image activations (including 4K images!)
+      // so `HybridDenseEngine` max_batch/unpack promotion never starves Stream/Hybrid/Auto vision encoding!
+      vision_vram_reserve = (bound.spec.family == axd::model::Family::MuseGlimmer)
+                                ? (384ull * 1024 * 1024)
+                                : (320ull * 1024 * 1024);
+    }
   }
 
   axd::plan::PlanOptions popts;
@@ -1594,10 +1670,14 @@ int cmd_serve(int argc, char** argv) {
   ecfg.max_context = max_ctx;
   ecfg.cpu_threads = threads;
   ecfg.reserved_vram_after_engine = drafter_vram_reserve + vision_vram_reserve;
-  if (!mmproj_path.empty() && vision_mode != axd::vision::VisionOffloadMode::Stream && vision_vram_reserve == 0) {
+  if (!mmproj_path.empty() && vision_mode != axd::vision::VisionOffloadMode::Stream &&
+      vision_mode != axd::vision::VisionOffloadMode::Vram) {
     std::error_code ec;
     const auto mm_sz = std::filesystem::file_size(vx::platform::utf8_path(mmproj_path), ec);
-    if (!ec && mm_sz > 0) ecfg.reserved_vram_after_engine += std::min<uint64_t>(mm_sz + (128ull << 20), 512ull << 20);
+    if (!ec && mm_sz > 0) {
+      const uint64_t desired_vis = std::min<uint64_t>(mm_sz + (128ull << 20), 512ull << 20);
+      if (desired_vis > vision_vram_reserve) ecfg.reserved_vram_after_engine += (desired_vis - vision_vram_reserve);
+    }
   }
   if (const char* ef = getenv_bxd_vxd("BXD_EXACT_FP32", "VXD_EXACT_FP32"); ef && std::atoi(ef) != 0) {
     ecfg.exact_fp32_fitq = true;
@@ -1610,8 +1690,9 @@ int cmd_serve(int argc, char** argv) {
   mf_holder.reset();
   auto& target_eng = *target_eng_ptr;
   const auto t_load1 = std::chrono::steady_clock::now();
-  std::printf("[ENGINE] Ready in %.2f s (pf_pinned=%d/%d, i8_unpacked=%d/%d)\n",
+  std::printf("[ENGINE] Ready in %.2f s (max_batch=%d, pf_pinned=%d/%d, i8_unpacked=%d/%d)\n",
               std::chrono::duration<double>(t_load1 - t_load0).count(),
+              target_eng.stats().max_batch,
               target_eng.stats().pf_pinned_layers, bound.spec.n_layer,
               target_eng.stats().unpacked_i8_layers, bound.spec.n_layer);
 
@@ -1646,6 +1727,10 @@ int cmd_serve(int argc, char** argv) {
     vcfg.offload_mode = vision_mode;
     vcfg.explicit_vram_layers = vision_vram_layers;
     vcfg.vram_margin_bytes = vram_margin_bytes;
+    vcfg.max_soft_tokens = vision_tokens;
+    if (target_eng.spec().family == axd::model::Family::Gemma4) {
+      vcfg.max_soft_tokens_cap = target_eng.stats().max_batch;
+    }
     vision_eng = std::make_unique<axd::vision::VisionEncoder>(vmf, vcfg);
     if (vision_eng->spec().text_hidden_size != target_eng.spec().n_embd) {
       vx::fail("vision mmproj text_hidden_size ({}) != target n_embd ({})",

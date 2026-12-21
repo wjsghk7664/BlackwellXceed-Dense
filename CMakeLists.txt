@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(BlackwellXceedDense VERSION 0.2.0 LANGUAGES CXX)
+project(BlackwellXceedDense VERSION 0.3.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -104,6 +104,20 @@ if(BXD_CUDA)
   set(CMAKE_CUDA_STANDARD 20)
   set(CMAKE_CUDA_STANDARD_REQUIRED ON)
   set(CMAKE_CUDA_EXTENSIONS OFF)
+  if(UNIX AND EXISTS "${CUDAToolkit_LIBRARY_DIR}/libcudart_static.a")
+    get_target_property(_bxd_cudart_loc CUDA::cudart_static IMPORTED_LOCATION)
+    if(_bxd_cudart_loc AND EXISTS "${_bxd_cudart_loc}")
+      file(REAL_PATH "${_bxd_cudart_loc}" _bxd_cudart_real)
+      file(REAL_PATH "${CUDAToolkit_LIBRARY_DIR}/libcudart_static.a" _bxd_tk_cudart_real)
+      if(NOT "${_bxd_cudart_real}" STREQUAL "${_bxd_tk_cudart_real}")
+        message(STATUS
+          "BlackwellXceed-Dense: pinning CUDA::cudart_static from '${_bxd_cudart_real}' to "
+          "'${_bxd_tk_cudart_real}' to match CUDA ${CUDAToolkit_VERSION} headers ABI")
+        set_target_properties(CUDA::cudart_static PROPERTIES
+          IMPORTED_LOCATION "${_bxd_tk_cudart_real}")
+      endif()
+    endif()
+  endif()
   list(JOIN BXD_CUDA_ARCH "," _bxd_arch_csv)
   set_source_files_properties(
     src/probe/probe_cuda.cu

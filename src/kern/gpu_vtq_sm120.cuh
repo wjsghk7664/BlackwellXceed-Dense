@@ -43,13 +43,12 @@ __device__ __forceinline__ uint32_t vtq_byte2_to_half2_scaled64(uint32_t m4, uin
 
 template <int NP>
 struct alignas(16) VtqSm120Smem {
-  static constexpr int kChunkBlks = 2;                         // 2 * 128 = 256 cols -> 20.8 KiB total SMEM = 4 CTAs/SM on sm_120!
-  static constexpr int kTokStrideU32 = kChunkBlks * 64 + 4;    // 132 uint32 (16B aligned, 132 % 32 == 4 -> 0 bank conflicts!)
-  static constexpr int kRowStrideW = 12;                       // 12 % 32 = 12 -> 8 rows hit all 8 multiples of 4 (0 conflicts!)
-  static constexpr int kQStrideW = 16 * kRowStrideW + 1;       // 193 % 32 = 1 -> 4 q slices hit offsets +0..+3 (0 conflicts!)
+  static constexpr int kChunkBlks = 3;                         // 3 * 128 = 384 cols (divides 5376 & 21504 evenly; 21.1 KiB -> 4 CTAs/SM!)
+  static constexpr int kTokStrideU32 = kChunkBlks * 64 + 4;    // 196 uint32 (16B aligned, 196 % 32 == 4 -> 0 bank conflicts for LDSM.x4!)
+  static constexpr int kQStrideU4 = 33;                        // 16 rows * 2 uint4 + 1 uint4 pad = 132 words (132 % 32 == 4 -> 0 conflicts on STS.128 & LDS.64!)
   vx::quant::vtq::VtqSmemCb cb;
-  uint32_t x_h2[NP * 8][kTokStrideU32];                        // 4.2 KiB (NP=1) or 8.4 KiB (NP=2)
-  uint32_t w_u32[4][4 * kQStrideW];                            // 12.1 KiB zero-conflict decoded weight handoff (0 SHFL!)
+  uint32_t x_h2[NP * 8][kTokStrideU32];                        // 6.27 KiB (NP=1) or 12.54 KiB (NP=2)
+  uint4 w_u4[4][4 * kQStrideU4];                               // 8.45 KiB 16B-aligned STS.128 / LDS.64 decoded weight handoff (0 conflicts!)
   int is_last_split;
 };
 
@@ -69,8 +68,7 @@ __global__ void __launch_bounds__(128, 4) k_vtq_qp_tc_sm120(
   static constexpr int BB = Traits<VTYPE>::kBlockBytes;
   static constexpr int TB = Traits<VTYPE>::kTileBytes;
   static constexpr int kChunkBlks = VtqSm120Smem<NP>::kChunkBlks;
-  static constexpr int kRowStrideW = VtqSm120Smem<NP>::kRowStrideW;
-  static constexpr int kQStrideW = VtqSm120Smem<NP>::kQStrideW;
+  static constexpr int kQStrideU4 = VtqSm120Smem<NP>::kQStrideU4;
   __shared__ VtqSm120Smem<NP> sm;
 
   const int tid = static_cast<int>(threadIdx.x);
@@ -135,14 +133,16 @@ __global__ void __launch_bounds__(128, 4) k_vtq_qp_tc_sm120(
 #pragma unroll
         for (int z = 0; z < 8; ++z) mw[z] = 0x80808080u;
       }
-      uint32_t* dst = &sm.w_u32[warp][q_lane * kQStrideW + (r_slot_off + j_lane) * kRowStrideW];
-#pragma unroll
-      for (int z = 0; z < 8; ++z) dst[z] = mw[z];
+      // Pack `{mw[0], mw[2], mw[1], mw[3]}` and `{mw[4], mw[6], mw[5], mw[7]}` into 2x 16B STS.128 stores
+      // so `half_w = 0/1` reads `(w_lo, w_hi)` in ONE conflict-free `LDS.64` (2.4x fewer SMEM ops!).
+      uint4* dst = &sm.w_u4[warp][q_lane * kQStrideU4 + (r_slot_off + j_lane) * 2];
+      dst[0] = make_uint4(mw[0], mw[2], mw[1], mw[3]);
+      dst[1] = make_uint4(mw[4], mw[6], mw[5], mw[7]);
     };
 
     const int src_d = make_lane(g, 0);
-    const int rd_off0 = g * kRowStrideW + half_w;
-    const int rd_off1 = (8 + g) * kRowStrideW + half_w;
+    const int ldm_tok = (NP == 2) ? (((lane >> 4) & 1) * 8 + (lane & 7)) : (lane & 7);
+    const int ldm_k4 = ((lane >> 3) & 1) * 4;
 
     for (int b0 = b_start; b0 < b_end; b0 += kChunkBlks) {
       const int chunk_blks = min(kChunkBlks, b_end - b0);
@@ -153,19 +153,23 @@ __global__ void __launch_bounds__(128, 4) k_vtq_qp_tc_sm120(
       if (fast0) vtq_qp_load_raw<VTYPE>(rg0_base + static_cast<size_t>(b0) * TB, lane, j_lane, r0_cur);
       if (fast1) vtq_qp_load_raw<VTYPE>(rg1_base + static_cast<size_t>(b0) * TB, lane, j_lane, r1_cur);
 
-      // Cooperatively stage `(NP * 8) x 32` uint4 (`128` threads -> `2 * NP` loads/thread, 16B aligned).
+      // Cooperatively stage `(NP * 8) x (kChunkBlks * 16)` uint4 (`128` threads -> `kChunkBlks * NP` loads/thread, 16B aligned, 0 divisions).
+      const int lane16 = tid & 15;
+      const int g8 = tid >> 4;
 #pragma unroll
-      for (int st = 0; st < 2 * NP; ++st) {
-        const int idx = st * 128 + tid;
-        const int tok = idx >> 5;
-        const int ku4 = idx & 31;
-        uint4 v = make_uint4(0u, 0u, 0u, 0u);
-        if (tok < M && ku4 < valid_u4) {
-          v = __ldg(reinterpret_cast<const uint4*>(
-                        x_rot_qp_f16 + static_cast<size_t>(tok) * K + b0 * 128) +
-                    ku4);
+      for (int p = 0; p < NP; ++p) {
+        const int tok = p * 8 + g8;
+#pragma unroll
+        for (int cb_i = 0; cb_i < kChunkBlks; ++cb_i) {
+          const int ku4 = cb_i * 16 + lane16;
+          uint4 v = make_uint4(0u, 0u, 0u, 0u);
+          if (tok < M && ku4 < valid_u4) {
+            v = __ldg(reinterpret_cast<const uint4*>(
+                          x_rot_qp_f16 + static_cast<size_t>(tok) * K + b0 * 128) +
+                      ku4);
+          }
+          reinterpret_cast<uint4*>(sm.x_h2[tok])[ku4] = v;
         }
-        reinterpret_cast<uint4*>(sm.x_h2[tok])[ku4] = v;
       }
       __syncthreads();
 
@@ -190,37 +194,33 @@ __global__ void __launch_bounds__(128, 4) k_vtq_qp_tc_sm120(
           uint32_t sub0_0 = 0u, sub0_1 = 0u;
           uint32_t sub1_0 = 0u, sub1_1 = 0u;
 
-          const uint32_t* xp0_blk = sm.x_h2[g] + bl * 64;
-          const uint32_t* xp1_blk = (NP == 2) ? (sm.x_h2[8 + g] + bl * 64) : nullptr;
+          const uint32_t* x_ldm_blk = &sm.x_h2[ldm_tok][bl * 64 + ldm_k4];
 
 #pragma unroll
           for (int q = 0; q < 4; ++q) {
-            const uint32_t* wp0 = &sm.w_u32[warp][q * kQStrideW + rd_off0];
-            const uint32_t* wp1 = &sm.w_u32[warp][q * kQStrideW + rd_off1];
-            const uint32_t* xp0_q = xp0_blk + q * 16;
-            const uint32_t* xp1_q = (NP == 2) ? (xp1_blk + q * 16) : nullptr;
+            const uint2* wp0_u2 = reinterpret_cast<const uint2*>(&sm.w_u4[warp][q * kQStrideU4 + g * 2]);
+            const uint2* wp1_u2 = reinterpret_cast<const uint2*>(&sm.w_u4[warp][q * kQStrideU4 + (8 + g) * 2]);
+            const uint32_t* x_ldm_q = x_ldm_blk + q * 16;
 
 #pragma unroll
             for (int sub16 = 0; sub16 < 2; ++sub16) {
-              const int base = sub16 * 4;
-              const uint32_t w0_lo = wp0[base];
-              const uint32_t w0_hi = wp0[base + 2];
-              const uint32_t w1_lo = wp1[base];
-              const uint32_t w1_hi = wp1[base + 2];
+              const uint2 w0 = wp0_u2[sub16 * 2 + half_w];
+              const uint2 w1 = wp1_u2[sub16 * 2 + half_w];
 
-              const uint32_t a0 = vtq_byte2_to_half2_scaled64(w0_lo, byte_sel);
-              const uint32_t a2 = vtq_byte2_to_half2_scaled64(w0_hi, byte_sel);
-              const uint32_t a1 = vtq_byte2_to_half2_scaled64(w1_lo, byte_sel);
-              const uint32_t a3 = vtq_byte2_to_half2_scaled64(w1_hi, byte_sel);
-
-              const uint32_t b0_0 = xp0_q[sub16 * 8 + t4];
-              const uint32_t b0_1 = xp0_q[sub16 * 8 + t4 + 4];
-              vx::gpu::mma_m16n8k16_f16_f16(sub0_0, sub0_1, a0, a1, a2, a3, b0_0, b0_1);
+              const uint32_t a0 = vtq_byte2_to_half2_scaled64(w0.x, byte_sel);
+              const uint32_t a2 = vtq_byte2_to_half2_scaled64(w0.y, byte_sel);
+              const uint32_t a1 = vtq_byte2_to_half2_scaled64(w1.x, byte_sel);
+              const uint32_t a3 = vtq_byte2_to_half2_scaled64(w1.y, byte_sel);
 
               if constexpr (NP == 2) {
-                const uint32_t b1_0 = xp1_q[sub16 * 8 + t4];
-                const uint32_t b1_1 = xp1_q[sub16 * 8 + t4 + 4];
-                vx::gpu::mma_m16n8k16_f16_f16(sub1_0, sub1_1, a0, a1, a2, a3, b1_0, b1_1);
+                uint32_t bf[4];
+                vx::gpu::ldmatrix_m8n8_x4_b16(bf, x_ldm_q + sub16 * 8);
+                vx::gpu::mma_m16n8k16_f16_f16(sub0_0, sub0_1, a0, a1, a2, a3, bf[0], bf[1]);
+                vx::gpu::mma_m16n8k16_f16_f16(sub1_0, sub1_1, a0, a1, a2, a3, bf[2], bf[3]);
+              } else {
+                uint32_t bf[2];
+                vx::gpu::ldmatrix_m8n8_x2_b16(bf, x_ldm_q + sub16 * 8);
+                vx::gpu::mma_m16n8k16_f16_f16(sub0_0, sub0_1, a0, a1, a2, a3, bf[0], bf[1]);
               }
             }
           }

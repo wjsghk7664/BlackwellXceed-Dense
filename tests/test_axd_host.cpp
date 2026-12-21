@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "core/ggml_types.h"
+#include "engine/hybrid_engine.h"
 #include "gguf/gguf.h"
 #include "kern/cpu_fitq_avx2.h"
 #include "model/dense_model.h"
@@ -28,6 +29,8 @@
 #include "tokenizer/tokenizer.h"
 #include "vision/vision_image.h"
 #if defined(AXD_HAVE_CUDA)
+#include <cuda_runtime.h>
+#include "spec/dflash_drafter.h"
 #include "spec/speculative.h"
 #endif
 
@@ -373,7 +376,7 @@ void test_openai_server_protocol_and_chat() {
   AXD_EXPECT(reparsed.find("additionalProperties")->as_bool(true) == false,
              "JsonValue::dump roundtrips nested JSON Schema cleanly");
 
-  // 2) Multi-turn Gemma 4 chat template prefix-exactness invariant (Turn 1 prompt + reply is prefix of Turn 2!)
+  // 2) Multi-turn Gemma 4 chat template (official `<|turn>` / `<|channel>thought` / `<turn|>` format)
   auto mk_msg = [](std::string role, std::string content, std::string reasoning = "") {
     axd::server::ChatMessage m;
     m.role = std::move(role);
@@ -392,9 +395,10 @@ void test_openai_server_protocol_and_chat() {
       mk_msg("user", "Explain complexity"),
   };
   const std::string p2 = axd::server::format_chat_messages(axd::model::Family::Gemma4, turn2, false);
-  const std::string expected_prefix = p1 + assistant_reply + "<turn|>\n";
-  AXD_EXPECT(p2.starts_with(expected_prefix),
-             "Gemma 4 Turn-2 prompt preserves Turn-1 prompt + assistant response as an exact byte/token prefix!");
+  AXD_EXPECT(p1 == "<|turn>user\nWrite binary_search<turn|>\n<|turn>model\n<|channel>thought\n<channel|>",
+             "Gemma 4 Turn-1 non-thinking prompt matches official <|turn>model\\n<|channel>thought\\n<channel|>");
+  AXD_EXPECT(p2.starts_with("<|turn>user\nWrite binary_search<turn|>\n<|turn>model\n" + assistant_reply + "<turn|>\n"),
+             "Gemma 4 Turn-2 prompt preserves user prefix and strips historical thought channel per official template");
 
   // 2b) Multi-turn Muse Glimmer 1.5 chat template prefix-exactness invariant (both `to=user` & official `to=self` reasoning)
   const std::string mp1 = axd::server::format_chat_messages(axd::model::Family::MuseGlimmer, turn1, false, "none");
@@ -712,7 +716,62 @@ void test_vision_preprocessing_and_geometry() {
   const std::string fmt = axd::server::format_chat_messages(axd::model::Family::MuseGlimmer, vm, false, "none");
   AXD_EXPECT(fmt.find("<|message|><|patch|>What is < |patch|> in this photo?") != std::string::npos,
              "Real image sentinel emits <|patch|> while user-typed <|patch|> is safely escaped");
-  std::printf(" [PASS] Vision Image Preprocessing, Lanczos-3, Non-Square Window/RoPE Geometry & Sentinel Safety\n");
+
+  // 6) Gemma 4 Vision preprocessing & 2D Axial RoPE geometry (`patch=16`, `pool=3`, `head_dim=72`, `theta=100`)
+  {
+    const auto [gh1, gw1] = axd::vision::aspect_ratio_preserving_size_gemma4(1080, 1920, 16, 280 * 9, 3);
+    AXD_EXPECT((gh1 % 48) == 0 && (gw1 % 48) == 0 && (gh1 / 16) * (gw1 / 16) <= 2520 && (gh1 / 48) * (gw1 / 48) <= 280,
+               "Gemma 4 aspect_ratio_preserving_size produces multiples of 48 within 280 soft tokens");
+    AXD_EXPECT(std::abs(static_cast<double>(gh1) / gw1 - 1080.0 / 1920.0) < 0.08,
+               "Gemma 4 resize preserves 16:9 aspect ratio");
+
+    // Extreme aspect ratio fallback (height rounds to 0 -> clamps to 48)
+    const auto [gh_ext, gw_ext] = axd::vision::aspect_ratio_preserving_size_gemma4(20, 4000, 16, 70 * 9, 3);
+    AXD_EXPECT(gh_ext == 48 && (gw_ext % 48) == 0 && (gh_ext / 48) * (gw_ext / 48) <= 70,
+               "Gemma 4 extreme aspect ratio clamps narrow edge to 48 and fits soft-token budget");
+
+    axd::vision::RgbImage g4img;
+    g4img.width = 96;
+    g4img.height = 48;
+    g4img.rgb.resize(static_cast<size_t>(g4img.width * g4img.height * 3));
+    for (int y = 0; y < g4img.height; ++y) {
+      for (int x = 0; x < g4img.width; ++x) {
+        const size_t i = static_cast<size_t>(y * g4img.width + x) * 3u;
+        g4img.rgb[i + 0] = 255;  // R -> +1.0
+        g4img.rgb[i + 1] = 0;    // G -> -1.0
+        g4img.rgb[i + 2] = 128;  // B -> +0.00392
+      }
+    }
+    const auto g4prep = axd::vision::preprocess_gemma4_image(g4img, 16, 3, 280);
+    AXD_EXPECT(g4prep.patch_dim == 768 && (g4prep.grid_h % 3) == 0 && (g4prep.grid_w % 3) == 0 &&
+                   g4prep.num_merged_tokens == g4prep.num_patches / 9 && g4prep.num_merged_tokens <= 280,
+               "Gemma 4 preprocess computes exact patch_dim=768 and 3x3 pooled token count");
+    // Interleaved (py, px, c) layout inside patch 0: elem 0=R(+1), elem 1=G(-1), elem 2=B(~0)
+    AXD_EXPECT(std::abs(g4prep.pixel_values[0] - 1.0f) < 1e-4f &&
+                   std::abs(g4prep.pixel_values[1] - (-1.0f)) < 1e-4f &&
+                   std::abs(g4prep.pixel_values[2] - (128.0f * 2.0f / 255.0f - 1.0f)) < 1e-3f,
+               "Gemma 4 patch layout is interleaved (py, px, c) in [-1, 1]");
+
+    const auto g4geo = axd::vision::build_gemma4_vision_geometry(6, 9, 3, 72, 100.0f);
+    AXD_EXPECT(g4geo.num_patches == 54 && g4geo.num_merged_tokens == 6 && g4geo.head_dim == 72,
+               "Gemma 4 geometry matches 6x9 -> 54 patches -> 6 soft tokens");
+    // Patch index p = y * 9 + x: check p = 2*9 + 5 = 23 has (x=5, y=2)
+    AXD_EXPECT(g4geo.pos_x[23] == 5 && g4geo.pos_y[23] == 2, "Gemma 4 pos_x/pos_y match meshgrid(W, H, indexing='xy')");
+    // Verify H-H-W-W (x-x-y-y) recomposition layout: cos[0..17]==cos[18..35] and cos[36..53]==cos[54..71]
+    bool g4_rope_ok = true;
+    const float* rc23 = g4geo.rope_cos.data() + 23u * 72u;
+    const float* rs23 = g4geo.rope_sin.data() + 23u * 72u;
+    for (int k = 0; k < 18; ++k) {
+      if (std::abs(rc23[k] - rc23[18 + k]) > 1e-6f || std::abs(rc23[36 + k] - rc23[54 + k]) > 1e-6f ||
+          std::abs(rs23[k] - rs23[18 + k]) > 1e-6f || std::abs(rs23[36 + k] - rs23[54 + k]) > 1e-6f) {
+        g4_rope_ok = false;
+        break;
+      }
+    }
+    AXD_EXPECT(g4_rope_ok && std::abs(rc23[0] - std::cos(5.0f)) < 1e-5f && std::abs(rc23[36] - std::cos(2.0f)) < 1e-5f,
+               "Gemma 4 2D axial RoPE uses [x, x, y, y] layout with theta=100");
+  }
+  std::printf(" [PASS] Vision Image Preprocessing (Muse + Gemma 4), Bicubic/Lanczos-3, 2D RoPE Geometry & Sentinel Safety\n");
 }
 
 uint64_t estimate_dflash2_vtq_t3_vram_bytes() {
@@ -2783,6 +2842,718 @@ void test_v020_pr3_p1_regressions() {
   std::printf(" [PASS] v0.2.0 PR #3 P1 Regressions (rope_freqs, BOOL[] SWA, Command-R reject, Phi-4/Qwen2.5 templates, Spark unified RAM, SWA>=ctx, F32 global FFN, Gemma3 SWA RoPE)\n");
 }
 
+void test_v030_gemma4_chat_reasoning_and_tools() {
+  using namespace axd::server;
+
+  // 1) Official Gemma 4 `<|think|>` system turn, `<|tool>declaration:...<tool|>`, and image sentinel escaping
+  ToolDef weather_tool;
+  weather_tool.name = "get_weather";
+  weather_tool.description = "Get weather forecast";
+  weather_tool.parameters = JsonValue::parse(R"JSON({
+    "type": "object",
+    "properties": {
+      "unit": {"type": "string", "description": "Temperature unit", "enum": ["celsius", "fahrenheit"]},
+      "city": {"type": "string", "description": "City name"},
+      "days": {"type": "integer", "nullable": true},
+      "filters": {"type": "array", "items": {"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"]}}
+    },
+    "required": ["city"]
+  })JSON");
+
+  ToolDef sql_tool;
+  sql_tool.name = "run_sql";
+  sql_tool.description = "Run SQL query";
+  sql_tool.parameters = JsonValue::parse(R"JSON({
+    "type": "object",
+    "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}},
+    "required": ["query"]
+  })JSON");
+
+  ChatMessage sys_m;
+  sys_m.role = "system";
+  sys_m.content = "  Be concise.  ";
+  ChatMessage u1;
+  u1.role = "user";
+  u1.content = std::string(kImagePlaceholderSentinel) + "Check Seoul weather and literal <|image|>";
+
+  ChatFormatOptions opts;
+  opts.enable_thinking = true;
+  opts.tools = {weather_tool, sql_tool};
+  opts.tool_choice = ToolChoiceMode::Auto;
+
+  const std::string p_t1 = format_chat_messages(axd::model::Family::Gemma4, {sys_m, u1}, opts);
+  AXD_EXPECT(p_t1.starts_with("<|turn>system\n<|think|>\nBe concise.<|tool>declaration:get_weather{"),
+             "Gemma 4 system turn emits <|think|>\\n + trimmed system text + native <|tool>declaration:");
+  AXD_EXPECT(p_t1.find("city:{description:<|\"|>City name<|\"|>,type:<|\"|>STRING<|\"|>}") != std::string::npos &&
+                 p_t1.find("days:{nullable:true,type:<|\"|>INTEGER<|\"|>}") != std::string::npos &&
+                 p_t1.find("enum:[<|\"|>celsius<|\"|>,<|\"|>fahrenheit<|\"|>]") != std::string::npos &&
+                 p_t1.find("required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>") != std::string::npos,
+             "Gemma 4 declaration sorts keys alphabetically, uppercases types, and uses <|\"|> string quotes");
+  AXD_EXPECT(p_t1.find("<|turn>user\n<|image|>Check Seoul weather and literal < |image|><turn|>\n<|turn>model\n") != std::string::npos,
+             "Gemma 4 replaces real image sentinel with <|image|>, escapes user <|image|>, and ends thinking prompt with <|turn>model\\n");
+
+  // 2) Same-turn agentic tool loop KV prefix invariance + continuation suppression
+  ChatMessage a1;
+  a1.role = "assistant";
+  a1.reasoning_content = "I will check Seoul weather.";
+  a1.tool_calls = {{"call_1", "get_weather", R"({"unit":"celsius","city":"Seoul"})"}};
+  ChatMessage tr1;
+  tr1.role = "tool";
+  tr1.tool_call_id = "call_1";
+  tr1.content = R"({"temp_c": 22, "condition": "sunny"})";
+
+  const std::string p_t2 = format_chat_messages(axd::model::Family::Gemma4, {sys_m, u1, a1, tr1}, opts);
+  const std::string expected_t2_suffix =
+      "<|channel>thought\nI will check Seoul weather.\n<channel|>"
+      "<|tool_call>call:get_weather{city:<|\"|>Seoul<|\"|>,unit:<|\"|>celsius<|\"|>}<tool_call|>"
+      "<|tool_response>response:get_weather{condition:<|\"|>sunny<|\"|>,temp_c:22}<tool_response|>";
+  AXD_EXPECT(p_t2 == p_t1 + expected_t2_suffix,
+             "Gemma 4 active tool loop preserves 100% exact KV prefix and keeps tool_response inside same model turn");
+
+  // Multi-step continuation (2nd assistant tool_call after tool_response must suppress duplicate <|turn>model\n!)
+  ChatMessage a2;
+  a2.role = "assistant";
+  a2.reasoning_content = "Now log it in SQL.";
+  a2.tool_calls = {{"call_2", "run_sql", R"({"query":"SELECT 1","limit":1})"}};
+  ChatMessage tr2;
+  tr2.role = "tool";
+  tr2.tool_call_id = "call_2";
+  tr2.content = "OK";
+  const std::string p_t3 = format_chat_messages(axd::model::Family::Gemma4, {sys_m, u1, a1, tr1, a2, tr2}, opts);
+  AXD_EXPECT(p_t3.starts_with(p_t2 + "<|channel>thought\nNow log it in SQL.\n<channel|><|tool_call>call:run_sql{") &&
+                 p_t3.ends_with("<|tool_response>response:run_sql{value:<|\"|>OK<|\"|>}<tool_response|>"),
+             "Gemma 4 multi-step tool loop suppresses duplicate <|turn>model\\n and formats scalar tool response as {value:...}");
+
+  // 3) Recursive-descent parse_gemma4_tool_calls (quotes/newlines/nested objects/arrays/bools/null/Korean + truncation reject)
+  const std::string tricky_call =
+      "call:run_sql{query:<|\"|>SELECT * FROM users WHERE name = \"김철수\\n박\" AND x > 1<|\"|>,"
+      "limit:5,opts:{dry_run:false,ratio:1.25e-1,tags:[<|\"|>prod<|\"|>,<|\"|>v2<|\"|>],note:null}}";
+  const auto parsed = parse_gemma4_tool_calls(tricky_call);
+  AXD_EXPECT(parsed.size() == 1 && parsed[0].name == "run_sql", "parse_gemma4_tool_calls parses complex nested call");
+  if (!parsed.empty()) {
+    const auto args = JsonValue::parse(parsed[0].arguments);
+    AXD_EXPECT(args.find("query")->as_string() == "SELECT * FROM users WHERE name = \"김철수\\n박\" AND x > 1",
+               "parse_gemma4_tool_calls preserves embedded double-quotes, backslashes, and Hangul verbatim");
+    AXD_EXPECT(args.find("limit")->is_int && args.find("limit")->as_int64() == 5, "Integer argument parsed accurately");
+    const auto* op = args.find("opts");
+    AXD_EXPECT(op && op->is_object() && op->find("dry_run")->as_bool(true) == false &&
+                   std::fabs(op->find("ratio")->as_double() - 0.125) < 1e-6 &&
+                   op->find("tags")->is_array() && op->find("tags")->arr.size() == 2 &&
+                   op->find("note")->is_null(),
+               "Nested object, float, array, boolean, and null arguments parsed accurately");
+  }
+  AXD_EXPECT(parse_gemma4_tool_calls("call:get_weather{}").size() == 1 &&
+                 parse_gemma4_tool_calls("call:get_weather{}")[0].arguments == "{}",
+             "Empty argument object {} parses cleanly");
+  AXD_EXPECT(parse_gemma4_tool_calls("call:run_sql{query:<|\"|>unterminated").empty(),
+             "Truncated <|\"|> string rejected cleanly");
+  AXD_EXPECT(parse_gemma4_tool_calls("call:run_sql{limit:5").empty(),
+             "Truncated missing closing brace rejected cleanly");
+  AXD_EXPECT(parse_gemma4_tool_calls(R"({"name":"get_weather","arguments":{"city":"Busan"}})").size() == 1,
+             "JSON tool call fallback inside Gemma 4 <|tool_call> works");
+
+  // 4) Special-token-ID streaming Gemma4OutputStreamParser + collect_family_extra_eos (<turn|> + <|tool_response>)
+  axd::tok::VocabConfig vc;
+  vc.model = "llama";
+  vc.tokens = {
+      "<pad>", "<eos>", "<bos>", "<unk>",
+      "<|channel>", "<channel|>", "<|tool_call>", "<tool_call|>",
+      "<|tool_response>", "<tool_response|>", "<|\"|>", "<turn|>",
+      "thought\n", "Plan 1", "call:get_weather{city:", "Seoul", "}",
+      "hallucinated", "Plan 2", "Final answer."
+  };
+  vc.scores.assign(vc.tokens.size(), -1.0f);
+  vc.types.assign(vc.tokens.size(), 1);
+  for (int i = 0; i <= 11; ++i) vc.types[static_cast<size_t>(i)] = 3;  // ALL Gemma 4 control tokens are special!
+  vc.bos_id = 2;
+  vc.eos_id = 1;
+  vc.add_bos = false;
+  axd::tok::Tokenizer g4tok(vc);
+
+  const auto g4_eos = collect_family_extra_eos(axd::model::Family::Gemma4, ChatTemplateStyle::Gemma4, g4tok);
+  AXD_EXPECT(std::find(g4_eos.begin(), g4_eos.end(), 11) != g4_eos.end() &&
+                 std::find(g4_eos.begin(), g4_eos.end(), 8) != g4_eos.end(),
+             "Gemma 4 collect_family_extra_eos registers both <turn|> and <|tool_response>");
+
+  Gemma4ControlTokens ctrl;
+  ctrl.channel_open_id = 4;
+  ctrl.channel_close_id = 5;
+  ctrl.tool_call_open_id = 6;
+  ctrl.tool_call_close_id = 7;
+  ctrl.tool_resp_open_id = 8;
+  ctrl.tool_resp_close_id = 9;
+  ctrl.quote_escape_id = 10;
+
+  // Token stream with special `<|"|>` inside `<|tool_call>`, multi-thought, and hallucinated `<|tool_response>`:
+  {
+    Gemma4OutputStreamParser parser(&g4tok, ctrl, true, false, {weather_tool, sql_tool}, true);
+    const std::vector<int32_t> seq = {
+        4, 12, 13, 5,                      // <|channel>thought\nPlan 1<channel|>
+        6, 14, 10, 15, 10, 16, 7,          // <|tool_call>call:get_weather{city:<|"|>Seoul<|"|>}<tool_call|>
+        8, 17, 9,                          // <|tool_response>hallucinated<tool_response|> (must discard!)
+        4, 12, 18, 5,                      // <|channel>thought\nPlan 2<channel|>
+        19                                 // Final answer.
+    };
+    std::string all_r, all_c;
+    std::vector<ToolCall> all_tc;
+    for (int32_t id : seq) {
+      MuseParsedChunk ch;
+      parser.push_token(id, ch);
+      all_r += ch.reasoning_delta;
+      all_c += ch.content_delta;
+      all_tc.insert(all_tc.end(), ch.tool_calls.begin(), ch.tool_calls.end());
+    }
+    MuseParsedChunk fin;
+    parser.finish(fin);
+    all_r += fin.reasoning_delta;
+    all_c += fin.content_delta;
+    all_tc.insert(all_tc.end(), fin.tool_calls.begin(), fin.tool_calls.end());
+
+    AXD_EXPECT(all_r == "Plan 1\n\nPlan 2", "Gemma4OutputStreamParser captures multiple thought blocks cleanly");
+    AXD_EXPECT(all_c == "Final answer.", "ZERO thought, tool_call, or hallucinated tool_response leaks into content");
+    AXD_EXPECT(all_tc.size() == 1 && all_tc[0].name == "get_weather" &&
+                   JsonValue::parse(all_tc[0].arguments).find("city")->as_string() == "Seoul",
+               "Special token <|\"|> preserved through push_token() and parsed into valid JSON arguments");
+  }
+
+  // 1-byte-chunked push_text + Named tool_choice + parallel=false + truncated tool_call discard
+  {
+    Gemma4OutputStreamParser parser(
+        nullptr, {}, true, false, {weather_tool, sql_tool}, true, ToolChoiceMode::Named, "get_weather", false);
+    const std::string raw =
+        "<|channel>thought\nStep 1<channel|>\n"
+        "<|tool_call>call:run_sql{query:<|\"|>SELECT 1<|\"|>}<tool_call|>"
+        "<|tool_call>call:get_weather{city:<|\"|>Busan<|\"|>}<tool_call|>"
+        "<|tool_call>call:get_weather{city:<|\"|>Second<|\"|>}<tool_call|>"
+        "<|tool_call>call:get_weather{city:<|\"|>Trunc";
+    std::string r, c;
+    std::vector<ToolCall> tcs;
+    for (size_t i = 0; i < raw.size(); ++i) {
+      MuseParsedChunk ch;
+      parser.push_text(std::string_view(raw).substr(i, 1), ch);
+      r += ch.reasoning_delta;
+      c += ch.content_delta;
+      tcs.insert(tcs.end(), ch.tool_calls.begin(), ch.tool_calls.end());
+    }
+    MuseParsedChunk fin;
+    parser.finish(fin);
+    r += fin.reasoning_delta;
+    c += fin.content_delta;
+    tcs.insert(tcs.end(), fin.tool_calls.begin(), fin.tool_calls.end());
+    AXD_EXPECT(r == "Step 1" && c.empty() && tcs.size() == 1 && tcs[0].name == "get_weather" &&
+                   JsonValue::parse(tcs[0].arguments).find("city")->as_string() == "Busan",
+               "1-byte Gemma4OutputStreamParser enforces Named tool_choice, parallel=false, 0% leak, and truncation discard");
+  }
+
+  std::printf(" [PASS] v0.3.0 Gemma 4 Native Chat Template (<|think|>, <|tool>, Same-Turn Loop), Call Parser & 0%%-Leak Streamer\n");
+}
+
+void test_v030_gemma4_blackwell_presets() {
+  using vx::GgmlType;
+  const uint32_t T_NVFP4 = static_cast<uint32_t>(GgmlType::GGML_NVFP4);
+  const uint32_t T_T3P5 = static_cast<uint32_t>(GgmlType::VTQ_T3P5);
+  const uint32_t T_T3 = static_cast<uint32_t>(GgmlType::VTQ_T3);
+  const uint32_t T_T2P5 = static_cast<uint32_t>(GgmlType::VTQ_T2P5);
+
+  // 1) `win16g-dflash` (VTQ_T3P5 Attn/GlobFFN/Head + VTQ_T3 LocFFN, ~11.96 GiB):
+  //    - 16GB Windows WDDM: 100% Full-VRAM with DFlash VTQ_T3 + 16K INT8 KV, OR Pure AR + 32K INT8 KV!
+  //    - 16GB Linux:        100% Full-VRAM with DFlash VTQ_T3 + 32K INT8 KV!
+  {
+    const auto spec = axd::model::make_preset_spec("gemma4-31b", T_T3P5, T_T3, T_T3P5, T_T3P5);
+    const auto card_win = axd::plan::make_preset_card("rtx5060ti-16g-win");
+    axd::plan::PlanOptions po_win_df;
+    po_win_df.max_context = 16384;
+    po_win_df.spec_window_m = 16;
+    po_win_df.kv_fp8_or_q8 = true;
+    po_win_df.drafter_vram_bytes = 640ull * 1024 * 1024;  // z-lab Gemma 4 31B DFlash VTQ_T3 + INT8 KV (~0.62 GiB)
+    const auto sp_win_df = axd::plan::build_split_plan(spec, card_win, po_win_df);
+    AXD_EXPECT(sp_win_df.host_pinned_dma_bytes == 0 && sp_win_df.host_avx2_ram_bytes == 0 &&
+                   sp_win_df.attn_layers_in_vram == 60 && sp_win_df.ffn_vram_ratio >= 0.999 &&
+                   sp_win_df.drafter_vram_bytes == po_win_df.drafter_vram_bytes,
+               "Gemma 4 31B win16g-dflash + DFlash VTQ_T3 + 16K INT8 KV fits 100% Full-VRAM on 16GB Windows WDDM");
+
+    axd::plan::PlanOptions po_win_ar;
+    po_win_ar.max_context = 32768;
+    po_win_ar.spec_window_m = 1;
+    po_win_ar.kv_fp8_or_q8 = true;
+    po_win_ar.drafter_vram_bytes = 0;
+    const auto sp_win_ar = axd::plan::build_split_plan(spec, card_win, po_win_ar);
+    AXD_EXPECT(sp_win_ar.host_pinned_dma_bytes == 0 && sp_win_ar.host_avx2_ram_bytes == 0 &&
+                   sp_win_ar.attn_layers_in_vram == 60 && sp_win_ar.ffn_vram_ratio >= 0.999,
+               "Gemma 4 31B win16g-dflash Pure AR + 32K INT8 KV fits 100% Full-VRAM on 16GB Windows WDDM");
+
+    const auto card_lin = axd::plan::make_preset_card("rtx5060ti-16g");
+    axd::plan::PlanOptions po_lin_df = po_win_df;
+    po_lin_df.max_context = 32768;
+    const auto sp_lin_df = axd::plan::build_split_plan(spec, card_lin, po_lin_df);
+    AXD_EXPECT(sp_lin_df.host_pinned_dma_bytes == 0 && sp_lin_df.host_avx2_ram_bytes == 0 &&
+                   sp_lin_df.attn_layers_in_vram == 60 && sp_lin_df.ffn_vram_ratio >= 0.999 &&
+                   sp_lin_df.drafter_vram_bytes == po_lin_df.drafter_vram_bytes,
+               "Gemma 4 31B win16g-dflash + DFlash VTQ_T3 + 32K INT8 KV fits 100% Full-VRAM on 16GB Linux");
+  }
+
+  // 2) `win12g-dflash` (VTQ_T3 Attn/GlobFFN + VTQ_T2P5 LocFFN + VTQ_T3P5 Head, ~10.24 GiB):
+  //    On 12GB RTX 5070 (30.7B dense + 32K INT8 KV), planner keeps 60/60 Attention + DFlash + >65% FFN in VRAM
+  //    and streams only the remaining ~2 GiB FFN over PCIe 5.0 x16 DMA without OOM!
+  {
+    const auto spec = axd::model::make_preset_spec("gemma4-31b", T_T3, T_T2P5, T_T3P5, T_T3);
+    const auto card_win = axd::plan::make_preset_card("rtx5070-12g-win");
+    axd::plan::PlanOptions po_win;
+    po_win.max_context = 32768;
+    po_win.spec_window_m = 1;
+    po_win.kv_fp8_or_q8 = true;
+    po_win.drafter_vram_bytes = 0;
+    const auto sp_win = axd::plan::build_split_plan(spec, card_win, po_win);
+    AXD_EXPECT(sp_win.attn_layers_in_vram == 60 && sp_win.ffn_vram_ratio >= 0.65 &&
+                   sp_win.host_avx2_ram_bytes == 0 && sp_win.total_vram_used_bytes <= sp_win.usable_vram_budget,
+               "Gemma 4 31B win12g-dflash + 32K INT8 KV runs 60/60 Attn + >65% FFN in VRAM on 12GB Windows WDDM");
+
+    const auto card_lin = axd::plan::make_preset_card("rtx5070-12g");
+    axd::plan::PlanOptions po_lin = po_win;
+    po_lin.spec_window_m = 16;
+    po_lin.drafter_vram_bytes = 640ull * 1024 * 1024;
+    const auto sp_lin = axd::plan::build_split_plan(spec, card_lin, po_lin);
+    AXD_EXPECT(sp_lin.attn_layers_in_vram == 60 && sp_lin.ffn_vram_ratio >= 0.65 &&
+                   sp_lin.drafter_vram_bytes == po_lin.drafter_vram_bytes &&
+                   sp_lin.total_vram_used_bytes <= sp_lin.usable_vram_budget,
+               "Gemma 4 31B win12g-dflash + DFlash VTQ_T3 + 32K INT8 KV keeps 60/60 Attn + DFlash in VRAM on 12GB Linux");
+  }
+
+  // 3) Pure NVFP4 + DFlash NVFP4 + 256K INT8 KV fits 100% Full-VRAM on RTX 5090 32GB & DGX Spark 128GB!
+  {
+    const auto spec = axd::model::make_preset_spec("gemma4-31b", T_NVFP4, T_NVFP4, T_NVFP4, T_NVFP4);
+    axd::plan::PlanOptions po;
+    po.max_context = 262144;
+    po.spec_window_m = 16;
+    po.kv_fp8_or_q8 = true;
+    po.drafter_vram_bytes = 1024ull * 1024 * 1024;  // Gemma 4 31B DFlash NVFP4 + INT8 KV (~0.85 GiB)
+    for (const char* cname : {"rtx5090-32g", "dgx-spark-128g"}) {
+      const auto sp = axd::plan::build_split_plan(spec, axd::plan::make_preset_card(cname), po);
+      AXD_EXPECT(sp.host_pinned_dma_bytes == 0 && sp.host_avx2_ram_bytes == 0 &&
+                     sp.attn_layers_in_vram == 60 && sp.ffn_vram_ratio >= 0.999,
+                 "Gemma 4 31B Pure NVFP4 + DFlash NVFP4 + 256K INT8 KV fits 100% Full-VRAM on flagship Blackwell");
+    }
+  }
+
+  std::printf(" [PASS] v0.3.0 Gemma 4 31B Consumer Blackwell Presets (Win16G-DFlash 16K/32K, Win12G-DFlash 32K, 5090/Spark 256K)\n");
+}
+
+void set_test_env_var(const char* k, const char* v) {
+#if defined(_WIN32)
+  (void)_putenv_s(k, v ? v : "");
+#else
+  if (v && *v) (void)setenv(k, v, 1);
+  else (void)unsetenv(k);
+#endif
+}
+
+void test_v030_community_ergonomics_and_defaults() {
+  const char* prev_bxd = std::getenv("BXD_DEFAULT_MAX_TOKENS");
+  const char* prev_vxd = std::getenv("VXD_DEFAULT_MAX_TOKENS");
+  const std::string saved_bxd = prev_bxd ? std::string(prev_bxd) : std::string();
+  const std::string saved_vxd = prev_vxd ? std::string(prev_vxd) : std::string();
+
+  set_test_env_var("BXD_DEFAULT_MAX_TOKENS", nullptr);
+  set_test_env_var("VXD_DEFAULT_MAX_TOKENS", nullptr);
+  AXD_EXPECT(axd::server::resolve_default_max_tokens() == 4096,
+             "OpenAI server default max_tokens is 4096 when unset (prevents thinking truncation)");
+
+  set_test_env_var("BXD_DEFAULT_MAX_TOKENS", "8192");
+  AXD_EXPECT(axd::server::resolve_default_max_tokens() == 8192,
+             "BXD_DEFAULT_MAX_TOKENS overrides default max_tokens cleanly");
+
+  set_test_env_var("BXD_DEFAULT_MAX_TOKENS", "invalid");
+  AXD_EXPECT(axd::server::resolve_default_max_tokens() == 4096,
+             "Invalid BXD_DEFAULT_MAX_TOKENS falls back safely to 4096");
+
+  set_test_env_var("BXD_DEFAULT_MAX_TOKENS", "99999999");
+  AXD_EXPECT(axd::server::resolve_default_max_tokens() == 1048576,
+             "Huge BXD_DEFAULT_MAX_TOKENS clamps cleanly at 1048576");
+
+  set_test_env_var("BXD_DEFAULT_MAX_TOKENS", saved_bxd.empty() ? nullptr : saved_bxd.c_str());
+  set_test_env_var("VXD_DEFAULT_MAX_TOKENS", saved_vxd.empty() ? nullptr : saved_vxd.c_str());
+
+  std::printf(" [PASS] v0.3.0 Community Ergonomics (Default max_tokens=4096 + BXD_DEFAULT_MAX_TOKENS override/clamp)\n");
+}
+
+void test_v030_dgx_spark_unified_and_dflash_m32() {
+  const uint32_t T_NVFP4 = static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4);
+  const auto spark = axd::plan::make_preset_card("dgx-spark-128g");
+  AXD_EXPECT(spark.is_unified && !spark.is_wddm && spark.cc_major == 12 && spark.cc_minor == 1 &&
+                 spark.vram_total_bytes == (128ull << 30),
+             "dgx-spark-128g marks Unified LPDDR5X sm_121a 128 GiB envelope");
+
+  // Muse-Glimmer-1.5-30B Pure NVFP4 + DFlash-2 NVFP4 (M=32) + 50L Vision Full-VRAM at 256K & 512K INT8 KV!
+  const auto muse_nv = axd::model::make_preset_spec("muse-glimmer-30b", T_NVFP4, T_NVFP4, T_NVFP4, T_NVFP4);
+  for (int ctx_test : {262144, 524288}) {
+    axd::plan::PlanOptions po;
+    po.max_context = ctx_test;
+    po.spec_window_m = 32;
+    po.kv_fp8_or_q8 = true;
+    po.drafter_vram_bytes = 1880ull * 1024 * 1024;
+    po.vision_vram_bytes = 1900ull * 1024 * 1024;
+    const auto sp = axd::plan::build_split_plan(muse_nv, spark, po);
+    AXD_EXPECT(sp.host_pinned_dma_bytes == 0 && sp.host_avx2_ram_bytes == 0 &&
+                   sp.attn_layers_in_vram == 52 && sp.ffn_vram_ratio == 1.0 &&
+                   sp.total_vram_used_bytes <= (26ull << 30),
+               "Muse-Glimmer 30B Pure NVFP4 + DFlash-2 NVFP4 (M=32) + 50L Vision + 256K/512K INT8 KV stays <26 GiB Full-Unified-RAM on DGX Spark");
+  }
+
+#if defined(AXD_HAVE_CUDA)
+  static_assert(axd::engine::kMaxSpecWindow == 32, "kMaxSpecWindow must support single-read NP=4 M=32 SpecTree");
+  static_assert(axd::spec::DFlashProposal::kMaxDraft == 31, "DFlashProposal::kMaxDraft must be 31");
+  static_assert(sizeof(axd::spec::DFlashProposal) <= 4096, "DFlashProposal D2H payload must fit in one 4 KiB page");
+  axd::spec::DFlashProposal prop{};
+  AXD_EXPECT(prop.n_draft == 0 && axd::spec::DFlashProposal::kRootTopK == 16 &&
+                 axd::spec::DFlashProposal::kStep1TopK == 8 && axd::spec::DFlashProposal::kStep2TopK == 6,
+             "DFlashProposal M=32 multi-branch ranks initialized cleanly");
+#endif
+
+  std::printf(" [PASS] v0.3.0 DGX Spark (GB10 sm_121a) 256K/512K Co-Resident NVFP4+DF2+Vision & M=32 SpecTree Invariants\n");
+}
+
+void test_v030_pr5_p1_regressions() {
+  // 1) P1 #3: Gemma 4 multimodal image span chunk-boundary planning, oversized span guard, & 1,089-tok SWA=1024 mask parity
+  {
+    std::vector<float> dummy_emb(2048 * 4, 0.25f);
+
+    // (a) Oversized Gemma 4 image span (`266 > pf_chunk_cap = 256`, e.g. BXD_MAX_BATCH=256 w/ un-clamped 266-tok span)
+    //     must fail fast instead of silently splitting bidirectional intra-image SWA attention!
+    const axd::engine::MultimodalEmbedSpan sp_266{6, 266, dummy_emb.data(), 4, 266 * 4};
+    bool threw_oversized = false;
+    try {
+      axd::engine::validate_prefill_mm_spans(
+          axd::model::Family::Gemma4, 4, 273, /*pf_chunk_cap=*/256,
+          std::span<const axd::engine::MultimodalEmbedSpan>(&sp_266, 1));
+    } catch (const std::exception&) {
+      threw_oversized = true;
+    }
+    AXD_EXPECT(threw_oversized, "Gemma 4 validate_prefill_mm_spans rejects image span > pf_chunk_cap cleanly");
+
+    // (b) BXD_MAX_BATCH=512 with 300 text tokens + <|image|> + 266 image tokens + <image|> (total 568):
+    //     must trim chunk 0 at offset 301 and keep all 266 image tokens together in chunk 1 (`301 + 267`).
+    const axd::engine::MultimodalEmbedSpan sp_cross512{301, 266, dummy_emb.data(), 4, 266 * 4};
+    const size_t c0_512 = axd::engine::plan_prefill_chunk_size(
+        axd::model::Family::Gemma4, 0, 568, 0, /*pf_chunk_cap=*/512, /*l2_adaptive=*/false,
+        std::span<const axd::engine::MultimodalEmbedSpan>(&sp_cross512, 1));
+    const size_t c1_512 = axd::engine::plan_prefill_chunk_size(
+        axd::model::Family::Gemma4, c0_512, 568, static_cast<int>(c0_512), /*pf_chunk_cap=*/512, /*l2_adaptive=*/false,
+        std::span<const axd::engine::MultimodalEmbedSpan>(&sp_cross512, 1));
+    AXD_EXPECT(c0_512 == 301 && c1_512 == 267,
+               "Gemma 4 pf_chunk_cap=512 trims preceding text chunk and keeps 266-token image unsplit");
+
+    // (c) DGX Spark GB10 (`pf_chunk_cap = 2048`, `l2_adaptive_pf_chunk = true`, `step_cap = 1024` for `seq_len < 24K`)
+    //     with 5 text tokens + <|image|> + 1,089 image tokens (`--vision-tokens 1120`) + <image|> (total 1,096):
+    //     chunk 0 trims to `6`, and chunk 1 promotes `step_cap` -> `2048` so all `1,089` image tokens stay in ONE chunk!
+    const axd::engine::MultimodalEmbedSpan sp_gb10_1089{6, 1089, dummy_emb.data(), 4, 1089 * 4};
+    axd::engine::validate_prefill_mm_spans(
+        axd::model::Family::Gemma4, 4, 1096, /*pf_chunk_cap=*/2048,
+        std::span<const axd::engine::MultimodalEmbedSpan>(&sp_gb10_1089, 1));
+    const size_t c0_gb10 = axd::engine::plan_prefill_chunk_size(
+        axd::model::Family::Gemma4, 0, 1096, 0, /*pf_chunk_cap=*/2048, /*l2_adaptive=*/true,
+        std::span<const axd::engine::MultimodalEmbedSpan>(&sp_gb10_1089, 1));
+    const size_t c1_gb10 = axd::engine::plan_prefill_chunk_size(
+        axd::model::Family::Gemma4, c0_gb10, 1096, static_cast<int>(c0_gb10), /*pf_chunk_cap=*/2048, /*l2_adaptive=*/true,
+        std::span<const axd::engine::MultimodalEmbedSpan>(&sp_gb10_1089, 1));
+    AXD_EXPECT(c0_gb10 == 6 && c1_gb10 == 1090,
+               "GB10 l2_adaptive_pf_chunk promotes step_cap 1024->2048 at image boundary to keep 1,089-tok image intact");
+
+    // (d) P1 #4 Host Invariants: `skip_lm_head = true` intermediate 5-token prefill chunk is BOTH barred from
+    //     decode CUDA Graph capture (`can_use_full_vram_decode_graph == false`) AND strictly distinct in `DecodeGraphKey`
+    //     from a 5-token final prefill (`skip_lm_head = false`).
+    AXD_EXPECT(!axd::engine::can_use_full_vram_decode_graph(
+                   /*is_prefill_chunk=*/false, /*skip_lm_head=*/true, /*has_offload_slices=*/false,
+                   /*has_mm_spans=*/false, /*M=*/5, /*has_step_meta_buffers=*/true),
+               "Intermediate prefill chunk (skip_lm_head=true) never enters decode CUDA Graph cache");
+    AXD_EXPECT(axd::engine::can_use_full_vram_decode_graph(
+                   /*is_prefill_chunk=*/false, /*skip_lm_head=*/false, /*has_offload_slices=*/false,
+                   /*has_mm_spans=*/false, /*M=*/5, /*has_step_meta_buffers=*/true),
+               "Final Full-VRAM M<=32 step (skip_lm_head=false) remains eligible for CUDA Graph capture");
+    const auto k_inter = axd::engine::make_decode_graph_key(
+        5, false, false, false, /*last_token_logits_only=*/true, false, false, false, false, 0,
+        /*skip_lm_head=*/true, /*has_vision_bidir=*/false);
+    const auto k_final = axd::engine::make_decode_graph_key(
+        5, false, false, false, /*last_token_logits_only=*/true, false, false, false, false, 0,
+        /*skip_lm_head=*/false, /*has_vision_bidir=*/false);
+    const auto k_vbid = axd::engine::make_decode_graph_key(
+        5, false, false, false, /*last_token_logits_only=*/true, false, false, false, false, 0,
+        /*skip_lm_head=*/false, /*has_vision_bidir=*/true);
+    AXD_EXPECT(!(k_inter == k_final) && !(k_final == k_vbid),
+               "DecodeGraphKey distinguishes skip_lm_head and has_vision_bidir");
+
+    // (e) Exact Gemma 4 Local-SWA (`sliding_window = 1024`) + `1,089`-token image (`[6, 1095)`) mask check:
+    //     Must enforce `AND(|pq - t| < 1024, (t <= pq) || same_image)` across all 1,096 x 1,096 pairs!
+    //     In particular, `pq = 1094` (last image token, `img_idx = 1088`) must BLOCK `t = 6..70` (`img_idx = 0..64`)
+    //     and ALLOW `t = 71..1094` (`img_idx = 65..1088`); `pq = 6` (`img_idx = 0`) must ALLOW `t = 6..1029` and BLOCK `t = 1030..1094`.
+    constexpr int kSeq = 1096;
+    constexpr int kWin = 1024;
+    std::vector<int> vbid(kSeq, -1);
+    for (int i = 6; i < 6 + 1089; ++i) vbid[static_cast<size_t>(i)] = 0;
+    int mask_mismatches = 0;
+    for (int pq = 0; pq < kSeq; ++pq) {
+      const int mp = std::max(0, pq - kWin + 1);
+      int cta_end = std::min(kSeq, pq + 1);
+      if (vbid[static_cast<size_t>(pq)] >= 0) {
+        const int win_end = std::min(kSeq, pq + kWin);
+        while (cta_end < win_end && vbid[static_cast<size_t>(cta_end)] == vbid[static_cast<size_t>(pq)]) ++cta_end;
+      }
+      for (int t = 0; t < kSeq; ++t) {
+        const bool got = axd::model::gemma4_flash_prefill_mask_allows(
+            t, pq, mp, cta_end, vbid[static_cast<size_t>(pq)], vbid[static_cast<size_t>(t)], /*is_sliding=*/true, kWin);
+        const bool same_img = (vbid[static_cast<size_t>(pq)] >= 0 && vbid[static_cast<size_t>(pq)] == vbid[static_cast<size_t>(t)]);
+        const bool in_swa = (t > pq - kWin) && (t < pq + kWin);
+        const bool expected = in_swa && ((t <= pq) || same_img);
+        if (got != expected) ++mask_mismatches;
+      }
+    }
+    AXD_EXPECT(mask_mismatches == 0,
+               "Gemma 4 1,089-tok image SWA=1024 mask matches AND(sliding_window, OR(causal, blockwise)) across 1,201,216 pairs");
+  }
+
+#if defined(AXD_HAVE_CUDA)
+  // 2) P1 #1: Production `build_dflash_verification_tree` + `verify_specinfer_tree_sample` at `T = 1.0`, `--spec-m 3`
+  //    on the exact 2-step DFlash-1 counterexample (`q1 = (0.57, 0.43)`, `q2` Top-16 `mass = 0.20` w/ `0.90/0.10` split).
+  //    Sample-dependent dynamic EV pruning previously biased `P(tok2 == 3 | tok1 == 1)` from `0.9000` -> `0.9902`!
+  {
+    constexpr int V = 8;
+    constexpr int kTopK = 2;
+    const float temp = 1.0f;
+    // Node 0 (`root = 0`) -> target P(1)=0.57, P(2)=0.43; Node 1 (`tok1 = 1`) -> target P(3)=0.90, P(4)=0.10!
+    float logits[3 * V];
+    for (float& v : logits) v = -30.0f;
+    logits[0 * V + 1] = std::log(0.57f);
+    logits[0 * V + 2] = std::log(0.43f);
+    logits[1 * V + 3] = std::log(0.90f);
+    logits[1 * V + 4] = std::log(0.10f);
+    logits[2 * V + 5] = 0.0f;
+
+    const int32_t sparse_ids[2 * kTopK] = {1, 2, 3, 4};
+    const float sparse_probs[2 * kTopK] = {0.57f, 0.43f, 0.90f, 0.10f};
+    const float u0_pos0 = std::log(0.57f), u1_pos0 = std::log(0.43f);
+    const float u0_pos1 = std::log(0.90f), u1_pos1 = std::log(0.10f);
+    const float mass0 = 1.00f, mass1 = 0.20f;
+    const float p_best0 = 0.57f, p_best1 = 0.20f * 0.90f;  // 0.18f > 0.85 * 0.20 = 0.17f!
+
+    std::mt19937_64 rng(20261222ULL);
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    const int trials = 160000;
+    int tok1_hits = 0;
+    int tok2_is_3 = 0;
+    bool all_chains_unpruned = true;
+
+    axd::engine::TreeWindow tree;
+    std::vector<axd::spec::JsonGrammarState> node_states;
+    std::vector<int32_t> node_stoch;
+    std::vector<int32_t> acc;
+
+    for (int t = 0; t < trials; ++t) {
+      const int c0 = (u01(rng) < 0.57) ? 0 : 1;
+      const int c1 = (u01(rng) < 0.90) ? 0 : 1;
+
+      axd::spec::DFlashProposal prop{};
+      for (int i = 0; i < axd::spec::DFlashProposal::kRootTopK; ++i) prop.root_rank_tok[i] = -1;
+      for (int i = 0; i < axd::spec::DFlashProposal::kStep1TopK; ++i) prop.step1_rank_tok[i] = -1;
+      for (int i = 0; i < axd::spec::DFlashProposal::kStep2TopK; ++i) prop.step2_rank_tok[i] = -1;
+      for (int i = 0; i < axd::spec::DFlashProposal::kStep3TopK; ++i) prop.step3_rank_tok[i] = -1;
+      for (int i = 0; i < axd::spec::DFlashProposal::kMaxDraft; ++i) {
+        prop.alt_tok[i] = -1;
+        prop.alt_cont1[i] = -1;
+        prop.alt_cont2[i] = -1;
+      }
+      prop.n_draft = 2;
+
+      // Exact `k_dflash1_build_proposal` formulas (`dflash_drafter.cu:1256-1304`):
+      const float u_c0 = (c0 == 0) ? u0_pos0 : u1_pos0;
+      const float u_s0 = (c0 == 0) ? u1_pos0 : u0_pos0;
+      prop.toks[0] = sparse_ids[c0];
+      prop.probs[0] = std::max(p_best0 * std::exp(u_c0 - u0_pos0), std::min(mass0, 0.85f * mass0));
+      prop.alt_tok[0] = sparse_ids[1 - c0];
+      prop.alt_prob[0] = p_best0 * std::exp(u_s0 - u0_pos0);
+      prop.root_rank_tok[0] = prop.toks[0];
+      prop.root_rank_prob[0] = prop.probs[0];
+      prop.root_rank_tok[1] = prop.alt_tok[0];
+      prop.root_rank_prob[1] = prop.alt_prob[0];
+
+      const float u_c1 = (c1 == 0) ? u0_pos1 : u1_pos1;
+      const float u_s1 = (c1 == 0) ? u1_pos1 : u0_pos1;
+      prop.toks[1] = sparse_ids[2 + c1];
+      prop.probs[1] = std::max(p_best1 * std::exp(u_c1 - u0_pos1), std::min(mass1, 0.85f * mass1));
+      prop.alt_tok[1] = sparse_ids[2 + (1 - c1)];
+      prop.alt_prob[1] = p_best1 * std::exp(u_s1 - u0_pos1);
+      prop.step1_rank_tok[0] = prop.toks[1];
+      prop.step1_rank_prob[0] = prop.probs[1];
+      prop.step1_rank_tok[1] = prop.alt_tok[1];
+      prop.step1_rank_prob[1] = prop.alt_prob[1];
+
+      axd::spec::DFlashTreeBuildInput tbi;
+      tbi.cur_tok = 0;
+      tbi.win_budget = 3;  // `--spec-m 3`
+      tbi.greedy = false;  // `--temp 1.0`
+      tbi.force_full_chain = false;
+      tbi.dms = 1.0;
+
+      int prim_len = 0, er_leaf = -1, er_step = -1;
+      axd::spec::build_dflash_verification_tree(
+          prop, tbi, [](int32_t) { return false; }, [](int) { return 1.0; },
+          tree, node_states, node_stoch, prim_len, er_leaf, er_step);
+      if (prim_len != 2 || tree.tokens.size() != 3 || node_stoch[1] != 0 || node_stoch[2] != 1) {
+        all_chains_unpruned = false;
+      }
+
+      // Dynamic `target_logits` row 1 depends on `tree.tokens[1]` (1 vs 2):
+      float step_logits[3 * V];
+      std::memcpy(step_logits, logits, sizeof(logits));
+      if (tree.tokens[1] != 1) {
+        for (int v = 0; v < V; ++v) step_logits[1 * V + v] = -30.0f;
+        step_logits[1 * V + 6] = 0.0f;
+      }
+
+      int32_t bonus = -1;
+      axd::spec::verify_specinfer_tree_sample(
+          tree, step_logits, V, temp, node_stoch.data(),
+          sparse_ids, sparse_probs, kTopK, nullptr,
+          er_leaf, er_step, 10, [](int32_t) { return false; }, rng, acc, bonus);
+
+      const int32_t out1 = (acc.size() >= 2) ? tree.tokens[static_cast<size_t>(acc[1])] : bonus;
+      if (out1 == 1 && acc.size() >= 2 && acc[1] == 1) {
+        ++tok1_hits;
+        const int32_t out2 = (acc.size() >= 3) ? tree.tokens[static_cast<size_t>(acc[2])] : bonus;
+        if (out2 == 3) ++tok2_is_3;
+      }
+    }
+
+    const double emp_p3 = (tok1_hits > 0) ? (static_cast<double>(tok2_is_3) / tok1_hits) : 0.0;
+    AXD_EXPECT(all_chains_unpruned && tok1_hits > 80000 && std::fabs(emp_p3 - 0.90) < 0.007,
+               "DFlash-1 T=1.0 dynamic tree builder preserves unpruned chain & exact 0.90 target probability");
+    std::printf(" [PASS] v0.3.0 P1 #1 DFlash-1 T=1.0 Unbiasedness (160K trials: emp_P(3|1)=%.4f vs 0.9000, unpruned=%d)\n",
+                emp_p3, all_chains_unpruned ? 1 : 0);
+  }
+
+  // 3) P1 #4 & P1 #3 Live GPU Verification (when a CUDA GPU is present):
+  //    (a) CUDA Graph cache collision test (`2x` [5 text + 64 image] prefill -> `reset_kv()` -> `3x` [5 text only] prefill
+  //        with `last_logits_out == nullptr` vs `BXD_DISABLE_CUDA_GRAPH=1` reference).
+  //    (b) Live Gemma 4 Layer-0 SWA bidirectional intra-image attention vs causal text prefix (`M = 10 < 16` & `M = 24 >= 16`).
+  int n_cuda_dev = 0;
+  if (cudaGetDeviceCount(&n_cuda_dev) == cudaSuccess && n_cuda_dev > 0) {
+    const char* prev_mb = std::getenv("BXD_MAX_BATCH");
+    const char* prev_ng = std::getenv("BXD_DISABLE_CUDA_GRAPH");
+    const std::string saved_mb = prev_mb ? std::string(prev_mb) : std::string();
+    const std::string saved_ng = prev_ng ? std::string(prev_ng) : std::string();
+
+    const auto syn = axd::ref::make_synthetic_gemma4_fitq(
+        2, 256, 512, 64, static_cast<uint32_t>(vx::GgmlType::FITQ_T4), /*swa_window=*/64, /*use_gpu_encoder=*/false);
+    axd::plan::PlanOptions po;
+    po.max_context = 512;
+    po.spec_window_m = 16;
+    po.kv_fp8_or_q8 = true;
+    const auto full_plan = axd::plan::build_split_plan(syn.spec, axd::plan::make_preset_card("rtx3090-24g"), po);
+
+    axd::engine::EngineConfig ecfg;
+    ecfg.device = 0;
+    ecfg.max_context = 512;
+
+    set_test_env_var("BXD_MAX_BATCH", "256");
+    set_test_env_var("BXD_DISABLE_CUDA_GRAPH", "1");
+    axd::engine::HybridDenseEngine eng_nograph(syn, full_plan, ecfg);
+
+    set_test_env_var("BXD_DISABLE_CUDA_GRAPH", nullptr);
+    axd::engine::HybridDenseEngine eng_graph(syn, full_plan, ecfg);
+
+    set_test_env_var("BXD_MAX_BATCH", saved_mb.empty() ? nullptr : saved_mb.c_str());
+    set_test_env_var("BXD_DISABLE_CUDA_GRAPH", saved_ng.empty() ? nullptr : saved_ng.c_str());
+
+    // Probe whether this binary includes a runnable cubin/PTX for Device 0 (e.g. skip live kernel run cleanly when a
+    // `-DBXD_CUDA_ARCH=120a-real` Blackwell-only binary runs host tests on an Ampere/Ada CI or dev machine).
+    (void)cudaGetLastError();
+    const int32_t probe_toks[2] = {1, 2};
+    (void)eng_nograph.prefill(probe_toks, nullptr);
+    const cudaError_t probe_err = cudaGetLastError();
+    if (probe_err == cudaErrorNoKernelImageForDevice || probe_err == cudaErrorInvalidDeviceFunction) {
+      cudaDeviceProp dprop{};
+      (void)cudaGetDeviceProperties(&dprop, 0);
+      std::printf(" [SKIP] Live GPU kernel subtest skipped (binary compiled for Blackwell cubin, local GPU is %s sm_%d%d)\n",
+                  dprop.name, dprop.major, dprop.minor);
+    } else {
+      AXD_EXPECT(probe_err == cudaSuccess, "Live GPU synthetic Gemma 4 prefill probe succeeded");
+
+      // Exact Codex P1 #4 reproduction:
+      // 5 prefix tokens (`0..4`) + 252 image tokens (`5 + 252 > 256` -> trims chunk 0 to `5` tokens with `skip_lm_head = true`!).
+      std::vector<int32_t> mm_prompt(5 + 252 + 1, 7);
+      for (int i = 0; i < 5; ++i) mm_prompt[static_cast<size_t>(i)] = 10 + i;
+      std::vector<float> img_emb(252 * 256, 0.05f);
+      for (size_t i = 0; i < img_emb.size(); ++i) {
+        img_emb[i] = 0.08f * std::sin(0.013f * static_cast<float>(i));
+      }
+      const axd::engine::MultimodalEmbedSpan mm_sp{5, 252, img_emb.data(), 256, img_emb.size()};
+      for (int rep = 0; rep < 2; ++rep) {
+        eng_nograph.reset_kv();
+        eng_graph.reset_kv();
+        const int32_t t_ng = eng_nograph.prefill(
+            mm_prompt, nullptr, std::span<const axd::engine::MultimodalEmbedSpan>(&mm_sp, 1));
+        const int32_t t_gr = eng_graph.prefill(
+            mm_prompt, nullptr, std::span<const axd::engine::MultimodalEmbedSpan>(&mm_sp, 1));
+        AXD_EXPECT(t_gr == t_ng, "Gemma 4 chunked multimodal prefill matches BXD_DISABLE_CUDA_GRAPH=1");
+      }
+
+      // Now prefill distinct 5-token text-only prompts (`last_logits_out == nullptr`) across 3 repetitions (eager + capture + replay):
+      const int32_t txt_a[5] = {2, 19, 31, 44, 53};
+      const int32_t txt_b[5] = {61, 14, 27, 8, 39};
+      eng_nograph.reset_kv();
+      const int32_t ref_a = eng_nograph.prefill(txt_a, nullptr);
+      eng_nograph.reset_kv();
+      const int32_t ref_b = eng_nograph.prefill(txt_b, nullptr);
+
+      bool graph_matches_all = true;
+      for (int rep = 0; rep < 3; ++rep) {
+        eng_graph.reset_kv();
+        if (eng_graph.prefill(txt_a, nullptr) != ref_a) graph_matches_all = false;
+        eng_graph.reset_kv();
+        if (eng_graph.prefill(txt_b, nullptr) != ref_b) graph_matches_all = false;
+      }
+      AXD_EXPECT(graph_matches_all,
+                 "5-token final prefill never collides with 5-token skip_lm_head intermediate prefill CUDA Graph");
+
+      // Verify Gemma 4 Layer-0 SWA bidirectional intra-image attention even on compact `M = 10 < 16` chunks:
+      const int32_t tap_l0[1] = {0};
+      std::vector<uint16_t> tap_a(10 * 256, 0), tap_b(10 * 256, 0);
+      eng_nograph.configure_target_taps(tap_l0, [&](const uint16_t* d_taps, int, int cnt) {
+        (void)cudaMemcpy(tap_a.data(), d_taps, static_cast<size_t>(cnt) * 256 * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+      });
+      const int32_t short_mm[10] = {3, 4, 9, 9, 9, 9, 9, 9, 5, 6};
+      std::vector<float> short_img_a(6 * 256, 0.0f);
+      for (size_t i = 0; i < short_img_a.size(); ++i) short_img_a[i] = 0.15f * std::cos(0.03f * static_cast<float>(i));
+      std::vector<float> short_img_b = short_img_a;
+      for (int d = 0; d < 256; ++d) short_img_b[5 * 256 + d] = -0.35f * std::sin(0.07f * static_cast<float>(d) + 1.0f);
+
+      const axd::engine::MultimodalEmbedSpan sp_a{2, 6, short_img_a.data(), 256, short_img_a.size()};
+      const axd::engine::MultimodalEmbedSpan sp_b{2, 6, short_img_b.data(), 256, short_img_b.size()};
+      eng_nograph.reset_kv();
+      (void)eng_nograph.prefill(short_mm, nullptr, std::span<const axd::engine::MultimodalEmbedSpan>(&sp_a, 1));
+
+      eng_nograph.configure_target_taps(tap_l0, [&](const uint16_t* d_taps, int, int cnt) {
+        (void)cudaMemcpy(tap_b.data(), d_taps, static_cast<size_t>(cnt) * 256 * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+      });
+      eng_nograph.reset_kv();
+      (void)eng_nograph.prefill(short_mm, nullptr, std::span<const axd::engine::MultimodalEmbedSpan>(&sp_b, 1));
+      eng_nograph.configure_target_taps(tap_l0, {});
+
+      int diff_text_pos1 = 0;
+      int diff_img_pos2 = 0;
+      for (int d = 0; d < 256; ++d) {
+        if (tap_a[1 * 256 + d] != tap_b[1 * 256 + d]) ++diff_text_pos1;
+        if (tap_a[2 * 256 + d] != tap_b[2 * 256 + d]) ++diff_img_pos2;
+      }
+      AXD_EXPECT(diff_text_pos1 == 0 && diff_img_pos2 > 32,
+                 "Gemma 4 Layer-0 SWA attends bidirectionally inside image span [2,8) (even M<16) while keeping text pos 1 causal");
+      std::printf(" [PASS] v0.3.0 P1 #3/#4 Live GPU CUDA Graph Key Isolation & Gemma 4 Bidirectional Image SWA (text_diff=%d, img0_diff=%d/256)\n",
+                  diff_text_pos1, diff_img_pos2);
+    }
+  }
+#endif
+
+  std::printf(" [PASS] v0.3.0 PR #5 P1 Regressions (Gemma 4 Image Chunk Boundaries, DFlash T>0 Unbiasedness, CUDA Graph Key)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2806,6 +3577,11 @@ int main() {
     test_dense_multimodel_rope_and_presets();
     test_v020_ggml_all_formats_spark_dense_and_tags();
     test_v020_pr3_p1_regressions();
+    test_v030_gemma4_chat_reasoning_and_tools();
+    test_v030_gemma4_blackwell_presets();
+    test_v030_community_ergonomics_and_defaults();
+    test_v030_dgx_spark_unified_and_dflash_m32();
+    test_v030_pr5_p1_regressions();
 #if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();

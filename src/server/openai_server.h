@@ -242,6 +242,68 @@ class MuseOutputStreamParser {
 // or array of tool calls) into OpenAI-compatible `ToolCall` structs.
 std::vector<ToolCall> parse_json_tool_calls(std::string_view text);
 
+// Parses a native Gemma 4 `<|tool_call>call:name{k:<|"|>v<|"|>,n:42}<tool_call|>` payload (recursive-descent
+// parser converting Gemma 4's unquoted keys and `<|"|>`-delimited strings into strict RFC 8259 JSON `arguments`).
+// Falls back to `parse_json_tool_calls` if a fine-tuned Gemma 4 variant emits JSON inside `<|tool_call>`.
+// Returns empty vector on malformed or truncated payloads (e.g. hit `max_tokens`).
+std::vector<ToolCall> parse_gemma4_tool_calls(std::string_view text);
+
+struct Gemma4ControlTokens {
+  int32_t channel_open_id = -1;     // `<|channel>`
+  int32_t channel_close_id = -1;    // `<channel|>`
+  int32_t tool_call_open_id = -1;   // `<|tool_call>`
+  int32_t tool_call_close_id = -1;  // `<tool_call|>`
+  int32_t tool_resp_open_id = -1;   // `<|tool_response>`
+  int32_t tool_resp_close_id = -1;  // `<tool_response|>`
+  int32_t quote_escape_id = -1;     // `<|"|>`
+};
+
+// Native streaming output parser for Gemma 4 (`<|channel>thought\n...<channel|>`, `<|tool_call>call:...<tool_call|>`,
+// `<|"|>`, and `<|tool_response>...<tool_response|>`).
+// Handles BOTH special-token-ID streaming (`push_token`, preventing `skip_special` from dropping `<|"|>` or markers)
+// AND raw text streaming (`push_text`) through a unified prefix-holdback state machine with 0% reasoning/tag leak.
+class Gemma4OutputStreamParser {
+ public:
+  Gemma4OutputStreamParser(const tok::Tokenizer* tok,
+                           Gemma4ControlTokens ctrl = {},
+                           bool parse_channels = true,
+                           bool initial_in_thought = false,
+                           std::vector<ToolDef> tools = {},
+                           bool tools_enabled = false,
+                           ToolChoiceMode tool_choice = ToolChoiceMode::Auto,
+                           std::string forced_tool_name = "",
+                           bool parallel_tool_calls = true);
+
+  void push_token(int32_t tok_id, MuseParsedChunk& out);
+  void push_text(std::string_view text, MuseParsedChunk& out);
+  void finish(MuseParsedChunk& out);
+
+ private:
+  enum class State : uint8_t { Content, ChannelName, Thought, ChannelOther, ToolCall, DiscardToolResp };
+
+  void process(MuseParsedChunk& out, bool final_flush);
+  void emit_content(std::string_view s, MuseParsedChunk& out);
+  void emit_reasoning(std::string_view s, MuseParsedChunk& out);
+  void emit_parsed_tool_calls(std::vector<ToolCall>& parsed, MuseParsedChunk& out);
+
+  std::unique_ptr<tok::StreamDecoder> dec_;
+  Gemma4ControlTokens ctrl_;
+  bool parse_channels_ = true;
+  std::vector<ToolDef> tools_;
+  bool tools_enabled_ = false;
+  ToolChoiceMode tool_choice_ = ToolChoiceMode::Auto;
+  std::string forced_tool_name_;
+  bool parallel_tool_calls_ = true;
+  size_t emitted_tool_calls_ = 0;
+
+  State state_ = State::Content;
+  std::string buf_;
+  bool trim_leading_content_nl_ = false;
+  bool has_emitted_content_ = false;
+  bool has_emitted_reasoning_ = false;
+  bool reasoning_seg_started_ = false;
+};
+
 // Universal streaming output parser for non-Muse Dense models (Qwen 2.5/3, DeepSeek-R1-Distill, Llama 3/4,
 // Mistral/Devstral/Codestral, Phi-3/4, Gemma 2/3/4, GenericDense):
 //   - Separates `<think>...</think>` and `<thought>...</thought>` into `reasoning_delta` with exact partial-tag
@@ -307,6 +369,9 @@ class StopSequenceFilter {
   bool hit_ = false;
 };
 
+// Resolves default `max_tokens` for OpenAI endpoints & Playground (`4096`, overridable via `BXD_DEFAULT_MAX_TOKENS`).
+int resolve_default_max_tokens();
+
 #if defined(AXD_HAVE_CUDA)
 
 // Expands each single `vision_spec.image_token_id` (`<|patch|>`) placeholder in `raw_prompt_ids` into
@@ -370,6 +435,7 @@ class OpenAIServer {
   int32_t start_tok_id_ = -1;          // `<|start|>` on Muse Glimmer
   int32_t thought_end_tok_id_ = -1;    // `<channel|>` (Gemma 4) or `<|eom|>` (Muse Glimmer)
   int32_t content_start_tok_id_ = -1;  // `<|message|>` on Muse Glimmer
+  Gemma4ControlTokens gemma4_ctrl_;    // Native Gemma 4 control token IDs
   int32_t think_open_tok_id_ = -1;     // `<think>` special token (Qwen3 / DeepSeek-R1 / Phi-4-reasoning)
   int32_t think_close_tok_id_ = -1;    // `</think>` special token
   int32_t thought_open_tok_id_ = -1;   // `<thought>` special token

@@ -790,7 +790,7 @@ std::string format_split_plan(const model::DenseModelSpec& m, const SplitPlan& p
 
   std::string out;
   out += std::format("================================================================================\n");
-  out += std::format(" BlackwellXceed-Dense v0.2 (`bxd`) sm_120a / sm_121a Full-VRAM & Hybrid Plan\n");
+  out += std::format(" BlackwellXceed-Dense v0.3 (`bxd`) sm_120a / sm_121a Full-VRAM & Hybrid Plan\n");
   out += std::format("================================================================================\n");
   out += std::format(" Model          : {} ({}, {}, {:.2f}B params, {} layers)\n",
                      m.name, model::family_name(m.family), model::act_name(m.act),

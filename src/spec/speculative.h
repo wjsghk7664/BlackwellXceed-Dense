@@ -115,6 +115,44 @@ void verify_specinfer_tree_sample(const engine::TreeWindow& tree,
                                   int top_k = 0,
                                   float min_p = 0.0f);
 
+class TokenRecyclingCache;
+
+struct DFlashTreeBuildInput {
+  int32_t cur_tok = 0;
+  int32_t prev_root_tok = -1;
+  int win_budget = 16;
+  bool greedy = true;
+  bool force_full_chain = false;
+  bool prose_now = false;
+  float eff_relax_r = 0.0f;
+  bool gram_jump_on = true;
+  bool dflash_suffix_on = false;
+  const JsonSchemaGrammar* grammar = nullptr;
+  JsonGrammarState g_state = {};
+  const int32_t* df_sparse_ids = nullptr;
+  int sel_top_k = 0;
+  const SuffixTreeDrafter* suffix_drafter = nullptr;
+  TokenRecyclingCache* recycling = nullptr;
+  double dms = 1.0;
+  double ema_pred_p0 = 0.78;
+  double ema_true_hit0 = 0.78;
+  int cal_obs = 0;
+};
+
+// Builds the verification tree from a `DFlashProposal` (`DFlash-1` or `DFlash-2`).
+// At `T > 0` (`!in.greedy`), strictly preserves the full unpruned stochastic chain (`in.force_full_chain || !in.greedy`)
+// so sample-dependent EV pruning / branch competition can never bias SpecInfer rejection sampling.
+void build_dflash_verification_tree(const DFlashProposal& df_prop,
+                                    const DFlashTreeBuildInput& in,
+                                    const std::function<bool(int32_t)>& is_stop_tok,
+                                    const std::function<double(int)>& estimate_verify_ms,
+                                    engine::TreeWindow& tree_out,
+                                    std::vector<JsonGrammarState>& node_states_out,
+                                    std::vector<int32_t>& node_stoch_step_out,
+                                    int& primary_chain_len_out,
+                                    int& early_reject_leaf_out,
+                                    int& early_reject_step_out);
+
 SpecResult generate_speculative(engine::HybridDenseEngine& target,
                                 engine::HybridDenseEngine* companion_drafter,
                                 std::span<const int32_t> prompt,

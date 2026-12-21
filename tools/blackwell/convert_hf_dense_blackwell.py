@@ -11,6 +11,7 @@ for ALL Dense HuggingFace Checkpoints (ModelOpt NVFP4 OR BF16/F16/F32):
 Presets:
   - `--preset nvfp4`:         All-NVFP4 (4.50 bpw; 100% bit-exact lossless copy on ModelOpt NVFP4 tensors!)
   - `--preset win16g`:        NVFP4 Attn/Head/Embd + VTQ_T3P5 FFN (3.78 bpw — RTX 5060 Ti/5080 16GB WDDM!)
+  - `--preset win16g-dflash`: VTQ_T3P5 Attn/GlobFFN/Head + VTQ_T3 LocFFN (3.35 bpw — 16GB WDDM + DFlash + 16K/32K!)
   - `--preset win12g`:        NVFP4 Embd + VTQ_T3P5 Head + VTQ_T3 Attn/FFN (3.15 bpw — RTX 5070 12GB WDDM!)
   - `--preset win12g-dflash`: NVFP4 Embd + VTQ_T3P5 Head + VTQ_T3 Attn/GlobFFN + VTQ_T2P5 LocFFN (2.85 bpw)
 
@@ -62,6 +63,13 @@ PRESETS = {
         "global_ffn": "VTQ_T3P5",
         "head": "NVFP4",
         "embd": "NVFP4",
+    },
+    "win16g-dflash": {
+        "attn": "VTQ_T3P5",
+        "ffn": "VTQ_T3",
+        "global_ffn": "VTQ_T3P5",
+        "head": "VTQ_T3P5",
+        "embd": "VTQ_T3P5",
     },
     "win12g": {
         "attn": "VTQ_T3",
@@ -448,17 +456,17 @@ def main():
             raise ValueError(f"Unsupported target tier: {target_tier}")
         return True
 
-    tied = bool(tcfg.get("tie_word_embeddings", cfg_raw.get("tie_word_embeddings", False)))
+    head_hf = "lm_head.weight" if "lm_head.weight" in tensors else (prefix + "lm_head.weight")
+    has_separate_head = head_hf in tensors
+    tied = bool(tcfg.get("tie_word_embeddings", cfg_raw.get("tie_word_embeddings", not has_separate_head))) or (not has_separate_head)
     # When tied_lm_head=True (e.g. Gemma 4), token_embd IS output_head -> use head_t!
     eff_embd_t = head_t if tied else embd_t
     if not add_weight_2d(prefix + "embed_tokens.weight", "token_embd.weight", eff_embd_t):
         raise KeyError(f"Missing {prefix}embed_tokens.weight")
     if not add_norm_tensor(prefix + "norm.weight", "output_norm.weight", centered_norm=centered_final_norm):
         raise KeyError(f"Missing {prefix}norm.weight")
-    if not tied:
-        head_hf = "lm_head.weight" if "lm_head.weight" in tensors else (prefix + "lm_head.weight")
-        if head_hf in tensors:
-            add_weight_2d(head_hf, "output.weight", head_t)
+    if not tied and has_separate_head:
+        add_weight_2d(head_hf, "output.weight", head_t)
 
     qk_scale = float(tcfg.get("qk_scale_factor", 3.87))
     for l in range(n_layer):

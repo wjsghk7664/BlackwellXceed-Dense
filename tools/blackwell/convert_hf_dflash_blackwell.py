@@ -123,9 +123,9 @@ def main():
         or 1000000.0
     )
     swa_win = int(cfg.get("sliding_window") or 0)
-    softcap = float(dcfg.get("final_logit_softcapping", cfg.get("final_logit_softcapping") or 0.0))
-    in_emb_scale = float(dcfg.get("input_embedding_scale", cfg.get("input_embedding_scale", 0.0)))
-    out_mult = float(dcfg.get("output_multiplier", cfg.get("output_multiplier", 1.0)))
+    softcap = float(dcfg.get("final_logit_softcapping") or cfg.get("final_logit_softcapping") or 0.0)
+    in_emb_scale = float(dcfg.get("input_embedding_scale") or cfg.get("input_embedding_scale") or 0.0)
+    out_mult = float(dcfg.get("output_multiplier") or cfg.get("output_multiplier") or 1.0)
     layer_types = [str(x) for x in cfg.get("layer_types", ["full_attention"] * n_layer)]
     conv_k = int(dcfg.get("conv_kernel_size", cfg.get("conv_kernel_size", 0)) or 0)
     conv_g = int(dcfg.get("conv_group_size", cfg.get("conv_group_size", 0)) or 0)
@@ -152,8 +152,9 @@ def main():
         kv_f32("dflash.input_embedding_scale", in_emb_scale),
         kv_f32("dflash.output_multiplier", out_mult),
     ]
-    if "is_causal" in cfg and cfg["is_causal"] is not None:
-        kvs.append(kv_bool("dflash.attention.causal", bool(cfg["is_causal"])))
+    causal_val = dcfg.get("is_causal", cfg.get("is_causal"))
+    if causal_val is not None:
+        kvs.append(kv_bool("dflash.attention.causal", bool(causal_val)))
     if conv_k > 0 and conv_g > 0:
         kvs.append(kv_u32("dflash.conv_kernel_size", conv_k))
         kvs.append(kv_u32("dflash.conv_group_size", conv_g))
@@ -298,7 +299,7 @@ def main():
         cur_off += p["dst_nbytes"]
 
     print(
-        f"[Blackwell DFlash-2 Plan] mode={args.mode}, codebooks={args.codebook_type} "
+        f"[Blackwell {'DFlash-2' if is_dflash2 else 'DFlash'} Plan] mode={args.mode}, codebooks={args.codebook_type} "
         f"({len(plan)} tensors, {cur_off / (1024**3):.2f} GiB) -> {out_path}",
         flush=True,
     )
