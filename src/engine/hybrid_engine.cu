@@ -182,6 +182,7 @@ struct DecodeGraphKey {
   uint8_t want_top20 = 0;
   uint8_t has_taps = 0;
   uint8_t vtq_gpu_embd = 0;
+  uint8_t kv_split_bucket = 0;
   bool operator==(const DecodeGraphKey& o) const = default;
 };
 
@@ -460,8 +461,14 @@ struct HybridDenseEngine::Impl {
   int max_batch = kPrefillChunkSize;
   int max_q_dim = 0;
   int max_kv_dim = 0;
+  int max_head_dim = 0;
   int max_n_ff = 0;
   int max_n_cpu = 0;
+  int max_splitkv_slots = 0;
+  float* d_splitkv_out = nullptr;
+  float2* d_splitkv_ml = nullptr;
+  int32_t* d_vision_block_id = nullptr;
+  std::vector<int32_t> h_vision_block_id;
 
   float* d_x = nullptr;
   float* d_x_norm = nullptr;
@@ -783,6 +790,7 @@ struct HybridDenseEngine::Impl {
 
       max_q_dim = std::max(max_q_dim, ls.q_dim());
       max_kv_dim = std::max(max_kv_dim, ls.kv_dim());
+      max_head_dim = std::max(max_head_dim, ls.head_dim);
       max_n_ff = std::max(max_n_ff, ls.n_ff);
 
       rt.d_attn_norm = upload_fp32_vec(lw.attn_norm);
@@ -1318,6 +1326,22 @@ struct HybridDenseEngine::Impl {
     AXD_CU_CK(cudaMalloc(&d_slots_swa, mb * sizeof(int32_t)));
     AXD_CU_CK(cudaMalloc(&d_slots_glob, mb * sizeof(int32_t)));
     AXD_CU_CK(cudaMalloc(&d_tree_mask, static_cast<size_t>(kMaxSpecWindow) * sizeof(uint32_t)));
+    if (max_head_dim == 128 || max_head_dim == 256 || max_head_dim == 512) {
+      max_splitkv_slots = 2048;
+      if (cudaMalloc(&d_splitkv_out, static_cast<size_t>(max_splitkv_slots) * max_head_dim * sizeof(float)) == cudaSuccess &&
+          cudaMalloc(&d_splitkv_ml, static_cast<size_t>(max_splitkv_slots) * sizeof(float2)) == cudaSuccess) {
+        // Ready for long-context Split-KV FlashDecoding (<= 4 MiB scratch).
+      } else {
+        (void)cudaGetLastError();
+        if (d_splitkv_out) { (void)cudaFree(d_splitkv_out); d_splitkv_out = nullptr; }
+        if (d_splitkv_ml) { (void)cudaFree(d_splitkv_ml); d_splitkv_ml = nullptr; }
+        max_splitkv_slots = 0;
+      }
+    }
+    if (spec.family == model::Family::Gemma4) {
+      AXD_CU_CK(cudaMalloc(&d_vision_block_id, mb * sizeof(int32_t)));
+      h_vision_block_id.resize(mb, -1);
+    }
 
     if (any_iq_weights) {
       // Pre-upload IQ LUT symbols to device BEFORE any CUDA Graph capture can start.
@@ -1526,6 +1550,8 @@ struct HybridDenseEngine::Impl {
     chf(h_top20_val_pin); chf(h_top20_idx_pin);
     cf(d_kv_commit_descs);
     cf(d_positions); cf(d_slots_swa); cf(d_slots_glob); cf(d_tree_mask);
+    cf(d_splitkv_out); cf(d_splitkv_ml); max_splitkv_slots = 0;
+    cf(d_vision_block_id); h_vision_block_id.clear();
     cf(d_xq); cf(d_x_rot); cf(d_x_sum); cf(d_x_rot_f16); cf(d_w_full_f16);
     cf(d_tap_bf16); d_tap_alloc_bytes = 0;
     cf(d_embd_raw_stage);
@@ -1940,6 +1966,31 @@ struct HybridDenseEngine::Impl {
       }
     }
 
+    const uint8_t kv_split_bucket =
+        (prefix_before >= 4096) ? 2 : ((prefix_before >= 1024) ? 1 : 0);
+    const int splitkv_hint =
+        full_vram_decode
+            ? ((kv_split_bucket == 2) ? 8192 : ((kv_split_bucket == 1) ? 2048 : 0))
+            : prefix_before;
+    const int32_t* eff_d_vision_block_id = nullptr;
+    if (M >= 16 && spec.family == model::Family::Gemma4 && !chunk_mm_spans.empty() &&
+        d_vision_block_id != nullptr && M <= static_cast<int>(h_vision_block_id.size())) {
+      std::fill_n(h_vision_block_id.data(), M, -1);
+      int next_bid = 0;
+      for (const auto& sp : chunk_mm_spans) {
+        if (sp.num_tokens > 0 && sp.embeds_f32 != nullptr &&
+            sp.token_offset >= 0 && sp.token_offset + sp.num_tokens <= M) {
+          std::fill_n(h_vision_block_id.data() + sp.token_offset, sp.num_tokens, next_bid++);
+        }
+      }
+      if (next_bid > 0) {
+        AXD_CU_CK(cudaMemcpyAsync(d_vision_block_id, h_vision_block_id.data(),
+                                  static_cast<size_t>(M) * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, compute_stream));
+        eff_d_vision_block_id = d_vision_block_id;
+      }
+    }
+
     auto emit_gpu_forward = [&]() {
       const bool prof_now = (pf_prof_enabled && is_prefill_chunk) || (dec_prof_enabled && !is_prefill_chunk);
       auto pt0 = [&]() {
@@ -2020,12 +2071,20 @@ struct HybridDenseEngine::Impl {
 
         // ---- 1. Attention Sub-Layer ----
         // Contiguous packed QKV+Gate single cuBLAS GEMM during prefill (disabled for NVFP4 & heterogeneous QKV).
+        const bool fast_prep_d128 =
+            !ls.k_eq_v && ls.head_dim == 128 && (ls.rope_dim == 0 || ls.rope_dim == 128) &&
+            spec.rope_neox && !ls.rope_proportional && !ls.has_v_norm;
+        const bool fast_prep_g4 =
+            (ls.rope_scaling_type == model::RopeScalingType::None) &&
+            !(model::layer_uses_rope_freqs(spec, ls) && d_rope_freqs != nullptr && rope_freqs_len > 0) &&
+            ls.rope_base > 0.0f && spec.rope_neox &&
+            ((!ls.k_eq_v && ls.head_dim == 256 && ls.rope_dim == 256 && !ls.rope_proportional) ||
+             (ls.k_eq_v && ls.head_dim == 512 && ls.rope_dim == 128 && ls.rope_proportional));
         const bool packed_qkvg = rt.qkvg_fused && is_prefill_chunk && (M >= 32) && (d_w_full_f16 != nullptr) &&
                                  (d_gate_buf != nullptr) && (rt.qkvg_rows <= 2 * max_n_ff) &&
                                  !is_blackwell_fp_type(rt.attn_type) &&
-                                 !ls.k_eq_v && ls.head_dim == 128 && (ls.rope_dim == 0 || ls.rope_dim == 128) &&
-                                 spec.rope_neox && !ls.rope_proportional &&
-                                 !rt.d_bq && !rt.d_bk && !rt.d_bv && !ls.has_v_norm &&
+                                 !rt.d_bq && !rt.d_bk && !rt.d_bv &&
+                                 (fast_prep_d128 || fast_prep_g4) &&
                                  (!ls.has_attn_gate || (is_trellis128_type(rt.wo_type) && (ls.q_dim() % 128 == 0)));
         if (l == 0 && rt.qkvg_fused) {
           maybe_prefetch_vtq_strip0(rt.attn_type, rt.d_qkvg, rt.qkvg_rows, spec.n_embd,
@@ -2139,7 +2198,8 @@ struct HybridDenseEngine::Impl {
 
         const float* q_prep_in = packed_qkvg ? d_gate_buf : nullptr;
         const float* k_prep_in = packed_qkvg ? (d_gate_buf + ls.q_dim()) : d_k_raw;
-        const float* v_prep_in = packed_qkvg ? (d_gate_buf + ls.q_dim() + ls.kv_dim()) : (ls.k_eq_v ? nullptr : d_v_raw);
+        const float* v_prep_in = ls.k_eq_v ? nullptr
+                                           : (packed_qkvg ? (d_gate_buf + ls.q_dim() + ls.kv_dim()) : d_v_raw);
         const int ld_qkv_in = packed_qkvg ? rt.qkvg_rows : 0;
 
         const bool use_swa = rt.use_swa_ring;
@@ -2178,7 +2238,9 @@ struct HybridDenseEngine::Impl {
               M, prefix_before, ls.n_head, ls.n_head_kv, ls.head_dim,
               ls.attn_scale, ls.attn_softcap, use_swa, ls.sliding_window, ring_or_cap,
               eff_d_positions, d_layer_slots, eff_d_tree_mask,
-              d_attn_out, rt.d_k_scale, rt.d_v_scale, eff_d_prefix_ptr);
+              d_attn_out, rt.d_k_scale, rt.d_v_scale, eff_d_prefix_ptr,
+              d_splitkv_out, d_splitkv_ml, max_splitkv_slots, splitkv_hint,
+              ls.is_sliding ? eff_d_vision_block_id : nullptr);
           pt1(use_swa ? 4 : 5);  // FlashAttn SWA(4) vs Global(5)
         } else {
           pt0();
@@ -2202,7 +2264,9 @@ struct HybridDenseEngine::Impl {
               M, prefix_before, ls.n_head, ls.n_head_kv, ls.head_dim,
               ls.attn_scale, ls.attn_softcap, use_swa, ls.sliding_window, ring_or_cap,
               eff_d_positions, d_layer_slots, eff_d_tree_mask,
-              d_attn_out, nullptr, nullptr, eff_d_prefix_ptr);
+              d_attn_out, nullptr, nullptr, eff_d_prefix_ptr,
+              d_splitkv_out, d_splitkv_ml, max_splitkv_slots, splitkv_hint,
+              ls.is_sliding ? eff_d_vision_block_id : nullptr);
           pt1(use_swa ? 4 : 5);
         }
 
@@ -2564,12 +2628,20 @@ struct HybridDenseEngine::Impl {
         if (l + 1 < spec.n_layer && layers[l + 1].qkvg_fused) {
           const auto& nxt = layers[l + 1];
           const auto& nls = spec.layers[l + 1];
+          const bool nxt_d128 =
+              !nls.k_eq_v && nls.head_dim == 128 && (nls.rope_dim == 0 || nls.rope_dim == 128) &&
+              spec.rope_neox && !nls.rope_proportional && !nls.has_v_norm;
+          const bool nxt_g4 =
+              (nls.rope_scaling_type == model::RopeScalingType::None) &&
+              !(model::layer_uses_rope_freqs(spec, nls) && d_rope_freqs != nullptr && rope_freqs_len > 0) &&
+              nls.rope_base > 0.0f && spec.rope_neox &&
+              ((!nls.k_eq_v && nls.head_dim == 256 && nls.rope_dim == 256 && !nls.rope_proportional) ||
+               (nls.k_eq_v && nls.head_dim == 512 && nls.rope_dim == 128 && nls.rope_proportional));
           const bool nxt_packed = is_prefill_chunk && (M >= 32) && (d_w_full_f16 != nullptr) &&
                                   (d_gate_buf != nullptr) && (nxt.qkvg_rows <= 2 * max_n_ff) &&
                                   !is_blackwell_fp_type(nxt.attn_type) &&
-                                  !nls.k_eq_v && nls.head_dim == 128 && (nls.rope_dim == 0 || nls.rope_dim == 128) &&
-                                  spec.rope_neox && !nls.rope_proportional &&
-                                  !nxt.d_bq && !nxt.d_bk && !nxt.d_bv && !nls.has_v_norm &&
+                                  !nxt.d_bq && !nxt.d_bk && !nxt.d_bv &&
+                                  (nxt_d128 || nxt_g4) &&
                                   (!nls.has_attn_gate || (is_trellis128_type(nxt.wo_type) && (nls.q_dim() % 128 == 0)));
           maybe_prefetch_vtq_strip0(nxt.attn_type, nxt.d_qkvg, nxt.qkvg_rows, spec.n_embd,
                                     nxt_packed ? nxt.qkvg_rows : nls.q_dim(),
@@ -2774,6 +2846,7 @@ struct HybridDenseEngine::Impl {
       key.want_top20 = want_top20 ? 1 : 0;
       key.has_taps = (d_tap_bf16 != nullptr && !tap_layer_ids.empty()) ? 1 : 0;
       key.vtq_gpu_embd = gpu_vtq_deq ? 1 : 0;
+      key.kv_split_bucket = kv_split_bucket;
 
       DecodeGraphEntry* entry = nullptr;
       for (auto& g : decode_graphs) {
@@ -2900,9 +2973,22 @@ int32_t HybridDenseEngine::prefill(std::span<const int32_t> prompt_tokens,
   const size_t total = prompt_tokens.size();
   const size_t pf_chunk_cap = static_cast<size_t>(impl_->max_batch);
   std::vector<MultimodalEmbedSpan> chunk_spans;
-  for (size_t off = 0; off < total; off += pf_chunk_cap) {
-    const int chunk = static_cast<int>(std::min<size_t>(pf_chunk_cap, total - off));
-    const bool is_last = (off + chunk == total);
+  for (size_t off = 0; off < total; ) {
+    size_t chunk_sz = std::min<size_t>(pf_chunk_cap, total - off);
+    if (impl_->spec.family == model::Family::Gemma4 && !mm_spans.empty()) {
+      const size_t c_end = off + chunk_sz;
+      for (const auto& sp : mm_spans) {
+        if (sp.num_tokens <= 0) continue;
+        const size_t s_lo = static_cast<size_t>(sp.token_offset);
+        const size_t s_hi = s_lo + static_cast<size_t>(sp.num_tokens);
+        // Never split a contiguous Gemma 4 vision block across two prefill chunks when it fits inside one chunk.
+        if (s_lo > off && s_lo < c_end && s_hi > c_end && static_cast<size_t>(sp.num_tokens) <= pf_chunk_cap) {
+          chunk_sz = std::min(chunk_sz, s_lo - off);
+        }
+      }
+    }
+    const int chunk = static_cast<int>(chunk_sz);
+    const bool is_last = (off + chunk_sz == total);
     std::vector<int32_t> pos(static_cast<size_t>(chunk));
     for (int i = 0; i < chunk; ++i) pos[static_cast<size_t>(i)] = impl_->seq_len + i;
 
@@ -2954,6 +3040,7 @@ int32_t HybridDenseEngine::prefill(std::span<const int32_t> prompt_tokens,
                                   cudaMemcpyDeviceToHost, impl_->compute_stream));
       }
     }
+    off += chunk_sz;
   }
   AXD_CU_CK(cudaStreamSynchronize(impl_->compute_stream));
 

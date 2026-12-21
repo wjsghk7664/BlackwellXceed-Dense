@@ -85,7 +85,7 @@ struct DFlashProposal {
 };
 
 bool is_dflash_gguf(const vx::gguf::ModelFiles& mf);
-uint64_t estimate_dflash_vram_bytes(const vx::gguf::ModelFiles& mf, int max_context);
+uint64_t estimate_dflash_vram_bytes(const vx::gguf::ModelFiles& mf, int max_context, bool kv_int8 = true);
 
 class DFlashDrafter {
  public:
@@ -101,6 +101,8 @@ class DFlashDrafter {
   int block_size() const;
   bool has_candidate_selector() const;
   int selector_top_k() const;
+  bool supports_sparse_proposal() const;
+  int proposal_top_k() const;
   int committed_len() const;
   double total_draft_ms() const;
   double last_propose_ms() const;

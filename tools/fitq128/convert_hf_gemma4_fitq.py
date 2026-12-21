@@ -331,6 +331,13 @@ def build_tokenizer_kvs(model_dir: Path, tcfg: dict, arch: str, cfg_raw: dict | 
     ]
     if merges:
         kvs.append(kv_arr_str("tokenizer.ggml.merges", merges))
+    chat_tmpl = tok_cfg.get("chat_template")
+    if not isinstance(chat_tmpl, str) or not chat_tmpl.strip():
+        jinja_path = model_dir / "chat_template.jinja"
+        if jinja_path.exists():
+            chat_tmpl = jinja_path.read_text(encoding="utf-8")
+    if isinstance(chat_tmpl, str) and chat_tmpl.strip():
+        kvs.append(kv_str("tokenizer.chat_template", chat_tmpl))
     print(
         f"[Tokenizer] Ready: model={ggml_tok_model}, vocab={len(tokens)}, merges={len(merges)}, "
         f"bos={bos_id} (add_bos={add_bos}), eos={eos_id}",

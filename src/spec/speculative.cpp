@@ -1045,8 +1045,8 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
   const auto tg0 = std::chrono::steady_clock::now();
   const double df_ms0 = dflash_drafter ? dflash_drafter->total_draft_ms() : 0.0;
   const int max_df_block = dflash_drafter ? dflash_drafter->block_size() : 0;
-  const bool dflash2_sparse = (dflash_drafter != nullptr && dflash_drafter->has_candidate_selector());
-  const int sel_top_k = dflash2_sparse ? dflash_drafter->selector_top_k() : 0;
+  const bool dflash2_sparse = (dflash_drafter != nullptr && dflash_drafter->supports_sparse_proposal());
+  const int sel_top_k = dflash2_sparse ? dflash_drafter->proposal_top_k() : 0;
 
   TargetBucketEwma bucket_ewma = get_target_bucket_ewma(&target);
 

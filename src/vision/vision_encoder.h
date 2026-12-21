@@ -39,7 +39,13 @@ inline const char* vision_mode_name(VisionOffloadMode m) {
 
 VisionOffloadMode parse_vision_offload_mode(std::string_view s);
 
+enum class VisionArch : uint8_t {
+  MuseGlimmer = 0,
+  Gemma4 = 1,
+};
+
 struct VisionSpec {
+  VisionArch vision_arch = VisionArch::MuseGlimmer;
   std::string arch;
   std::string name;
   int n_layer = 50;
@@ -52,6 +58,8 @@ struct VisionSpec {
   int merge_size = 2;
   int pos_emb_height = 32;
   int pos_emb_width = 32;
+  int position_embedding_size = 10240;  // Gemma 4 2D lookup table size `[2, position_embedding_size, n_embd]`
+  bool standardize = false;             // Gemma 4 `(h - std_bias) * std_scale` after spatial pooling
   float layer_norm_eps = 1e-5f;
   float rope_theta = 10000.0f;
   int out_hidden_size = 6144;
@@ -61,7 +69,7 @@ struct VisionSpec {
   int32_t image_token_id = 200092;
   int32_t image_start_token_id = 200080;
   int32_t image_end_token_id = 200081;
-  int max_image_tokens = 4096;
+  int max_image_tokens = 4096;          // Muse max_image_tokens or Gemma 4 max_soft_tokens (70/140/280/560/1120)
   uint32_t layer_weight_type = 0;
   std::vector<uint8_t> layer_is_full;  // [n_layer], 1 = full_attention, 0 = window_attention
 };
@@ -71,6 +79,7 @@ struct VisionEncoderConfig {
   VisionOffloadMode offload_mode = VisionOffloadMode::Auto;
   int explicit_vram_layers = -1;  // >= 0 overrides automatic layer count
   uint64_t vram_margin_bytes = 0; // Optional extra VRAM headroom to preserve (0 = auto WDDM margin)
+  int max_soft_tokens = 0;        // Optional runtime override for Gemma 4 soft token budget / Muse max_image_tokens
 };
 
 struct VisionPlacementSummary {
@@ -99,7 +108,7 @@ struct VisionEncodeResult {
   std::vector<float> embeds_f32;
 };
 
-// Returns true if `mf` is a supported vision mmproj GGUF (e.g. `muse_glimmer_vision`).
+// Returns true if `mf` is a supported vision mmproj GGUF (`muse_glimmer_vision` or `gemma4_vision`).
 bool is_vision_mmproj_gguf(const vx::gguf::ModelFiles& mf);
 
 class VisionEncoder {

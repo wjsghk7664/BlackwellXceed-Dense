@@ -154,7 +154,13 @@ __device__ __forceinline__ void quant_4elems_nvfp4_lane(
 __device__ __forceinline__ float nvfp4_act_eval(float g, bool is_geglu) {
   if (is_geglu) {
     const float inner = 0.7978845608f * (g + 0.044715f * g * g * g);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+    float t;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(inner));
+    return 0.5f * g * (1.0f + t);
+#else
     return 0.5f * g * (1.0f + tanhf(inner));
+#endif
   }
   return g / (1.0f + __expf(-g));
 }
