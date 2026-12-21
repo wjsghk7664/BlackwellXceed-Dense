@@ -1438,9 +1438,6 @@ void MuseOutputStreamParser::push_token(int32_t tok_id, MuseParsedChunk& out) {
     reasoning_seg_started_ = true;
     return;
   }
-  if (mode_ == Mode::Discard) {
-    return;
-  }
   if (mode_ == Mode::BodyTool) {
     tool_body_ += piece;
     return;

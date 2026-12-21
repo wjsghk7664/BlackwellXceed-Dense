@@ -1604,6 +1604,17 @@ void test_v011_tokenizer_and_json_schema_regression() {
     }
     AXD_EXPECT(threw_oneof_dup_ref, "oneOf with duplicate $ref branch throws cleanly");
 
+    // Combining oneOf and anyOf in the same schema node must throw cleanly instead of silently ignoring one keyword:
+    bool threw_oneof_anyof = false;
+    try {
+      axd::spec::JsonSchemaGrammar g_both(
+          R"({"oneOf":[{"type":"integer"},{"type":"string"}],"anyOf":[{"type":"integer"},{"const":"auto"}]})",
+          trie, {0});
+    } catch (const std::exception&) {
+      threw_oneof_anyof = true;
+    }
+    AXD_EXPECT(threw_oneof_anyof, "Combining oneOf and anyOf in one schema node throws cleanly at compile time");
+
     // Whereas disjunctive anyOf [number, integer] remains valid and accepts both integer and float:
     axd::spec::JsonSchemaGrammar g_any_num(R"({"anyOf":[{"type":"number"},{"type":"integer"}]})", trie, {0});
     AXD_EXPECT(g_any_num.validate_complete_json("1") && g_any_num.validate_complete_json("1.5"),
