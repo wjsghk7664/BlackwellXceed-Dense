@@ -56,11 +56,11 @@ MappedFile::MappedFile(const fs::path& p) : path_(p) {
                              ? FILE_FLAG_SEQUENTIAL_SCAN
                              : FILE_ATTRIBUTE_NORMAL,
                          nullptr);
-  if (f == INVALID_HANDLE_VALUE) fail("cannot open {}", p.string());
+  if (f == INVALID_HANDLE_VALUE) fail("cannot open {}", path_to_utf8(p));
   LARGE_INTEGER sz{};
   if (!GetFileSizeEx(f, &sz)) {
     CloseHandle(f);
-    fail("cannot stat {}", p.string());
+    fail("cannot stat {}", path_to_utf8(p));
   }
   size_ = static_cast<uint64_t>(sz.QuadPart);
   file_handle_ = f;
@@ -68,13 +68,13 @@ MappedFile::MappedFile(const fs::path& p) : path_(p) {
     HANDLE m = CreateFileMappingW(f, nullptr, PAGE_READONLY, 0, 0, nullptr);
     if (!m) {
       close();
-      fail("cannot map {}", p.string());
+      fail("cannot map {}", path_to_utf8(p));
     }
     handle_ = m;
     data_ = static_cast<const uint8_t*>(MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0));
     if (!data_) {
       close();
-      fail("cannot map a view of {}", p.string());
+      fail("cannot map a view of {}", path_to_utf8(p));
     }
   }
 }
@@ -146,7 +146,9 @@ void MappedFile::advise_willneed(uint64_t offset, uint64_t length) const {
   const uint64_t clamped_len = std::min(length, size_ - offset);
   const uint64_t end_raw = offset + clamped_len;
   const uint64_t b = offset & ~(kPage - 1);
-  const uint64_t e = (end_raw > size_ - (kPage - 1)) ? size_ : std::min(size_, (end_raw + kPage - 1) & ~(kPage - 1));
+  const uint64_t e = (size_ <= kPage - 1 || end_raw > size_ - (kPage - 1))
+                         ? size_
+                         : std::min(size_, (end_raw + kPage - 1) & ~(kPage - 1));
   if (e > b) {
     std::lock_guard<std::mutex> lk(keep_mu_);
     keep_ranges_.emplace_back(b, e);
@@ -163,11 +165,11 @@ ProcessMemory process_memory() {
 // ---- direct reads --------------------------------------------------------------------------------
 DirectFile::DirectFile(const fs::path& p) {
   HANDLE f = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, nullptr);
-  if (f == INVALID_HANDLE_VALUE) fail("cannot open {} for direct I/O", p.string());
+  if (f == INVALID_HANDLE_VALUE) fail("cannot open {} for direct I/O", path_to_utf8(p));
   LARGE_INTEGER sz{};
   if (!GetFileSizeEx(f, &sz)) {
     CloseHandle(f);
-    fail("cannot stat {}", p.string());
+    fail("cannot stat {}", path_to_utf8(p));
   }
   fd_ = reinterpret_cast<intptr_t>(f);
   size_ = static_cast<uint64_t>(sz.QuadPart);
@@ -181,6 +183,7 @@ DirectFile::~DirectFile() { close(); }
 DirectFile::DirectFile(DirectFile&& o) noexcept { *this = std::move(o); }
 DirectFile& DirectFile::operator=(DirectFile&& o) noexcept {
   if (this != &o) {
+    std::scoped_lock lk(read_mu_, o.read_mu_);
     close();
     fd_ = o.fd_;
     size_ = o.size_;
@@ -190,6 +193,7 @@ DirectFile& DirectFile::operator=(DirectFile&& o) noexcept {
   return *this;
 }
 uint64_t DirectFile::read(uint64_t off, uint64_t len, void* buf) const {
+  std::lock_guard<std::mutex> lk(read_mu_);
   uint64_t done = 0;
   while (done < len) {
     OVERLAPPED ov{};
@@ -324,9 +328,9 @@ StorageInfo storage_for(const fs::path& p) {
   std::error_code ec;
   const fs::path abs_p = fs::absolute(p, ec);
   if (ec) return si;
-  wchar_t vol[MAX_PATH] = {};
-  if (!GetVolumePathNameW(abs_p.c_str(), vol, MAX_PATH)) return si;
-  std::wstring v = vol;  // "D:\"
+  std::vector<wchar_t> vol(std::max<size_t>(MAX_PATH, abs_p.native().size() + 2), L'\0');
+  if (!GetVolumePathNameW(abs_p.c_str(), vol.data(), static_cast<DWORD>(vol.size()))) return si;
+  std::wstring v = vol.data();  // "D:\"
   if (v.size() < 2 || v[1] != L':') {
     si.kind = StorageKind::Network;
     return si;
@@ -434,16 +438,29 @@ std::string os_name() {
 }
 
 std::string hostname() {
+  DWORD n = 0;
+  GetComputerNameExW(ComputerNameDnsHostname, nullptr, &n);
+  if (n > 0) {
+    std::wstring wb(n, L'\0');
+    if (GetComputerNameExW(ComputerNameDnsHostname, wb.data(), &n)) {
+      const int u8len = WideCharToMultiByte(CP_UTF8, 0, wb.data(), static_cast<int>(n), nullptr, 0, nullptr, nullptr);
+      if (u8len > 0) {
+        std::string out(static_cast<size_t>(u8len), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, wb.data(), static_cast<int>(n), out.data(), u8len, nullptr, nullptr);
+        return out;
+      }
+    }
+  }
   char b[MAX_COMPUTERNAME_LENGTH + 1] = {};
-  DWORD n = sizeof b;
-  GetComputerNameA(b, &n);
+  DWORD na = sizeof b;
+  GetComputerNameA(b, &na);
   return b;
 }
 
 fs::path cache_dir() {
-  if (const char* a = std::getenv("LOCALAPPDATA"); a && *a) return fs::path(a) / "voltaxceed";
-  if (const char* u = std::getenv("USERPROFILE"); u && *u) return fs::path(u) / ".cache" / "voltaxceed";
-  return fs::temp_directory_path() / "voltaxceed";
+  if (auto a = env_utf8("LOCALAPPDATA"); a && !a->empty()) return utf8_path(*a) / "blackwellxceed";
+  if (auto u = env_utf8("USERPROFILE"); u && !u->empty()) return utf8_path(*u) / ".cache" / "blackwellxceed";
+  return fs::temp_directory_path() / "blackwellxceed";
 }
 
 }  // namespace vx::platform

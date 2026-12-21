@@ -1,12 +1,15 @@
 #pragma once
-// Zero-dependency OpenAI-Compatible Local HTTP/1.1 + SSE Inference Server for AmpereXceed-Dense (`axd serve`).
+// Zero-dependency OpenAI-Compatible Local HTTP/1.1 + SSE Inference Server for BlackwellXceed-Dense (`bxd serve`).
 //
 // Features:
 //   - Endpoints:
 //       * `GET /`                    : Built-in zero-dependency Dark-Mode Browser Chat Playground (live SSE + telemetry)
-//       * `GET /health`              : Health & engine status JSON
+//       * `GET|HEAD /health`         : Health & engine status JSON
 //       * `GET /v1/models`           : OpenAI-compatible model listing
-//       * `POST /v1/chat/completions`: Non-streaming (`application/json`) & streaming (`text/event-stream` SSE)
+//       * `GET /v1/models/{id}`      : OpenAI-compatible single model metadata
+//       * `POST /v1/chat/completions`: Non-streaming & SSE streaming, Tool Calling (`tools` / `tool_choice`),
+//                                      Multi-segment Reasoning separation, Vision (`image_url`), Structured Outputs
+//       * `POST /v1/completions`     : Classic OpenAI text completions (non-streaming & SSE streaming)
 //       * `OPTIONS *`                : CORS preflight (`204 No Content`)
 //   - Multi-Turn Zero-Reprefill KV Prefix Cache Reuse:
 //       * Computes Longest-Common-Prefix (`LCP`) against the synchronized target + DFlash KV cache state,
@@ -14,8 +17,10 @@
 //   - OpenAI Structured Outputs (`response_format`):
 //       * Compiles `response_format.json_schema.schema` (or `json_object`) into `axd::spec::JsonSchemaGrammar`
 //         for 100% lossless speculative Byte-Trie constrained decoding.
-//   - Multi-family Chat Templates (Gemma 4 `<|turn>...<turn|>` + `<|channel>thought\n<channel|>`, Qwen ChatML, Llama 3).
+//   - Multi-family Chat Templates (Muse-Glimmer 1.5 with official `<atem:function_calls>` tools & multi-segment
+//     `to=self`/`to=commentary`/`to=<tool>`/`to=user`, Gemma 4, Gemma 2/3, Qwen ChatML, Llama 3).
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -76,11 +81,52 @@ struct JsonValue {
 
 inline constexpr std::string_view kImagePlaceholderSentinel = "\x1F<VXD_IMG>\x1F";
 
+struct ToolDef {
+  std::string name;
+  std::string description;
+  JsonValue parameters;         // JSON Schema object for function parameters
+  std::string namespace_name;   // Optional namespace grouping
+  bool defer_loading = false;
+};
+
+enum class ToolChoiceMode : uint8_t {
+  Auto = 0,
+  None = 1,
+  Required = 2,
+  Named = 3,
+};
+
+struct ToolCall {
+  std::string id;
+  std::string name;
+  std::string arguments;  // Compact JSON object string per OpenAI specification
+};
+
 struct ChatMessage {
   std::string role;
   std::string content;
   std::string reasoning_content;
+  std::string name;                  // Optional tool/participant name (used by `role: "tool"`)
+  std::string tool_call_id;          // Tool call ID correlating `role: "tool"` with prior assistant `tool_calls`
+  std::vector<ToolCall> tool_calls;  // Assistant-emitted tool invocations
   std::vector<std::string> images;
+};
+
+struct ChatFormatOptions {
+  bool enable_thinking = false;
+  std::string reasoning_effort;       // `"auto"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"none"`
+  std::vector<ToolDef> tools;
+  ToolChoiceMode tool_choice = ToolChoiceMode::Auto;
+  std::string forced_tool_name;       // Used when `tool_choice == ToolChoiceMode::Named`
+  bool parallel_tool_calls = true;
+  std::string response_schema_json;   // Non-empty for `response_format.type == "json_schema"`
+};
+
+enum class MuseInitialChannel : uint8_t {
+  Header = 0,  // Prompt ended with `<|start|>assistant` (model emits ` to=<recipient><|message|>`)
+  Self = 1,    // Prompt ended with `<|start|>assistant to=self<|message|>`
+  User = 2,    // Prompt ended with `<|start|>assistant to=user<|message|>`
+  Tool = 3,    // Prompt ended with `<|start|>assistant to=<tool><|message|>`
 };
 
 // Automatic domain router for `MuseGlimmer` (`--reasoning-effort auto`):
@@ -90,11 +136,72 @@ bool should_use_muse_thinking_auto(const std::vector<ChatMessage>& messages,
                                    bool has_json_schema = false);
 
 // Formats multi-turn chat messages according to the target model family (`MuseGlimmer`, `Gemma4`, `Gemma2/3`, `Qwen`, `Llama`, etc.).
-// For `MuseGlimmer`, `reasoning_effort` accepts `"auto"`, `"low"` (8), `"medium"` (32), `"high"` (256), `"xhigh"` (512), or `"none"` (direct `to=user`).
+std::string format_chat_messages(model::Family family,
+                                 const std::vector<ChatMessage>& messages,
+                                 const ChatFormatOptions& opts,
+                                 MuseInitialChannel* out_muse_channel = nullptr);
+
+// Convenience overload preserving the 4-argument call signature.
 std::string format_chat_messages(model::Family family,
                                  const std::vector<ChatMessage>& messages,
                                  bool enable_thinking = false,
                                  std::string_view reasoning_effort = "");
+
+// Parses Muse-Glimmer 1.5 `<atem:function_calls><atem:invoke name="..."><atem:parameter name="...">...</atem:parameter></atem:invoke></atem:function_calls>`
+// blocks into OpenAI-compatible `ToolCall` structs with JSON-Schema-aware parameter type coercion.
+std::vector<ToolCall> parse_atem_function_calls(std::string_view text,
+                                                const std::vector<ToolDef>& tools = {},
+                                                std::string_view fallback_tool_name = "");
+
+// Multi-segment streaming parser for Muse-Glimmer 1.5 (`<|start|>`, `<|eom|>`, `<|message|>`).
+// Re-arms cleanly on EVERY `<|eom|>` / `<|start|>` segment boundary so multiple `to=self` reasoning blocks
+// NEVER leak into `content` and every `to=<tool>` / `<atem:function_calls>` segment is parsed into `ToolCall`s.
+struct MuseParsedChunk {
+  std::string reasoning_delta;
+  std::string content_delta;
+  std::vector<ToolCall> tool_calls;
+};
+
+class MuseOutputStreamParser {
+ public:
+  MuseOutputStreamParser(const tok::Tokenizer& tok,
+                         int32_t start_tok_id,
+                         int32_t eom_tok_id,
+                         int32_t msg_tok_id,
+                         MuseInitialChannel init_channel,
+                         std::string init_tool_name = "",
+                         std::vector<ToolDef> tools = {},
+                         bool tools_enabled = false);
+
+  void push_token(int32_t tok_id, MuseParsedChunk& out);
+  void finish(MuseParsedChunk& out);
+
+ private:
+  enum class Mode : uint8_t { Header, BodySelf, BodyUser, BodyTool };
+
+  void flush_segment_body(MuseParsedChunk& out);
+  void emit_user_text(std::string_view text, MuseParsedChunk& out, bool final_flush);
+  void apply_header(std::string_view hdr);
+
+  const tok::Tokenizer& tok_;
+  tok::StreamDecoder dec_;
+  int32_t start_tok_id_ = -1;
+  int32_t eom_tok_id_ = -1;
+  int32_t msg_tok_id_ = -1;
+  std::vector<ToolDef> tools_;
+  bool tools_enabled_ = false;
+
+  Mode mode_ = Mode::Header;
+  std::string header_buf_;
+  std::string tool_name_;
+  std::string tool_body_;
+  std::string atem_hold_;
+  bool in_inline_atem_ = false;
+  bool has_emitted_reasoning_ = false;
+  bool reasoning_seg_started_ = false;
+  bool has_emitted_content_ = false;
+  bool content_seg_started_ = false;
+};
 
 // Streaming string stop-sequence holdback filter:
 // Buffers only the shortest trailing suffix that is a proper prefix of any configured `stop` string,
@@ -127,15 +234,22 @@ void expand_vision_placeholders(std::span<const int32_t> raw_prompt_ids,
                                 std::vector<int32_t>& expanded_ids_out,
                                 std::vector<engine::MultimodalEmbedSpan>& mm_spans_out);
 
+void expand_vision_placeholders(std::span<const int32_t> raw_prompt_ids,
+                                const std::vector<std::shared_ptr<const vision::VisionEncodeResult>>& encoded_images,
+                                const vision::VisionSpec& vspec,
+                                std::vector<int32_t>& expanded_ids_out,
+                                std::vector<engine::MultimodalEmbedSpan>& mm_spans_out);
+
 struct ServerConfig {
   std::string host = "127.0.0.1";
   uint16_t port = 8080;
-  std::string model_id = "gemma-4-31b-fitq";
+  std::string model_id = "blackwellxceed-dense";
   int default_spec_window = 16;
   int max_context = 4096;
-  float default_relax_r = 0.30f;
-  float default_relax_r_prose = 0.10f;
+  float default_relax_r = 0.0f;        // Default 100% strict lossless serving
+  float default_relax_r_prose = 0.0f;  // Default 100% strict lossless serving
   std::string api_key;
+  bool allow_local_images = false;     // Security default: disable server-side local file reads unless opted in
 };
 
 class OpenAIServer {
@@ -157,6 +271,8 @@ class OpenAIServer {
 
  private:
   void handle_client(uintptr_t sock_handle);
+  void handle_chat_completions(uintptr_t sock_handle, const std::string& body_str);
+  void handle_text_completions(uintptr_t sock_handle, const std::string& body_str);
 
   engine::HybridDenseEngine& target_;
   engine::HybridDenseEngine* companion_drafter_ = nullptr;
@@ -167,18 +283,22 @@ class OpenAIServer {
 
   std::vector<int32_t> extra_eos_ids_;
   std::vector<int32_t> all_end_toks_;
+  int32_t start_tok_id_ = -1;          // `<|start|>` on Muse Glimmer
   int32_t thought_end_tok_id_ = -1;    // `<channel|>` (Gemma 4) or `<|eom|>` (Muse Glimmer)
-  int32_t content_start_tok_id_ = -1;  // `<|message|>` after `<|eom|>` on Muse Glimmer
+  int32_t content_start_tok_id_ = -1;  // `<|message|>` on Muse Glimmer
   std::shared_ptr<const spec::VocabByteTrie> vocab_trie_;
 
   std::mutex engine_mu_;
   std::vector<int32_t> cached_kv_tokens_;
   std::vector<uint64_t> cached_img_hashes_;
-  std::vector<vision::VisionEncodeResult> cached_img_results_;
+  std::vector<std::shared_ptr<const vision::VisionEncodeResult>> cached_img_results_;
   uint64_t req_seq_ = 0;
 
   std::atomic<bool> stop_requested_{false};
   std::atomic<uintptr_t> listen_sock_{~static_cast<uintptr_t>(0)};
+  std::atomic<int> active_clients_{0};
+  std::mutex clients_mu_;
+  std::condition_variable clients_cv_;
 };
 
 #endif  // AXD_HAVE_CUDA

@@ -587,17 +587,17 @@ VTQ_HD inline void decode_block_rot(const uint8_t* blk, float y_rot[128]) {
 }
 
 template <int TYPE>
-VTQ_HD inline void dequant_block(const uint8_t* blk, float y[128]) {
+VTQ_HD inline void dequant_block(const uint8_t* blk, float* y) {
   decode_block_rot<TYPE>(blk, y);
   rot128_2x64_inv(y);
 }
 
-inline void dequant_block_vtq_t2(const uint8_t* blk, float* y)   { dequant_block<kVTQ_T2>(blk, reinterpret_cast<float (&)[128]>(*y)); }
-inline void dequant_block_vtq_t2p5(const uint8_t* blk, float* y) { dequant_block<kVTQ_T2P5>(blk, reinterpret_cast<float (&)[128]>(*y)); }
-inline void dequant_block_vtq_t3(const uint8_t* blk, float* y)   { dequant_block<kVTQ_T3>(blk, reinterpret_cast<float (&)[128]>(*y)); }
-inline void dequant_block_vtq_t3p5(const uint8_t* blk, float* y) { dequant_block<kVTQ_T3P5>(blk, reinterpret_cast<float (&)[128]>(*y)); }
-inline void dequant_block_vtq_t4(const uint8_t* blk, float* y)   { dequant_block<kVTQ_T4>(blk, reinterpret_cast<float (&)[128]>(*y)); }
-inline void dequant_block_vtq_t5(const uint8_t* blk, float* y)   { dequant_block<kVTQ_T5>(blk, reinterpret_cast<float (&)[128]>(*y)); }
+inline void dequant_block_vtq_t2(const uint8_t* blk, float* y)   { dequant_block<kVTQ_T2>(blk, y); }
+inline void dequant_block_vtq_t2p5(const uint8_t* blk, float* y) { dequant_block<kVTQ_T2P5>(blk, y); }
+inline void dequant_block_vtq_t3(const uint8_t* blk, float* y)   { dequant_block<kVTQ_T3>(blk, y); }
+inline void dequant_block_vtq_t3p5(const uint8_t* blk, float* y) { dequant_block<kVTQ_T3P5>(blk, y); }
+inline void dequant_block_vtq_t4(const uint8_t* blk, float* y)   { dequant_block<kVTQ_T4>(blk, y); }
+inline void dequant_block_vtq_t5(const uint8_t* blk, float* y)   { dequant_block<kVTQ_T5>(blk, y); }
 
 // ============================================================================================================
 // Layer 2: O(1) Pure-Memcpy Canonical <-> Pre-Swizzled [M=8 x K=128] Volta Quadpair Super-Tile Swizzler!

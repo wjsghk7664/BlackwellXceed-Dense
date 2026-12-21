@@ -278,8 +278,9 @@ void quantize_row_q8_0(const float* src, int ncols, uint8_t* dst) {
     float amax = 0.0f;
     for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(x[j]));
     const float d = amax / 127.0f;
-    const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
     const uint16_t dh = fp32_to_fp16(d);
+    const float df = fp16_to_fp32(dh);
+    const float id = (df > 0.0f) ? (1.0f / df) : 0.0f;
     uint8_t* blk = dst + static_cast<size_t>(b) * 34;
     blk[0] = static_cast<uint8_t>(dh & 0xFFu);
     blk[1] = static_cast<uint8_t>(dh >> 8);

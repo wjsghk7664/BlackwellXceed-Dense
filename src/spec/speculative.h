@@ -12,6 +12,7 @@
 #include <functional>
 #include <random>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "engine/hybrid_engine.h"
@@ -25,6 +26,13 @@ struct SpecConfig {
   int window_size = 16;      // Total verification window M (root + up to M-1 drafted nodes, max 32)
   int draft_chain_len = 8;   // Depth when using a companion VRAM draft model
   float temperature = 0.0f;  // 0.0f = greedy; > 0.0f = lossless SpecInfer rejection sampling
+  float top_p = 1.0f;        // Nucleus sampling threshold in (0, 1]; 1.0 disables
+  int top_k = 0;             // Top-K cutoff (> 0 enables)
+  float min_p = 0.0f;        // Min-P relative probability cutoff in (0, 1)
+  float presence_penalty = 0.0f;    // OpenAI presence_penalty in [-2, 2]
+  float frequency_penalty = 0.0f;   // OpenAI frequency_penalty in [-2, 2]
+  float repetition_penalty = 1.0f;  // Standard repetition_penalty (> 1.0 penalizes seen tokens)
+  std::vector<std::pair<int32_t, float>> logit_bias;  // Additive logit bias per token ID
   uint64_t seed = 42;
   float relax_r = 0.0f;       // 0.0f = 100% strict lossless; > 0.0f (e.g. 0.30) = VoltaXceed quality-gated relaxed greedy
   float relax_r_prose = 0.0f; // Prose relaxed threshold (e.g. 0.10 when ProseState detects prose)
@@ -54,7 +62,10 @@ struct SpecResult {
   bool stopped_by_callback = false;
 
   double mean_tau() const { return rounds > 0 ? (static_cast<double>(total_accepted) / rounds) : 1.0; }
-  double tok_per_sec() const { return gen_ms > 0.0 ? (tokens.size() * 1000.0 / gen_ms) : 0.0; }
+  double tok_per_sec() const {
+    if (gen_ms <= 0.0 || tokens.size() <= 1) return 0.0;
+    return static_cast<double>(tokens.size() - 1) * 1000.0 / gen_ms;
+  }
 };
 
 class SuffixTreeDrafter {
@@ -99,7 +110,10 @@ void verify_specinfer_tree_sample(const engine::TreeWindow& tree,
                                   const std::function<bool(int32_t)>& is_stop_tok,
                                   std::mt19937_64& rng,
                                   std::vector<int32_t>& accepted_nodes,
-                                  int32_t& bonus_tok);
+                                  int32_t& bonus_tok,
+                                  float top_p = 1.0f,
+                                  int top_k = 0,
+                                  float min_p = 0.0f);
 
 SpecResult generate_speculative(engine::HybridDenseEngine& target,
                                 engine::HybridDenseEngine* companion_drafter,

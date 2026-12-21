@@ -405,17 +405,17 @@ VX_FITQ_HD inline void decode_block_rot(const uint8_t* blk, float y_rot[128]) {
 
 // Decode a single 128-element FITQ block to its exact unrotated weights (for dequant_row / reference / fallback).
 template <int TYPE>
-VX_FITQ_HD inline void dequant_block(const uint8_t* blk, float y[128]) {
+VX_FITQ_HD inline void dequant_block(const uint8_t* blk, float* y) {
   decode_block_rot<TYPE>(blk, y);
   rot128_inv(y);
 }
 
-inline void dequant_block_fitq_t2(const uint8_t* blk, float* y) { dequant_block<kFITQ_T2>(blk, reinterpret_cast<float (&)[128]>(*y)); }
-inline void dequant_block_fitq_t2p5(const uint8_t* blk, float* y) { dequant_block<kFITQ_T2P5>(blk, reinterpret_cast<float (&)[128]>(*y)); }
-inline void dequant_block_fitq_t3(const uint8_t* blk, float* y) { dequant_block<kFITQ_T3>(blk, reinterpret_cast<float (&)[128]>(*y)); }
-inline void dequant_block_fitq_t3p5(const uint8_t* blk, float* y) { dequant_block<kFITQ_T3P5>(blk, reinterpret_cast<float (&)[128]>(*y)); }
-inline void dequant_block_fitq_t4(const uint8_t* blk, float* y) { dequant_block<kFITQ_T4>(blk, reinterpret_cast<float (&)[128]>(*y)); }
-inline void dequant_block_fitq_t5(const uint8_t* blk, float* y) { dequant_block<kFITQ_T5>(blk, reinterpret_cast<float (&)[128]>(*y)); }
+inline void dequant_block_fitq_t2(const uint8_t* blk, float* y) { dequant_block<kFITQ_T2>(blk, y); }
+inline void dequant_block_fitq_t2p5(const uint8_t* blk, float* y) { dequant_block<kFITQ_T2P5>(blk, y); }
+inline void dequant_block_fitq_t3(const uint8_t* blk, float* y) { dequant_block<kFITQ_T3>(blk, y); }
+inline void dequant_block_fitq_t3p5(const uint8_t* blk, float* y) { dequant_block<kFITQ_T3P5>(blk, y); }
+inline void dequant_block_fitq_t4(const uint8_t* blk, float* y) { dequant_block<kFITQ_T4>(blk, y); }
+inline void dequant_block_fitq_t5(const uint8_t* blk, float* y) { dequant_block<kFITQ_T5>(blk, y); }
 
 // Normative general ring decoder (FORMAT.md section 6.6) for unit-testing against section 6.8 test vectors (nvals = 32*m).
 inline void decode_ring_ref(int type, const uint32_t* w, int nvals, uint8_t* q_out) {

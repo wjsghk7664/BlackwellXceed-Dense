@@ -116,8 +116,8 @@ struct ArchTraits {
 __host__ __device__ constexpr ArchTraits arch_traits_for(int cc_code) {
   const int cc = cc_code / 10;
   if (cc_code >= 1200) {
-    // Blackwell GeForce / Workstation (sm_120 / sm_120a: RTX 5050 ~ 5090, RTX PRO 6000 Blackwell): 128KB smem/SM
-    return {cc_code, 131072, 65536, 3, false, true, true, true, false, true, false, true, true, true, true, true, cc, 16};
+    // Blackwell GeForce / Workstation (sm_120 / sm_120a: RTX 5050 ~ 5090, RTX PRO 6000 Blackwell): 99KB opt-in smem/SM
+    return {cc_code, 101376, 49152, 3, false, true, true, true, false, true, false, true, true, true, true, true, cc, 16};
   } else if (cc_code >= 1000) {
     // Blackwell Datacenter (sm_100: B100 / B200 / GB200): 228KB smem/SM, full datacenter FP16/BF16/FP8/FP4 TC + TMA
     return {cc_code, 233472, 114688, 3, false, true, true, true, false, true, false, true, false, true, true, true, cc, 16};
@@ -585,6 +585,7 @@ __device__ __forceinline__ uint16_t cvt_f32x2_to_e4m3x2_u16(float lo, float hi) 
   return out16;
 #else
   auto q_e4m3 = [](float v) -> uint8_t {
+    if (isnan(v)) return 0u;
     const uint8_t sign = (v < 0.0f) ? 0x80u : 0u;
     float a = fabsf(v);
     if (a >= 448.0f) return sign | 0x7Eu;
@@ -596,13 +597,16 @@ __device__ __forceinline__ uint16_t cvt_f32x2_to_e4m3x2_u16(float lo, float hi) 
       return sign | static_cast<uint8_t>(min(7, max(0, mant)));
     }
     const int e4 = exp + 7;
-    const int mant = static_cast<int>(((bits >> 20) & 7u) + ((bits >> 19) & 1u));
-    if (mant >= 8) {
-      if (e4 + 1 >= 15) return sign | 0x7Eu;
-      return sign | static_cast<uint8_t>((e4 + 1) << 3);
+    const uint32_t mant23 = bits & 0x7FFFFFu;
+    const uint32_t r = mant23 + 0x7FFFFu + ((mant23 >> 20) & 1u);
+    int e_out = e4;
+    int mant = static_cast<int>((r >> 20) & 7u);
+    if (r & 0x800000u) {
+      mant = 0;
+      ++e_out;
     }
-    if (e4 == 15 && mant >= 7) return sign | 0x7Eu;
-    return sign | static_cast<uint8_t>((e4 << 3) | mant);
+    if (e_out > 15 || (e_out == 15 && mant >= 7)) return sign | 0x7Eu;
+    return sign | static_cast<uint8_t>((e_out << 3) | mant);
   };
   return static_cast<uint16_t>(q_e4m3(lo)) | (static_cast<uint16_t>(q_e4m3(hi)) << 8);
 #endif
@@ -620,10 +624,11 @@ __device__ __forceinline__ uint8_t cvt_f32x2_to_e2m1x2_u8(float lo, float hi) {
   return static_cast<uint8_t>(out16 & 0xFFu);
 #else
   auto q1 = [](float v) -> uint8_t {
+    if (isnan(v)) return 0u;
     const uint8_t sign = (v < 0.0f) ? 8u : 0u;
     const float a = fabsf(v);
     uint8_t mag = 0u;
-    if (a < 0.25f) mag = 0u;
+    if (a <= 0.25f) mag = 0u;
     else if (a < 0.75f) mag = 1u;
     else if (a <= 1.25f) mag = 2u;
     else if (a < 1.75f) mag = 3u;

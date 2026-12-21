@@ -1078,17 +1078,27 @@ bool is_dflash_gguf(const vx::gguf::ModelFiles& mf) {
 uint64_t estimate_dflash_vram_bytes(const vx::gguf::ModelFiles& mf, int max_context) {
   const auto s = parse_dflash_spec(mf);
   uint64_t weight_b = 0;
-  for (const auto* ti : mf.tensors()) weight_b += ti->nbytes + 64;
+  for (const auto* ti : mf.tensors()) {
+    // 1D norms & conv_base tensors are promoted to FP32 on device by df_upload_f32_tensor.
+    const bool promoted_f32 =
+        ti->name.ends_with("norm.weight") || ti->name.ends_with("conv_base.weight");
+    const uint64_t dev_bytes =
+        promoted_f32 ? std::max<uint64_t>(ti->nbytes, ti->n_elems * sizeof(float)) : ti->nbytes;
+    weight_b += dev_bytes + 64;
+  }
 
+  const int spec_win = std::max(engine::kMaxSpecWindow, s.block_size);
   uint64_t kv_b = 0;
   for (int l = 0; l < s.n_layer; ++l) {
     const bool swa = s.layer_is_sliding[static_cast<size_t>(l)] && s.sliding_window > 0;
-    const int cap = swa ? (s.sliding_window + engine::kPrefillChunkSize + engine::kMaxSpecWindow + 8)
-                        : (max_context + engine::kMaxSpecWindow + 8);
+    const int cap = swa ? (s.sliding_window + engine::kPrefillChunkSize + spec_win + 8)
+                        : (max_context + spec_win + 8);
     kv_b += static_cast<uint64_t>(cap) * 2ull * s.kv_dim() * sizeof(__half);
   }
   const uint64_t tap_b = static_cast<uint64_t>(engine::kPrefillChunkSize) * s.concat_tap_dim() * sizeof(uint16_t);
-  const uint64_t scratch_b = 96ull * 1024 * 1024;
+  const int max_k = std::max({s.concat_tap_dim(), s.n_embd, s.q_dim(), s.n_ff});
+  const uint64_t unpack_b = 128ull * static_cast<uint64_t>(max_k) * sizeof(__half);
+  const uint64_t scratch_b = 96ull * 1024 * 1024 + unpack_b;
   return weight_b + kv_b + tap_b + scratch_b;
 }
 
@@ -1135,6 +1145,7 @@ struct DFlashDrafter::Impl {
   float eff_embd_scale = 1.0f;
   bool use_wmma_fp16 = false;
   bool fitq_uses_wmma = false;
+  bool can_skip_f32_nvfp4 = false;
 
   double total_ms = 0.0;
   double last_prop_ms = 0.0;
@@ -1226,6 +1237,15 @@ struct DFlashDrafter::Impl {
        int dev,
        int max_ctx)
       : spec(parse_dflash_spec(mf)), target(tgt), device(dev), max_context(max_ctx) {
+    try {
+      init(mf);
+    } catch (...) {
+      cleanup();
+      throw;
+    }
+  }
+
+  void init(const vx::gguf::ModelFiles& mf) {
     if (spec.n_embd != target.spec().n_embd) {
       vx::fail("DFlash n_embd ({}) != target n_embd ({})", spec.n_embd, target.spec().n_embd);
     }
@@ -1237,6 +1257,7 @@ struct DFlashDrafter::Impl {
     AXD_DF_CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     fitq_uses_wmma = kern::gpu::device_prefers_wmma_fp16();
     use_wmma_fp16 = fitq_uses_wmma;
+    can_skip_f32_nvfp4 = (kern::gpu::current_device_cc_major() >= 8);
 
     eff_embd_scale = (spec.input_embedding_scale > 0.0f) ? spec.input_embedding_scale : 1.0f;
     if (const char* env_sc = std::getenv("AXD_DFLASH_EMBD_SCALE"); env_sc && env_sc[0] != '\0') {
@@ -1424,6 +1445,7 @@ struct DFlashDrafter::Impl {
     }
     fitq_uses_wmma = kern::gpu::device_prefers_wmma_fp16();
     use_wmma_fp16 = fitq_uses_wmma || any_vtq_or_bfp;
+    can_skip_f32_nvfp4 = use_wmma_fp16 && (kern::gpu::current_device_cc_major() >= 8);
     if (any_fitq && !fitq_uses_wmma) {
       AXD_DF_CK(cudaMalloc(&d_xq, ic * max_nb128 * sizeof(kern::gpu::FitqAct128)));
     }
@@ -1441,6 +1463,46 @@ struct DFlashDrafter::Impl {
         }
       }
     }
+  }
+
+  void cleanup() noexcept {
+    (void)cudaSetDevice(device);
+    if (stream) (void)cudaStreamSynchronize(stream);
+    if (prof_ev0) { (void)cudaEventDestroy(prof_ev0); prof_ev0 = nullptr; }
+    if (prof_ev1) { (void)cudaEventDestroy(prof_ev1); prof_ev1 = nullptr; }
+    clear_propose_graphs();
+    auto cf = [](auto*& p) { if (p) { (void)cudaFree(p); p = nullptr; } };
+    auto chf = [](auto*& p) { if (p) { (void)cudaFreeHost(p); p = nullptr; } };
+    for (auto& lg : layers) {
+      cf(lg.d_attn_norm); cf(lg.d_ffn_norm); cf(lg.d_q_norm); cf(lg.d_k_norm);
+      cf(lg.wq.d_ptr); cf(lg.wkv.d_ptr); cf(lg.wk.d_ptr); cf(lg.wv.d_ptr); cf(lg.wo.d_ptr);
+      cf(lg.w_gate_up.d_ptr); cf(lg.ffn_gate.d_ptr); cf(lg.ffn_up.d_ptr); cf(lg.ffn_down.d_ptr);
+      cf(lg.d_attn_conv_base); cf(lg.w_attn_conv_proj.d_ptr);
+      cf(lg.d_ffn_conv_base); cf(lg.w_ffn_conv_proj.d_ptr);
+      cf(lg.d_k_cache); cf(lg.d_v_cache);
+    }
+    cf(w_fc.d_ptr); cf(d_hidden_norm); cf(d_output_norm);
+    cf(w_sel_hidden.d_ptr); cf(w_sel_pred.d_ptr); cf(w_sel_succ.d_ptr);
+    cf(d_mask_embd);
+    chf(h_root_embd_pin);
+    chf(h_proposal_pin);
+    chf(h_step_meta_pin);
+    chf(h_pos_pin);
+    chf(h_swa_slots_pin);
+    chf(h_bidir_pin);
+    chf(h_row_idx_pin);
+    if (ev_row_idx_done) { (void)cudaEventDestroy(ev_row_idx_done); ev_row_idx_done = nullptr; }
+    cf(d_step_meta);
+    cf(d_tap_f32); cf(d_fc_out); cf(d_ctx_feat); cf(d_x); cf(d_x_norm);
+    cf(d_conv_tmp); cf(d_conv_dyn);
+    cf(d_q); cf(d_k_raw); cf(d_v_raw); cf(d_attn_out); cf(d_proj_tmp);
+    cf(d_gate_buf); cf(d_up_buf); cf(d_logits); cf(d_argmax);
+    cf(d_row_idx); cf(d_positions); cf(d_slots_swa); cf(d_bidir_mask);
+    cf(d_topk_s1_val); cf(d_topk_s1_idx); cf(d_topk_s1_lse);
+    cf(d_cand_unary); cf(d_cand_ids); cf(d_row_mass);
+    cf(d_cand_probs); cf(d_sel_hidden); cf(d_proposal);
+    cf(d_xq); cf(d_x_rot_f16); cf(d_w_unpack_scratch);
+    if (stream) { (void)cudaStreamDestroy(stream); stream = nullptr; }
   }
 
   ~Impl() {
@@ -1464,40 +1526,7 @@ struct DFlashDrafter::Impl {
         std::printf("  %-12s %7.3f ms (%5.1f%%)\n", names[i], prof_ms[i] / d, pct);
       }
     }
-    if (prof_ev0) (void)cudaEventDestroy(prof_ev0);
-    if (prof_ev1) (void)cudaEventDestroy(prof_ev1);
-    clear_propose_graphs();
-    auto cf = [](void* p) { if (p) (void)cudaFree(p); };
-    for (auto& lg : layers) {
-      cf(lg.d_attn_norm); cf(lg.d_ffn_norm); cf(lg.d_q_norm); cf(lg.d_k_norm);
-      cf(lg.wq.d_ptr); cf(lg.wkv.d_ptr); cf(lg.wk.d_ptr); cf(lg.wv.d_ptr); cf(lg.wo.d_ptr);
-      cf(lg.w_gate_up.d_ptr); cf(lg.ffn_gate.d_ptr); cf(lg.ffn_up.d_ptr); cf(lg.ffn_down.d_ptr);
-      cf(lg.d_attn_conv_base); cf(lg.w_attn_conv_proj.d_ptr);
-      cf(lg.d_ffn_conv_base); cf(lg.w_ffn_conv_proj.d_ptr);
-      cf(lg.d_k_cache); cf(lg.d_v_cache);
-    }
-    cf(w_fc.d_ptr); cf(d_hidden_norm); cf(d_output_norm);
-    cf(w_sel_hidden.d_ptr); cf(w_sel_pred.d_ptr); cf(w_sel_succ.d_ptr);
-    cf(d_mask_embd);
-    if (h_root_embd_pin) (void)cudaFreeHost(h_root_embd_pin);
-    if (h_proposal_pin) (void)cudaFreeHost(h_proposal_pin);
-    if (h_step_meta_pin) (void)cudaFreeHost(h_step_meta_pin);
-    if (h_pos_pin) (void)cudaFreeHost(h_pos_pin);
-    if (h_swa_slots_pin) (void)cudaFreeHost(h_swa_slots_pin);
-    if (h_bidir_pin) (void)cudaFreeHost(h_bidir_pin);
-    if (h_row_idx_pin) (void)cudaFreeHost(h_row_idx_pin);
-    if (ev_row_idx_done) (void)cudaEventDestroy(ev_row_idx_done);
-    cf(d_step_meta);
-    cf(d_tap_f32); cf(d_fc_out); cf(d_ctx_feat); cf(d_x); cf(d_x_norm);
-    cf(d_conv_tmp); cf(d_conv_dyn);
-    cf(d_q); cf(d_k_raw); cf(d_v_raw); cf(d_attn_out); cf(d_proj_tmp);
-    cf(d_gate_buf); cf(d_up_buf); cf(d_logits); cf(d_argmax);
-    cf(d_row_idx); cf(d_positions); cf(d_slots_swa); cf(d_bidir_mask);
-    cf(d_topk_s1_val); cf(d_topk_s1_idx); cf(d_topk_s1_lse);
-    cf(d_cand_unary); cf(d_cand_ids); cf(d_row_mass);
-    cf(d_cand_probs); cf(d_sel_hidden); cf(d_proposal);
-    cf(d_xq); cf(d_x_rot_f16); cf(d_w_unpack_scratch);
-    if (stream) (void)cudaStreamDestroy(stream);
+    cleanup();
   }
 
   kern::gpu::FitqAct128* fitq_xq_dst(bool vtq_r64) const {
@@ -1651,7 +1680,7 @@ struct DFlashDrafter::Impl {
     }
     df_pt0();
     const bool fc_f16 = df_needs_f16_act(w_fc.type) && use_wmma_fp16;
-    const bool fc_skip_f32 = df_is_nvfp4_sp(w_fc) && use_wmma_fp16;
+    const bool fc_skip_f32 = df_is_nvfp4_sp(w_fc) && can_skip_f32_nvfp4;
     const int tot = chunk * concat_d;
     k_unpack_bf16_taps<<<(tot + 255) / 256, 256, 0, stream>>>(
         d_taps_bf16, h_indices_or_null ? d_row_idx : nullptr, row_offset, chunk, concat_d,
@@ -1746,7 +1775,7 @@ void DFlashDrafter::ingest_contiguous_taps(const uint16_t* d_taps_bf16, int star
     impl_->ingest_chunk_internal(d_taps_bf16, nullptr, off, start_pos + off, chunk);
   }
   AXD_DF_CK(cudaStreamSynchronize(impl_->stream));
-  impl_->committed_len = std::max(impl_->committed_len, start_pos + num_tokens);
+  impl_->committed_len = start_pos + num_tokens;
   impl_->max_committed_since_reset = std::max(impl_->max_committed_since_reset, impl_->committed_len);
   const auto t1 = std::chrono::steady_clock::now();
   impl_->total_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -1800,20 +1829,30 @@ void DFlashDrafter::propose_block(int32_t root_token,
 
   const auto& s = impl_->spec;
   const int start = impl_->committed_len;
+  int swa_ring = -1;
+  for (int l = 0; l < s.n_layer; ++l) {
+    const auto& lg = impl_->layers[static_cast<size_t>(l)];
+    if (lg.is_sliding) {
+      if (swa_ring < 0) swa_ring = lg.swa_ring_cap;
+      if (lg.swa_ring_cap != swa_ring) {
+        vx::fail("DFlashDrafter: inconsistent sliding ring cap at layer {} ({} vs {})", l, lg.swa_ring_cap, swa_ring);
+      }
+      if (lg.swa_ring_cap + q_len > lg.kv_cap_tokens) {
+        vx::fail("DFlashDrafter: sliding draft scratch overflow at layer {} (ring={} + q_len={} > cap={})",
+                 l, lg.swa_ring_cap, q_len, lg.kv_cap_tokens);
+      }
+    } else if (start < 0 || start + q_len > lg.kv_cap_tokens) {
+      vx::fail("DFlashDrafter: propose_block context overflow at layer {} (start={} + q_len={} > kv_cap={})",
+               l, start, q_len, lg.kv_cap_tokens);
+    }
+  }
+  if (swa_ring < 0) swa_ring = std::max(s.sliding_window, 512);
 
   // 1) Stage root token embedding & dynamic step metadata into pinned buffers BEFORE CUDA Graph launch:
   impl_->target.dequant_token_embedding(root_token, impl_->h_root_embd_pin, impl_->eff_embd_scale);
   AXD_DF_CK(cudaMemcpyAsync(impl_->d_x, impl_->h_root_embd_pin,
                             static_cast<size_t>(s.n_embd) * sizeof(float),
                             cudaMemcpyHostToDevice, impl_->stream));
-
-  int swa_ring = std::max(s.sliding_window, 512);
-  for (const auto& lg : impl_->layers) {
-    if (lg.is_sliding) {
-      swa_ring = lg.swa_ring_cap;
-      break;
-    }
-  }
   const uint32_t full_mask = (q_len >= 32) ? 0xFFFFFFFFu : ((1u << q_len) - 1u);
   for (int m = 0; m < q_len; ++m) {
     impl_->h_pos_pin[m] = start + m;
@@ -1860,7 +1899,7 @@ void DFlashDrafter::propose_block(int32_t root_token,
       const bool q_is_f16 = df_needs_f16_act(lg.wq.type) && impl_->use_wmma_fp16;
       const bool qkv_skip_f32 = df_is_nvfp4_sp(lg.wq) &&
                                 (lg.wkv.d_ptr ? df_is_nvfp4_sp(lg.wkv) : (df_is_nvfp4_sp(lg.wk) && df_is_nvfp4_sp(lg.wv))) &&
-                                impl_->use_wmma_fp16;
+                                impl_->can_skip_f32_nvfp4;
       DFlashSharedActState attn_st;
       if (lg.has_attn_conv) {
         const bool cproj_tr = df_is_trellis128(lg.w_attn_conv_proj.type);
@@ -1964,7 +2003,7 @@ void DFlashDrafter::propose_block(int32_t root_token,
       const bool gu_is_f16 = df_needs_f16_act(gu_t) && impl_->use_wmma_fp16;
       const bool gu_skip_f32 = (lg.w_gate_up.d_ptr ? df_is_nvfp4_sp(lg.w_gate_up)
                                                    : (df_is_nvfp4_sp(lg.ffn_gate) && df_is_nvfp4_sp(lg.ffn_up))) &&
-                               impl_->use_wmma_fp16;
+                               impl_->can_skip_f32_nvfp4;
       DFlashSharedActState ffn_st;
       if (lg.has_ffn_conv) {
         const bool fproj_tr = df_is_trellis128(lg.w_ffn_conv_proj.type);
@@ -2005,7 +2044,7 @@ void DFlashDrafter::propose_block(int32_t root_token,
       const bool down_is_tr = df_is_trellis128(lg.ffn_down.type);
       const bool down_is_vtq = df_is_vtq(lg.ffn_down.type);
       const bool down_is_f16 = df_needs_f16_act(lg.ffn_down.type) && impl_->use_wmma_fp16;
-      const bool down_skip_f32 = df_is_nvfp4_sp(lg.ffn_down) && impl_->use_wmma_fp16;
+      const bool down_skip_f32 = df_is_nvfp4_sp(lg.ffn_down) && impl_->can_skip_f32_nvfp4;
       if (down_is_tr && (s.n_ff % 128 == 0)) {
         kern::gpu::launch_glu_and_fitq_act(impl_->stream, impl_->d_gate_buf, impl_->d_up_buf,
                                            q_len, s.n_ff, /*is_geglu=*/false,

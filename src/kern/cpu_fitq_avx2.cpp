@@ -452,7 +452,8 @@ inline void unpacked_dot_row_multi_i8_avx2(const int8_t* w_s8_row, const float* 
   constexpr int kBTile = 16;
   const __m256i ones16 = _mm256_set1_epi16(1);
   const __m256i v_bias8 = _mm256_set1_epi8(static_cast<char>(Tr::kBiasInt));
-  const bool use_fast_u8 = (TYPE != vx::quant::fitq::kFITQ_T5) && (x_qsum != nullptr);
+  constexpr bool kSafeFastU8 = (Tr::kBiasInt <= 30);
+  const bool use_fast_u8 = kSafeFastU8 && (x_qsum != nullptr);
 
   float sum_f[16] = {};
   float c_f[16] = {};
@@ -1260,10 +1261,10 @@ void dense_linear_cpu(uint32_t type, const uint8_t* weight, size_t rb,
                       int row_begin, int row_end, int ncols,
                       const float* x, int ldx, int M,
                       float* y, int ldy, bool accumulate,
-                      bool exact_fp32) {
+                      bool exact_fp32, float scale2) {
   if (row_begin >= row_end || M <= 0) return;
 #if defined(__AVX2__) || defined(_MSC_VER)
-  if (host_has_avx2_fma() && vx::quant::fitq::is_fitq(static_cast<int>(type)) && (ncols % 128 == 0)) {
+  if (host_has_avx2_fma() && vx::quant::fitq::is_fitq(static_cast<int>(type)) && (ncols % 128 == 0) && scale2 == 1.0f) {
     const int nb = ncols / 128;
     if (exact_fp32) {
       std::vector<float> x_rot(static_cast<size_t>(M) * ncols);
@@ -1295,7 +1296,7 @@ void dense_linear_cpu(uint32_t type, const uint8_t* weight, size_t rb,
     }
   }
 #endif
-  generic_linear_range_scalar(type, weight, rb, row_begin, row_end, 0, ncols, x, ldx, M, y, ldy, accumulate);
+  generic_linear_range_scalar(type, weight, rb, row_begin, row_end, 0, ncols, x, ldx, M, y, ldy, accumulate, scale2);
 }
 
 CpuFfnPool::CpuFfnPool(int num_threads, const std::vector<int>& active_numa_nodes, bool exact_fp32)
@@ -1431,16 +1432,17 @@ void CpuFfnPool::launch_async(model::ActKind act, const CpuFfnSlice& slice,
   job_y_ = y_out;
   job_ldy_ = ldy;
 
+  const bool fitq_avx2_ok = use_avx2_ && vx::quant::fitq::is_fitq(static_cast<int>(slice.type)) &&
+                            ((slice.n_embd % 128) == 0) && ((slice.n_cpu % 128) == 0);
   const bool has_down_T = (slice.num_stripes > 0 && slice.stripes &&
                            (slice.stripes[0].down_transposed != nullptr || slice.stripes[0].down_T_s8 != nullptr));
   const bool has_down_s8 = (slice.num_stripes > 0 && slice.stripes && slice.stripes[0].down_s8 != nullptr);
-  job_sparse_mode_ = (use_avx2_ && vx::quant::fitq::is_fitq(static_cast<int>(slice.type)) &&
+  job_sparse_mode_ = (fitq_avx2_ok &&
                       slice.gate_act_in != nullptr && has_down_T && (M <= 2 || !has_down_s8));
   job_gate_thr_ = 0.0f;
   job_gate_thr_per_m_.clear();
 
-  if (slice.gate_act_in != nullptr && slice.skip_ratio > 0.0f &&
-      use_avx2_ && vx::quant::fitq::is_fitq(static_cast<int>(slice.type))) {
+  if (slice.gate_act_in != nullptr && slice.skip_ratio > 0.0f && fitq_avx2_ok) {
     // Compute strict PER-TOKEN `skip_ratio` quantile (`job_gate_thr_per_m_[m]`) so EVERY token in an `M = 16`
     // speculative window retains its exact `1 - skip_ratio` (40%) active neurons with 100% M=1 vs M=16 invariance!
     const float sr = std::clamp(slice.skip_ratio, 0.0f, 0.90f);
@@ -1472,7 +1474,7 @@ void CpuFfnPool::launch_async(model::ActKind act, const CpuFfnSlice& slice,
   }
 
 #if defined(__AVX2__) || defined(_MSC_VER)
-  if (use_avx2_ && vx::quant::fitq::is_fitq(static_cast<int>(slice.type))) {
+  if (fitq_avx2_ok) {
     const int nb_x = slice.n_embd / 128;
     const int nb_h = slice.n_cpu / 128;
     x_sum_.resize(static_cast<size_t>(M) * nb_x);
@@ -1560,7 +1562,8 @@ void CpuFfnPool::run_phase1_worker(int tid) {
   if (local_r0 >= local_r1) return;
 
 #if defined(__AVX2__) || defined(_MSC_VER)
-  if (use_avx2_ && vx::quant::fitq::is_fitq(static_cast<int>(job_slice_.type))) {
+  if (use_avx2_ && vx::quant::fitq::is_fitq(static_cast<int>(job_slice_.type)) &&
+      ((job_slice_.n_embd % 128) == 0) && ((job_slice_.n_cpu % 128) == 0)) {
     const int8_t* xq = exact_fp32_ ? nullptr : x_q8_.data();
     const float* xd = exact_fp32_ ? nullptr : x_d8_.data();
     const int32_t* xqs = exact_fp32_ ? nullptr : x_qsum_.data();
@@ -1645,7 +1648,8 @@ void CpuFfnPool::run_phase2_worker(int tid) {
   if (local_r0 >= local_r1) return;
 
 #if defined(__AVX2__) || defined(_MSC_VER)
-  if (use_avx2_ && vx::quant::fitq::is_fitq(static_cast<int>(job_slice_.type))) {
+  if (use_avx2_ && vx::quant::fitq::is_fitq(static_cast<int>(job_slice_.type)) &&
+      ((job_slice_.n_embd % 128) == 0) && ((job_slice_.n_cpu % 128) == 0)) {
     if (!exact_fp32_ && down_s8) {
       switch (job_slice_.type) {
         case vx::quant::fitq::kFITQ_T2:   unpacked_linear_range_i8_avx2<vx::quant::fitq::kFITQ_T2>(down_s8, down_d, local_r0, local_r1, y_off, job_slice_.n_cpu, h_q8_.data(), h_d8_.data(), h_sum_.data(), h_qsum_.data(), job_M_, job_y_, job_ldy_, false); return;

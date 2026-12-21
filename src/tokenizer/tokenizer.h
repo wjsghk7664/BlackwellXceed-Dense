@@ -60,6 +60,7 @@ class Tokenizer {
   int32_t eos_id() const;
   bool add_bos_default() const;
   bool is_special(int32_t id) const;
+  int32_t find_token_id(std::string_view token) const;
   const VocabConfig& config() const;
 
  private:

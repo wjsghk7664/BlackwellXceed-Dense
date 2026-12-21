@@ -2181,8 +2181,9 @@ static __global__ void __launch_bounds__(256, 4) k_generic_dense_gemv(
 #pragma unroll
     for (int mask = 16; mask > 0; mask >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, mask);
     if (lane == 0) {
+      const float val = acc * out_segs.scale_at(row);
       float* dst = out_segs.ptr(m, row);
-      *dst = accumulate ? (*dst + acc) : acc;
+      *dst = accumulate ? (*dst + val) : val;
     }
   }
 }
@@ -2408,15 +2409,14 @@ struct VoltaPrefillOverlapPool {
   int pf_vtype = 0;
 };
 
-inline VoltaPrefillOverlapPool* get_volta_prefill_overlap() {
+inline VoltaPrefillOverlapPool* get_volta_prefill_overlap_for_dev(int dev, bool create) {
   static std::mutex mu;
   static VoltaPrefillOverlapPool per_dev[16] = {};
-  int dev = 0;
-  (void)cudaGetDevice(&dev);
   if (dev < 0 || dev >= 16) return nullptr;
   std::lock_guard<std::mutex> lk(mu);
   auto& p = per_dev[dev];
   if (!p.ready) {
+    if (!create) return nullptr;
     if (cudaStreamCreateWithFlags(&p.unpack_stream, cudaStreamNonBlocking) == cudaSuccess &&
         cudaEventCreateWithFlags(&p.ev_start, cudaEventDisableTiming) == cudaSuccess &&
         cudaEventCreateWithFlags(&p.ev_up[0], cudaEventDisableTiming) == cudaSuccess &&
@@ -2430,6 +2430,31 @@ inline VoltaPrefillOverlapPool* get_volta_prefill_overlap() {
     }
   }
   return &p;
+}
+
+inline VoltaPrefillOverlapPool* get_volta_prefill_overlap() {
+  int dev = 0;
+  (void)cudaGetDevice(&dev);
+  return get_volta_prefill_overlap_for_dev(dev, /*create=*/true);
+}
+
+inline void drain_prefill_overlap_if_pending(cudaStream_t stream, void* d_scratch) {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) return;
+  VoltaPrefillOverlapPool* ov = get_volta_prefill_overlap_for_dev(dev, /*create=*/false);
+  if (!ov || !ov->ready || ov->pf_w == nullptr) return;
+  if (d_scratch == nullptr || ov->pf_scratch == d_scratch) {
+    (void)cudaStreamWaitEvent(stream, ov->ev_up[0], 0);
+    ov->pf_w = nullptr;
+  }
+}
+
+inline void sync_prefill_overlap_stream(int dev) {
+  VoltaPrefillOverlapPool* ov = get_volta_prefill_overlap_for_dev(dev, /*create=*/false);
+  if (!ov || !ov->ready) return;
+  (void)cudaSetDevice(dev);
+  if (ov->unpack_stream) (void)cudaStreamSynchronize(ov->unpack_stream);
+  ov->pf_w = nullptr;
 }
 
 template <int FTYPE>
@@ -2450,6 +2475,7 @@ inline void launch_fitq_wmma_prefill_sm70_typed(cudaStream_t stream, const uint8
   }
   const int max_rows = static_cast<int>(scratch_bytes / (static_cast<size_t>(K) * sizeof(__half))) & ~127;
   const int half_rows = static_cast<int>((scratch_bytes / 2) / (static_cast<size_t>(K) * sizeof(__half))) & ~127;
+  drain_prefill_overlap_if_pending(stream, d_scratch);
   __half* d_w_f16 = static_cast<__half*>(d_scratch);
   const int nb = K >> 7;
   const int nb4 = (nb + 3) >> 2;
@@ -2895,6 +2921,7 @@ inline void launch_vtq_wmma_prefill_sm70_typed(cudaStream_t stream, const uint8_
   }
   const int max_rows = static_cast<int>(scratch_bytes / (static_cast<size_t>(K) * sizeof(__half))) & ~127;
   const int half_rows = static_cast<int>((scratch_bytes / 2) / (static_cast<size_t>(K) * sizeof(__half))) & ~127;
+  drain_prefill_overlap_if_pending(stream, d_scratch);
   __half* d_w_f16 = static_cast<__half*>(d_scratch);
   const int nb = K >> 7;
   const float alpha = 0.0625f;
@@ -3035,6 +3062,7 @@ inline void dispatch_vtq_linear_typed(cudaStream_t stream, const uint8_t* d_w, i
     if ((force_wmma_fp16 || cc_maj >= 7) && d_x_rot_qp_f16 != nullptr) {
       if (M >= 32 && d_w_unpack_scratch != nullptr) {
         if (device_supports_sm120a_fp4(stream) && bxd_mxfp8_vtq_prefill() && (K & 127) == 0) {
+          drain_prefill_overlap_if_pending(stream, d_w_unpack_scratch);
           if (mxfp8_gpu::launch_vtq_mxfp8_prefill_sm120<VTYPE, OutSeg4>(
                   stream, d_w, N, K, d_x_rot_qp_f16, M, out_segs, accumulate,
                   d_w_unpack_scratch, unpack_scratch_bytes, is_qp)) {
@@ -3211,6 +3239,7 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
   const int w4a4_mode = bxd_w4a4_mode();
   if (device_supports_sm120a_fp4(stream) && w4a4_mode != 0 && is_sp && M >= 32 && (K & 127) == 0 && (N & 7) == 0 &&
       d_w_unpack_scratch != nullptr) {
+    drain_prefill_overlap_if_pending(stream, d_w_unpack_scratch);
     const bool two_term = (w4a4_mode == 3) || (w4a4_mode == 1 && prefer_two_term);
     if (nvfp4_w4a4::launch_nvfp4_w4a4_gemm_sm120(
             stream, d_w, N, K, d_x_f16, d_x, ldx, M, out_segs, accumulate,
@@ -3353,6 +3382,7 @@ inline void dispatch_mxfp_linear_sm120(cudaStream_t stream, uint32_t type, const
       device_supports_sm120a_fp4(stream) && bxd_mxfp8_native_gemm() &&
       d_w_unpack_scratch != nullptr &&
       ((reinterpret_cast<uintptr_t>(d_w) & 3u) == 0u) && ((rb & 3u) == 0u)) {
+    drain_prefill_overlap_if_pending(stream, d_w_unpack_scratch);
     if (mxfp8_gpu::launch_native_mxfp8_gemm_sm120(
             stream, d_w, rb, N, K, d_x_f16, d_x, ldx, M, out_segs, accumulate,
             d_w_unpack_scratch, unpack_scratch_bytes)) {
@@ -3373,6 +3403,7 @@ inline void dispatch_mxfp_linear_sm120(cudaStream_t stream, uint32_t type, const
     if (segs_aligned) {
       const int max_rows = static_cast<int>(unpack_scratch_bytes / (static_cast<size_t>(K) * sizeof(__half))) & ~127;
       if (max_rows >= 128) {
+        drain_prefill_overlap_if_pending(stream, d_w_unpack_scratch);
         __half* d_w_f16 = static_cast<__half*>(d_w_unpack_scratch);
         const float beta = accumulate ? 1.0f : 0.0f;
         const int nb = K >> 5;

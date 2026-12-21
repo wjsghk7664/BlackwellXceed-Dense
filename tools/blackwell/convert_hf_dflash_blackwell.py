@@ -71,9 +71,9 @@ def main():
     ap = argparse.ArgumentParser(description="BlackwellXceed-Dense DFlash-2 QAT NVFP4 / VTQ Converter")
     ap.add_argument("hf_dir", help="Input HF DFlash-2 directory (Muse-Glimmer-1.5-30B-NVFP4-assistant)")
     ap.add_argument("out_gguf", help="Output DFlash-2 GGUF path")
-    ap.add_argument("--mode", default="NVFP4", choices=["NVFP4"] + list(VTQ_TYPES.keys()))
-    ap.add_argument("--codebook-type", default="Q8_0", choices=["Q8_0", "F32"])
-    ap.add_argument("--lib", "--dll", dest="lib", default="", help="Path to libvtq_encoder.so (only if --mode VTQ_*)")
+    ap.add_argument("--mode", default="NVFP4", type=str.upper, choices=["NVFP4"] + list(VTQ_TYPES.keys()))
+    ap.add_argument("--codebook-type", default="Q8_0", type=str.upper, choices=["Q8_0", "F32"])
+    ap.add_argument("--lib", "--dll", dest="lib", default="", help="Path to libvtq_encoder.so / vtq_encoder.dll (only if --mode VTQ_*)")
     ap.add_argument("--device", type=int, default=0)
     args = ap.parse_args()
 
@@ -83,15 +83,19 @@ def main():
         if not lib_path:
             script_root = Path(__file__).resolve().parents[2]
             for cand in (
-                script_root / "build-cuda" / "libvtq_encoder.so",
-                script_root / "bin" / "libvtq_encoder.so",
+                script_root / "build-cuda" / "Release" / "vtq_encoder.dll",
+                script_root / "build" / "Release" / "vtq_encoder.dll",
                 script_root / "build-cuda" / "vtq_encoder.dll",
+                script_root / "bin" / "vtq_encoder.dll",
+                script_root / "build-cuda" / "libvtq_encoder.so",
+                script_root / "build" / "libvtq_encoder.so",
+                script_root / "bin" / "libvtq_encoder.so",
             ):
                 if cand.exists():
                     lib_path = str(cand)
                     break
         if not lib_path:
-            raise FileNotFoundError("libvtq_encoder.so not found; pass --lib")
+            raise FileNotFoundError("vtq_encoder library not found; pass --lib")
         enc_lib = load_vtq_encoder_lib(lib_path)
 
     model_dir = Path(args.hf_dir)
@@ -110,6 +114,8 @@ def main():
     block_size = int(dcfg.get("block_size", cfg.get("block_size", 16)))
     mask_token_id = int(dcfg.get("mask_token_id", cfg.get("mask_token_id", 0)))
     target_layer_ids = [int(x) for x in dcfg.get("target_layer_ids", cfg.get("target_layer_ids", []))]
+    if not target_layer_ids:
+        raise ValueError(f"DFlash config in {model_dir / 'config.json'} has empty target_layer_ids")
     rms_eps = float(cfg.get("rms_norm_eps", 1e-6))
     rope_theta = float(cfg.get("rope_theta", cfg.get("rope_parameters", {}).get("rope_theta", 1000000.0)))
     swa_win = int(cfg.get("sliding_window") or 0)
@@ -172,7 +178,9 @@ def main():
             n_elems = nrows * ncols
             gguf_shape = [ncols, nrows]
 
-        if fmt == "NVFP4" and len(gguf_shape) == 2 and (ncols % 64 == 0):
+        if fmt == "NVFP4" and len(gguf_shape) == 2:
+            if (ncols % 64) != 0:
+                raise ValueError(f"NVFP4 requires ncols % 64 == 0, got ncols={ncols} for {hf_name}")
             entry = {
                 "kind": "weight",
                 "hf_name": hf_name,
@@ -292,10 +300,11 @@ def main():
     )
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_name(out_path.name + ".tmp")
     t0 = time.time()
     file_cache = {}
     try:
-        with open(out_path, "wb", buffering=16 * 1024 * 1024) as out:
+        with open(tmp_path, "wb", buffering=16 * 1024 * 1024) as out:
             hdr_buf = bytearray()
             hdr_buf += b"GGUF"
             hdr_buf += struct.pack("<IQQ", 3, len(plan), len(kvs))
@@ -374,6 +383,14 @@ def main():
                 assert len(data) == p["dst_nbytes"], f"Size mismatch on {p['gguf_name']}: {len(data)} != {p['dst_nbytes']}"
                 out.write(data)
                 cur_pos += len(data)
+        os.replace(tmp_path, out_path)
+    except Exception:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
     finally:
         for f in file_cache.values():
             f.close()

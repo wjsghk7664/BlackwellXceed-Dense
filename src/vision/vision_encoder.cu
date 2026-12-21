@@ -18,6 +18,7 @@
 #include "kern/gpu_fitq_sm86.cuh"
 #include "kern/gpu_nvfp4_sm120.cuh"
 #include "kern/gpu_vtq_sm70.cuh"
+#include "probe/probe.h"
 #include "quant/dequant.h"
 #include "quant/nvfp4.h"
 #include "quant/vtq.h"
@@ -57,7 +58,8 @@ __global__ void k_cast_f32_to_f16(const float* __restrict__ src, __half* __restr
 // Fallback F16 weight * F16 act -> F32 GEMM when cuBLAS is unavailable.
 __global__ void k_f16_gemm_tn_f32_fallback(const __half* __restrict__ w, int N, int K,
                                            const __half* __restrict__ x, int M,
-                                           float* __restrict__ y, int ldy) {
+                                           float* __restrict__ y, int ldy,
+                                           float scale2 = 1.0f) {
   const int row = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
   const int m = static_cast<int>(blockIdx.y);
   if (row >= N || m >= M) return;
@@ -65,7 +67,7 @@ __global__ void k_f16_gemm_tn_f32_fallback(const __half* __restrict__ w, int N, 
   const __half* xm = x + static_cast<size_t>(m) * K;
   float acc = 0.0f;
   for (int k = 0; k < K; ++k) acc += __half2float(wr[k]) * __half2float(xm[k]);
-  y[static_cast<size_t>(m) * ldy + row] = acc;
+  y[static_cast<size_t>(m) * ldy + row] = acc * scale2;
 }
 
 // Add bilinear 4-tap interpolated position embedding table to patch embeddings in-place.
@@ -765,6 +767,15 @@ struct VisionEncoder::Impl {
   float* d_chunk_y_f32 = nullptr;      // [chunk_cap, max(n_ff, text_hidden)]
 
   Impl(const vx::gguf::ModelFiles& mf, const VisionEncoderConfig& config) : cfg(config) {
+    try {
+      init(mf);
+    } catch (...) {
+      cleanup();
+      throw;
+    }
+  }
+
+  void init(const vx::gguf::ModelFiles& mf) {
     if (!is_vision_mmproj_gguf(mf)) {
       vx::fail("VisionEncoder: GGUF is not a supported vision mmproj (expected general.architecture='muse_glimmer_vision')");
     }
@@ -895,6 +906,12 @@ struct VisionEncoder::Impl {
     placement.vram_weight_bytes += total_vec_floats * sizeof(float);
 
     // 3. Measure per-layer matrix slab sizes across all 50 encoder layers.
+    const auto needs_unpack = [](uint32_t t) {
+      return vx::quant::vtq::is_vtq(static_cast<int>(t)) || vx::quant::nvfp4::is_blackwell_fp(static_cast<int>(t));
+    };
+    bool any_vtq = needs_unpack(w_adapter_fc1.type) ||
+                   needs_unpack(w_adapter_fc2.type) ||
+                   needs_unpack(w_projection.type);
     layer_layouts.resize(static_cast<size_t>(spec.n_layer));
     uint64_t all_layers_bytes = 0;
     for (int l = 0; l < spec.n_layer; ++l) {
@@ -904,6 +921,9 @@ struct VisionEncoder::Impl {
       const auto& tup = require_tensor(mf, lp + ".ffn_up.weight");
       const auto& tdn = require_tensor(mf, lp + ".ffn_down.weight");
       if (l == 0) spec.layer_weight_type = tqkv.type;
+      if (needs_unpack(tqkv.type) || needs_unpack(tout.type) || needs_unpack(tup.type) || needs_unpack(tdn.type)) {
+        any_vtq = true;
+      }
 
       auto& ly = layer_layouts[static_cast<size_t>(l)];
       ly.qkv_type = tqkv.type; ly.qkv_rb = vx::quant::row_bytes(tqkv.type, spec.n_embd); ly.qkv_scale2 = load_scale2_opt(mf, lp + ".attn_qkv.weight");
@@ -923,29 +943,53 @@ struct VisionEncoder::Impl {
     placement.total_weight_bytes += all_layers_bytes;
 
     // 4. Auto-Tier VRAM vs Hybrid vs Pinned-RAM Placement Decision!
-    //    Check exact remaining free VRAM right now so lower-bpw text models (or 24-32GB GPUs / no-drafter runs)
+    //    Check exact remaining physical free VRAM right now (clamped to NVML on Windows WDDM
+    //    minus safety margin) so lower-bpw text models (or 24-32GB GPUs / no-drafter runs)
     //    automatically pin 100% of vision layers in GPU VRAM, while tight 16GB Full-VRAM+DFlash runs gracefully
     //    split or stream from pinned Host RAM with ZERO eviction of Text / KV / DFlash!
-    size_t free_now = 0, total_now = 0;
-    VXD_VIS_CK(cudaMemGetInfo(&free_now, &total_now));
+    size_t free_now_rt = 0, total_now = 0;
+    VXD_VIS_CK(cudaMemGetInfo(&free_now_rt, &total_now));
+    uint64_t free_now = static_cast<uint64_t>(free_now_rt);
+    {
+      vx::probe::Result pr;
+      vx::probe::Options po;
+      po.measure_memory = false;
+      po.measure_links = false;
+      po.devices = {cfg.device};
+      vx::probe::probe_gpus(pr, po);
+      for (const auto& g : pr.gpus) {
+        if (g.index == cfg.device) {
+          if (g.vram_free > 0 && g.vram_free < free_now) free_now = g.vram_free;
+          const uint64_t wddm_guard =
+              (cfg.vram_margin_bytes > 0)
+                  ? cfg.vram_margin_bytes
+                  : ((g.driver_model == "WDDM") ? (384ull * 1024 * 1024) : 0ull);
+          free_now = (free_now > wddm_guard) ? (free_now - wddm_guard) : 0ull;
+          break;
+        }
+      }
+    }
 
-    const auto needs_unpack = [](uint32_t t) {
-      return vx::quant::vtq::is_vtq(static_cast<int>(t)) || vx::quant::nvfp4::is_blackwell_fp(static_cast<int>(t));
-    };
-    const bool any_vtq = needs_unpack(spec.layer_weight_type) ||
-                         needs_unpack(w_adapter_fc1.type) ||
-                         needs_unpack(w_adapter_fc2.type) ||
-                         needs_unpack(w_projection.type);
     const size_t min_unpack_b = any_vtq ? (28ull * 1024 * 1024) : 0ull;
     const size_t opt_unpack_b = any_vtq ? (56ull * 1024 * 1024) : 0ull;
 
-    // Dynamic per-image activation + cuBLAS workspace safety reserve (~192 MiB typical, scales down if ultra-tight)
-    const size_t max_k_chunk = static_cast<size_t>(std::max({spec.n_ff, spec.out_hidden_size, spec.text_hidden_size}));
+    // Dynamic per-image activation + cuBLAS workspace safety reserve derived from spec.max_image_tokens.
+    const size_t max_k_chunk =
+        static_cast<size_t>(std::max({3 * spec.n_embd, spec.n_ff, spec.out_hidden_size, spec.text_hidden_size}));
     chunk_cap = (free_now > (768ull * 1024 * 1024)) ? 2048 : ((free_now > (320ull * 1024 * 1024)) ? 1024 : 512);
     const size_t chunk_scratch_b =
         static_cast<size_t>(chunk_cap) * max_k_chunk * sizeof(__half) +
         static_cast<size_t>(chunk_cap) * max_k_chunk * sizeof(float);
-    const size_t activation_reserve_b = (free_now > (384ull * 1024 * 1024)) ? (192ull * 1024 * 1024) : (96ull * 1024 * 1024);
+    const size_t max_patches = static_cast<size_t>(std::max(1, spec.max_image_tokens)) *
+                               static_cast<size_t>(std::max(1, spec.merge_size) * std::max(1, spec.merge_size));
+    const size_t peak_image_act_b =
+        max_patches * static_cast<size_t>(spec.n_embd) * (2u * sizeof(float) + 3u * sizeof(__half)) +
+        32ull * 1024 * 1024;
+    const size_t desired_act_b = std::min<size_t>(peak_image_act_b, 384ull * 1024 * 1024);
+    const size_t activation_reserve_b = (free_now > desired_act_b + (256ull * 1024 * 1024))
+                                            ? desired_act_b
+                                            : ((free_now > (384ull * 1024 * 1024)) ? (192ull * 1024 * 1024)
+                                                                                    : (96ull * 1024 * 1024));
 
     const size_t overhead_min = min_unpack_b + chunk_scratch_b + activation_reserve_b;
     const uint64_t avail_for_layers = (free_now > overhead_min) ? (free_now - overhead_min) : 0ull;
@@ -1079,7 +1123,7 @@ struct VisionEncoder::Impl {
     placement.vram_free_after = free_after;
   }
 
-  ~Impl() {
+  void cleanup() noexcept {
     (void)cudaSetDevice(cfg.device);
     if (compute_stream) (void)cudaStreamSynchronize(compute_stream);
     if (dma_stream) (void)cudaStreamSynchronize(dma_stream);
@@ -1107,15 +1151,18 @@ struct VisionEncoder::Impl {
       if (!h_pinned_layer_slab[l]) continue;
       if (h_slab_is_pinned[l]) (void)cudaFreeHost(h_pinned_layer_slab[l]);
       else std::free(h_pinned_layer_slab[l]);
+      h_pinned_layer_slab[l] = nullptr;
     }
     for (int pp = 0; pp < 2; ++pp) {
-      if (h_bounce_slab[pp]) (void)cudaFreeHost(h_bounce_slab[pp]);
-      if (ev_dma_ready[pp]) (void)cudaEventDestroy(ev_dma_ready[pp]);
-      if (ev_dma_consumed[pp]) (void)cudaEventDestroy(ev_dma_consumed[pp]);
+      if (h_bounce_slab[pp]) { (void)cudaFreeHost(h_bounce_slab[pp]); h_bounce_slab[pp] = nullptr; }
+      if (ev_dma_ready[pp]) { (void)cudaEventDestroy(ev_dma_ready[pp]); ev_dma_ready[pp] = nullptr; }
+      if (ev_dma_consumed[pp]) { (void)cudaEventDestroy(ev_dma_consumed[pp]); ev_dma_consumed[pp] = nullptr; }
     }
-    if (compute_stream) (void)cudaStreamDestroy(compute_stream);
-    if (dma_stream) (void)cudaStreamDestroy(dma_stream);
+    if (compute_stream) { (void)cudaStreamDestroy(compute_stream); compute_stream = nullptr; }
+    if (dma_stream) { (void)cudaStreamDestroy(dma_stream); dma_stream = nullptr; }
   }
+
+  ~Impl() { cleanup(); }
 
   // Linear projection for a chunk of `m` rows (m <= chunk_cap): Y[m, N_out] = X[m, K] @ W[N_out, K]^T
   void run_linear_chunk(uint32_t type, const uint8_t* d_w, size_t rb, int N_out, int K, bool is_qp,
@@ -1154,7 +1201,7 @@ struct VisionEncoder::Impl {
           compute_stream, N_out, m, K, scale2, w_h, K, d_chunk_x_f16, K, 0.0f, d_y_f32, N_out);
       if (!cb) {
         const dim3 grid(static_cast<unsigned>((N_out + 255) / 256), static_cast<unsigned>(m));
-        k_f16_gemm_tn_f32_fallback<<<grid, 256, 0, compute_stream>>>(w_h, N_out, K, d_chunk_x_f16, m, d_y_f32, N_out);
+        k_f16_gemm_tn_f32_fallback<<<grid, 256, 0, compute_stream>>>(w_h, N_out, K, d_chunk_x_f16, m, d_y_f32, N_out, scale2);
       }
       return;
     }
@@ -1198,6 +1245,9 @@ struct VisionEncoder::Impl {
 
     // RAII transient per-image GPU buffers (freed immediately on exit so 0 MiB lingers during text decode!)
     struct ImageBufs {
+      int dev = 0;
+      cudaStream_t cs = nullptr;
+      cudaStream_t ds = nullptr;
       float* d_pixels = nullptr;
       __half* d_pixels_f16 = nullptr;
       float* d_hidden = nullptr;
@@ -1218,6 +1268,9 @@ struct VisionEncoder::Impl {
       float* d_proj_mid = nullptr;
       float* d_out_embeds = nullptr;
       ~ImageBufs() {
+        (void)cudaSetDevice(dev);
+        if (cs) (void)cudaStreamSynchronize(cs);
+        if (ds) (void)cudaStreamSynchronize(ds);
         auto f = [](auto*& p) { if (p) { (void)cudaFree(p); p = nullptr; } };
         f(d_pixels); f(d_pixels_f16); f(d_hidden); f(d_work);
         f(d_q); f(d_k); f(d_v);
@@ -1225,7 +1278,7 @@ struct VisionEncoder::Impl {
         f(d_rope_cos); f(d_rope_sin); f(d_full_tiles); f(d_win_tiles);
         f(d_merged); f(d_proj_mid); f(d_out_embeds);
       }
-    } b;
+    } b{cfg.device, compute_stream, dma_stream};
 
     const auto t_enc0 = std::chrono::steady_clock::now();
 
@@ -1233,9 +1286,6 @@ struct VisionEncoder::Impl {
     VXD_VIS_CK(cudaMalloc(&b.d_pixels_f16, prep.pixel_values.size() * sizeof(__half)));
     VXD_VIS_CK(cudaMalloc(&b.d_hidden, static_cast<size_t>(N) * D * sizeof(float)));
     VXD_VIS_CK(cudaMalloc(&b.d_work, static_cast<size_t>(N) * D * sizeof(float)));
-    VXD_VIS_CK(cudaMalloc(&b.d_q, static_cast<size_t>(N) * D * sizeof(__half)));
-    VXD_VIS_CK(cudaMalloc(&b.d_k, static_cast<size_t>(N) * D * sizeof(__half)));
-    VXD_VIS_CK(cudaMalloc(&b.d_v, static_cast<size_t>(N) * D * sizeof(__half)));
     VXD_VIS_CK(cudaMalloc(&b.d_interp_idx, geo.interp_indices.size() * sizeof(int32_t)));
     VXD_VIS_CK(cudaMalloc(&b.d_interp_w, geo.interp_weights.size() * sizeof(float)));
     VXD_VIS_CK(cudaMalloc(&b.d_win_idx, geo.window_index.size() * sizeof(int32_t)));
@@ -1276,12 +1326,20 @@ struct VisionEncoder::Impl {
           compute_stream, D, N, patch_dim, 1.0f, d_patch_embd, patch_dim, b.d_pixels_f16, patch_dim, 0.0f, b.d_work, D);
       if (!cb) {
         const dim3 g(static_cast<unsigned>((D + 255) / 256), static_cast<unsigned>(N));
-        k_f16_gemm_tn_f32_fallback<<<g, 256, 0, compute_stream>>>(d_patch_embd, D, patch_dim, b.d_pixels_f16, N, b.d_work, D);
+        k_f16_gemm_tn_f32_fallback<<<g, 256, 0, compute_stream>>>(d_patch_embd, D, patch_dim, b.d_pixels_f16, N, b.d_work, D, 1.0f);
       }
       const dim3 g_pos(static_cast<unsigned>((D + 255) / 256), static_cast<unsigned>(N));
       k_vision_add_pos_embed_f32<<<g_pos, 256, 0, compute_stream>>>(
           b.d_work, d_pos_embd, b.d_interp_idx, b.d_interp_w, N, D);
     }
+
+    // Free pixel buffers before allocating Q/K/V (~115 MiB peak transient VRAM reduction on 4K images).
+    VXD_VIS_CK(cudaStreamSynchronize(compute_stream));
+    (void)cudaFree(b.d_pixels);     b.d_pixels = nullptr;
+    (void)cudaFree(b.d_pixels_f16); b.d_pixels_f16 = nullptr;
+    VXD_VIS_CK(cudaMalloc(&b.d_q, static_cast<size_t>(N) * D * sizeof(__half)));
+    VXD_VIS_CK(cudaMalloc(&b.d_k, static_cast<size_t>(N) * D * sizeof(__half)));
+    VXD_VIS_CK(cudaMalloc(&b.d_v, static_cast<size_t>(N) * D * sizeof(__half)));
 
     // Step 2: ln_pre -> window_index permutation into b.d_hidden
     k_vision_layernorm_f32<<<N, 256, 0, compute_stream>>>(
@@ -1477,8 +1535,8 @@ const VisionSpec& VisionEncoder::spec() const { return impl_->spec; }
 const VisionPlacementSummary& VisionEncoder::placement() const { return impl_->placement; }
 
 VisionEncodeResult VisionEncoder::encode_rgb(const RgbImage& img) { return impl_->encode_rgb(img); }
-VisionEncodeResult VisionEncoder::encode_source(std::string_view src) {
-  return impl_->encode_rgb(load_image_from_source(src));
+VisionEncodeResult VisionEncoder::encode_source(std::string_view src, bool allow_local_files) {
+  return impl_->encode_rgb(load_image_from_source(src, allow_local_files));
 }
 
 std::string VisionEncoder::format_summary() const {

@@ -222,13 +222,28 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
   if (!bm.token_embd || !bm.output_norm) {
     vx::fail("bind_dense_gguf: missing token_embd.weight or output_norm.weight");
   }
+  if (bm.token_embd->shape.size() != 2) {
+    vx::fail("bind_dense_gguf: token_embd.weight must be 2D (got {}D)", bm.token_embd->shape.size());
+  }
   if (s.n_embd == 0) s.n_embd = static_cast<int>(bm.token_embd->shape[0]);
-  s.n_vocab = static_cast<int>(bm.token_embd->shape.size() >= 2 ? bm.token_embd->shape[1] : 0);
+  s.n_vocab = static_cast<int>(bm.token_embd->shape[1]);
+  if (s.n_embd <= 0 || s.n_vocab <= 0 || static_cast<int>(bm.token_embd->shape[0]) != s.n_embd) {
+    vx::fail("bind_dense_gguf: invalid token_embd shape [{}, {}] vs embedding_length={}",
+             bm.token_embd->shape[0], bm.token_embd->shape[1], s.n_embd);
+  }
+  if (static_cast<int>(bm.output_norm->n_elems) != s.n_embd) {
+    vx::fail("bind_dense_gguf: output_norm.weight elems {} != n_embd {}", bm.output_norm->n_elems, s.n_embd);
+  }
   if (!bm.output_head) {
     bm.output_head = bm.token_embd;
     s.tied_lm_head = true;
   } else {
     s.tied_lm_head = false;
+    if (bm.output_head->shape.size() != 2 ||
+        static_cast<int>(bm.output_head->shape[0]) != s.n_embd ||
+        static_cast<int>(bm.output_head->shape[1]) != s.n_vocab) {
+      vx::fail("bind_dense_gguf: output.weight shape mismatch (expected [{}, {}])", s.n_embd, s.n_vocab);
+    }
   }
   s.embd_type = bm.token_embd->type;
   s.head_type = bm.output_head->type;
@@ -282,6 +297,31 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
     if (!lt.attn_norm || !lt.wq || !lt.wk || !lt.wo || !lt.ffn_norm || !lt.ffn_gate || !lt.ffn_up || !lt.ffn_down) {
       vx::fail("bind_dense_gguf: layer {} is missing required attention or FFN tensors", l);
     }
+    auto check_2d = [&](const vx::gguf::TensorInfo* ti, const char* role) {
+      if (ti->shape.size() != 2) {
+        vx::fail("bind_dense_gguf: layer {} {} must be 2D (got {}D)", l, role, ti->shape.size());
+      }
+    };
+    check_2d(lt.wq, "attn_q.weight");
+    check_2d(lt.wk, "attn_k.weight");
+    if (lt.wv) check_2d(lt.wv, "attn_v.weight");
+    if (lt.wgate) check_2d(lt.wgate, "attn_gate.weight");
+    check_2d(lt.wo, "attn_output.weight");
+    check_2d(lt.ffn_gate, "ffn_gate.weight");
+    check_2d(lt.ffn_up, "ffn_up.weight");
+    check_2d(lt.ffn_down, "ffn_down.weight");
+
+    // Verify intra-group quantization homogeneity (fused QKV+Gate & Gate+Up slabs share one quant type).
+    if (lt.wk->type != lt.wq->type || (lt.wv && lt.wv->type != lt.wq->type) ||
+        (lt.wgate && lt.wgate->type != lt.wq->type) || lt.wo->type != lt.wq->type) {
+      vx::fail("bind_dense_gguf: layer {} attention projections have heterogeneous quant types (wq={})",
+               l, vx::ggml_type_name(lt.wq->type));
+    }
+    if (lt.ffn_up->type != lt.ffn_gate->type || lt.ffn_down->type != lt.ffn_gate->type) {
+      vx::fail("bind_dense_gguf: layer {} FFN projections have heterogeneous quant types (gate={}, up={}, down={})",
+               l, vx::ggml_type_name(lt.ffn_gate->type), vx::ggml_type_name(lt.ffn_up->type),
+               vx::ggml_type_name(lt.ffn_down->type));
+    }
 
     ls.layer_attn_type = lt.wq->type;
     ls.layer_ffn_type = lt.ffn_gate->type;
@@ -291,22 +331,42 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
       s.global_ffn_type = lt.ffn_gate->type;
     }
 
-    const int q_dim = static_cast<int>(lt.wq->shape.at(1));
-    const int k_dim = static_cast<int>(lt.wk->shape.at(1));
+    const int q_dim = static_cast<int>(lt.wq->shape[1]);
+    const int k_dim = static_cast<int>(lt.wk->shape[1]);
     ls.k_eq_v = (lt.wv == nullptr);
     ls.has_v_norm = (s.family == Family::Gemma4) || ls.k_eq_v;
     ls.has_attn_gate = (lt.wgate != nullptr);
     ls.qk_scale_factor = default_qk_scale;
-    ls.n_ff = static_cast<int>(lt.ffn_gate->shape.at(1));
+    ls.n_ff = static_cast<int>(lt.ffn_gate->shape[1]);
+
+    if (static_cast<int>(lt.wq->shape[0]) != s.n_embd || static_cast<int>(lt.wk->shape[0]) != s.n_embd ||
+        (lt.wv && (static_cast<int>(lt.wv->shape[0]) != s.n_embd || static_cast<int>(lt.wv->shape[1]) != k_dim)) ||
+        (lt.wgate && (static_cast<int>(lt.wgate->shape[0]) != s.n_embd || static_cast<int>(lt.wgate->shape[1]) != q_dim)) ||
+        static_cast<int>(lt.wo->shape[0]) != q_dim || static_cast<int>(lt.wo->shape[1]) != s.n_embd) {
+      vx::fail("bind_dense_gguf: layer {} attention projection shape mismatch (n_embd={}, q_dim={}, k_dim={})",
+               l, s.n_embd, q_dim, k_dim);
+    }
+    if (ls.n_ff <= 0 ||
+        static_cast<int>(lt.ffn_gate->shape[0]) != s.n_embd ||
+        static_cast<int>(lt.ffn_up->shape[0]) != s.n_embd || static_cast<int>(lt.ffn_up->shape[1]) != ls.n_ff ||
+        static_cast<int>(lt.ffn_down->shape[0]) != ls.n_ff || static_cast<int>(lt.ffn_down->shape[1]) != s.n_embd) {
+      vx::fail("bind_dense_gguf: layer {} FFN projection shape mismatch (n_embd={}, n_ff={})", l, s.n_embd, ls.n_ff);
+    }
+
     ls.n_head = static_cast<int>(kv_int_or(mf, s.arch_str, "attention.head_count", 32, l));
     if (lt.q_norm && lt.q_norm->n_elems > 0) {
       ls.head_dim = static_cast<int>(lt.q_norm->n_elems);
-      ls.n_head = q_dim / ls.head_dim;
     } else {
       ls.head_dim = static_cast<int>(kv_int_or(mf, s.arch_str, "attention.key_length", q_dim / std::max(1, ls.n_head), l));
-      if (ls.head_dim > 0) ls.n_head = q_dim / ls.head_dim;
     }
-    ls.n_head_kv = k_dim / std::max(1, ls.head_dim);
+    if (ls.head_dim <= 0 || (q_dim % ls.head_dim) != 0 || (k_dim % ls.head_dim) != 0) {
+      vx::fail("bind_dense_gguf: layer {} invalid head_dim={} for q_dim={} k_dim={}", l, ls.head_dim, q_dim, k_dim);
+    }
+    ls.n_head = q_dim / ls.head_dim;
+    ls.n_head_kv = k_dim / ls.head_dim;
+    if (ls.n_head <= 0 || ls.n_head_kv <= 0 || (ls.n_head % ls.n_head_kv) != 0) {
+      vx::fail("bind_dense_gguf: layer {} invalid head counts n_head={} n_head_kv={}", l, ls.n_head, ls.n_head_kv);
+    }
 
     int swa = static_cast<int>(kv_int_or(mf, s.arch_str, "attention.sliding_window_pattern", -1, l));
     if (swa < 0 && default_swa > 0) {

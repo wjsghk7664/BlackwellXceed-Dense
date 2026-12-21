@@ -234,6 +234,7 @@ RawDenseWeights make_synthetic_gemma4_fitq(int n_layer, int n_embd, int n_ff, in
   rw.output_head.type = fitq_type;
   rw.output_head.nrows = n_vocab;
   rw.output_head.ncols = n_embd;
+  rw.output_head.scale2 = rw.token_embd.scale2;
   rw.output_head.data = rw.token_embd.ptr();
   rw.output_norm = rand_norm(static_cast<size_t>(n_embd));
 

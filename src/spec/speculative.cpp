@@ -150,6 +150,157 @@ void softmax_temp(const float* logits, int V, float temp, std::vector<float>& pr
   for (int i = 0; i < V; ++i) probs[static_cast<size_t>(i)] *= inv_s;
 }
 
+void softmax_sample_probs(const float* logits, int V, float temp,
+                          float top_p, int top_k, float min_p,
+                          std::vector<float>& probs) {
+  softmax_temp(logits, V, temp, probs);
+  const bool use_top_p = (top_p > 0.0f && top_p < 1.0f);
+  const bool use_top_k = (top_k > 0 && top_k < V);
+  const bool use_min_p = (min_p > 0.0f && min_p < 1.0f);
+  if (!use_top_p && !use_top_k && !use_min_p) return;
+
+  float max_p = 0.0f;
+  int max_idx = 0;
+  for (int i = 0; i < V; ++i) {
+    if (probs[static_cast<size_t>(i)] > max_p) {
+      max_p = probs[static_cast<size_t>(i)];
+      max_idx = i;
+    }
+  }
+  const float min_thresh = use_min_p ? (max_p * min_p) : 0.0f;
+  std::vector<std::pair<float, int32_t>> cand;
+  cand.reserve(use_top_k ? static_cast<size_t>(std::min(V, std::max(top_k * 4, 256))) : 256);
+  for (int i = 0; i < V; ++i) {
+    const float p = probs[static_cast<size_t>(i)];
+    if (p > 0.0f && (i == max_idx || p >= min_thresh)) {
+      cand.emplace_back(p, i);
+    }
+  }
+  if (cand.empty()) return;
+
+  auto cmp = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
+    if (a.first != b.first) return a.first > b.first;
+    return a.second < b.second;
+  };
+  if (use_top_k && static_cast<int>(cand.size()) > top_k) {
+    std::partial_sort(cand.begin(), cand.begin() + top_k, cand.end(), cmp);
+    cand.resize(static_cast<size_t>(top_k));
+  } else if (use_top_p) {
+    std::sort(cand.begin(), cand.end(), cmp);
+  }
+
+  if (use_top_p) {
+    double cum = 0.0;
+    size_t keep = 0;
+    for (size_t i = 0; i < cand.size(); ++i) {
+      cum += static_cast<double>(cand[i].first);
+      keep = i + 1;
+      if (cum >= static_cast<double>(top_p)) break;
+    }
+    cand.resize(std::max<size_t>(1, keep));
+  }
+
+  std::fill(probs.begin(), probs.end(), 0.0f);
+  double rsum = 0.0;
+  for (const auto& [p, idx] : cand) {
+    probs[static_cast<size_t>(idx)] = p;
+    rsum += static_cast<double>(p);
+  }
+  if (rsum > 1e-30) {
+    const float inv_r = static_cast<float>(1.0 / rsum);
+    for (const auto& [_, idx] : cand) probs[static_cast<size_t>(idx)] *= inv_r;
+  } else {
+    probs[static_cast<size_t>(max_idx)] = 1.0f;
+  }
+}
+
+bool has_logit_modifiers(const SpecConfig& cfg) {
+  return cfg.presence_penalty != 0.0f ||
+         cfg.frequency_penalty != 0.0f ||
+         std::abs(cfg.repetition_penalty - 1.0f) > 1e-6f ||
+         !cfg.logit_bias.empty();
+}
+
+void apply_logit_modifiers(float* logits, int V, const SpecConfig& cfg,
+                           const std::unordered_map<int32_t, int>& gen_counts,
+                           const std::unordered_set<int32_t>& seen_all,
+                           std::span<const int32_t> extra_path_toks = {}) {
+  for (const auto& [tid, bias] : cfg.logit_bias) {
+    if (tid >= 0 && tid < V && logits[tid] > -1e30f) {
+      logits[tid] += bias;
+    }
+  }
+  const bool use_pf = (cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f);
+  const bool use_rp = (std::abs(cfg.repetition_penalty - 1.0f) > 1e-6f);
+  if (!use_pf && !use_rp) return;
+
+  if (use_pf) {
+    if (extra_path_toks.empty()) {
+      for (const auto& [tid, cnt] : gen_counts) {
+        if (cnt > 0 && tid >= 0 && tid < V && logits[tid] > -1e30f) {
+          logits[tid] -= (cfg.presence_penalty + cfg.frequency_penalty * static_cast<float>(cnt));
+        }
+      }
+    } else {
+      std::unordered_map<int32_t, int> extra_cnt;
+      for (int32_t t : extra_path_toks) extra_cnt[t] += 1;
+      for (const auto& [tid, cnt] : gen_counts) {
+        if (tid < 0 || tid >= V || logits[tid] <= -1e30f) continue;
+        int total_c = cnt;
+        if (auto it = extra_cnt.find(tid); it != extra_cnt.end()) {
+          total_c += it->second;
+          it->second = 0;
+        }
+        if (total_c > 0) {
+          logits[tid] -= (cfg.presence_penalty + cfg.frequency_penalty * static_cast<float>(total_c));
+        }
+      }
+      for (const auto& [tid, cnt] : extra_cnt) {
+        if (cnt > 0 && tid >= 0 && tid < V && logits[tid] > -1e30f) {
+          logits[tid] -= (cfg.presence_penalty + cfg.frequency_penalty * static_cast<float>(cnt));
+        }
+      }
+    }
+  }
+  if (use_rp) {
+    const float rp = std::max(1e-4f, cfg.repetition_penalty);
+    auto apply_rp_tok = [&](int32_t tid) {
+      if (tid < 0 || tid >= V || logits[tid] <= -1e30f) return;
+      logits[tid] = (logits[tid] > 0.0f) ? (logits[tid] / rp) : (logits[tid] * rp);
+    };
+    for (int32_t tid : seen_all) apply_rp_tok(tid);
+    if (!extra_path_toks.empty()) {
+      std::unordered_set<int32_t> extra_new;
+      for (int32_t tid : extra_path_toks) {
+        if (seen_all.find(tid) == seen_all.end() && extra_new.insert(tid).second) {
+          apply_rp_tok(tid);
+        }
+      }
+    }
+  }
+}
+
+int32_t argmax_logits(const float* logits, int V) {
+  int32_t best = 0;
+  float best_v = (V > 0) ? logits[0] : -1e38f;
+  for (int i = 1; i < V; ++i) {
+    if (logits[i] > best_v) {
+      best_v = logits[i];
+      best = i;
+    }
+  }
+  return best;
+}
+
+const char* getenv_bxd_or_vxd(const char* bxd_name, const char* vxd_name, const char* vx_name = nullptr) {
+  if (const char* e = std::getenv(bxd_name); e && *e) return e;
+  if (const char* e = std::getenv(vxd_name); e && *e) return e;
+  if (vx_name) {
+    if (const char* e = std::getenv(vx_name); e && *e) return e;
+  }
+  return nullptr;
+}
+
 int32_t sample_categorical(const std::vector<float>& probs, std::mt19937_64& rng) {
   std::uniform_real_distribution<double> u(0.0, 1.0);
   double r = u(rng);
@@ -163,19 +314,20 @@ int32_t sample_categorical(const std::vector<float>& probs, std::mt19937_64& rng
 }
 
 // Live EWMA hardware bucket latency estimator for `HybridDenseEngine::evaluate_tree`:
-//   Buckets: `R <= 2`, `R <= 4`, `R <= 8` (`NP = 1` single-pass m8n8k4 — near-flat cost!), `R <= 16` (`NP = 2` dual-pass).
+//   Buckets: `R <= 2`, `R <= 4`, `R <= 8`, `R <= 16`, `R <= 32`.
 struct TargetBucketEwma {
-  static constexpr int kNB = 4;
-  static constexpr std::array<int, kNB> kBucketRows = {2, 4, 8, 16};
-  std::array<double, kNB> prior_ms = {30.0, 30.0, 30.0, 41.0};
-  std::array<double, kNB> cur_ms = {30.0, 30.0, 30.0, 41.0};
-  std::array<uint32_t, kNB> count = {0, 0, 0, 0};
+  static constexpr int kNB = 5;
+  static constexpr std::array<int, kNB> kBucketRows = {2, 4, 8, 16, 32};
+  std::array<double, kNB> prior_ms = {30.0, 30.0, 30.0, 41.0, 58.0};
+  std::array<double, kNB> cur_ms = {30.0, 30.0, 30.0, 41.0, 58.0};
+  std::array<uint32_t, kNB> count = {0, 0, 0, 0, 0};
 
   static int bucket_idx(int rows) {
     if (rows <= 2) return 0;
     if (rows <= 4) return 1;
     if (rows <= 8) return 2;
-    return 3;
+    if (rows <= 16) return 3;
+    return 4;
   }
 
   double estimate_ms(int rows) const {
@@ -219,19 +371,28 @@ struct TargetBucketEwma {
   }
 };
 
+struct TargetBucketEwmaRegistry {
+  std::mutex mu;
+  std::unordered_map<const void*, TargetBucketEwma> table;
+};
+
+TargetBucketEwmaRegistry& target_bucket_ewma_registry() {
+  static TargetBucketEwmaRegistry reg;
+  return reg;
+}
+
 TargetBucketEwma get_target_bucket_ewma(const void* key) {
-  static std::mutex mu;
-  static std::unordered_map<const void*, TargetBucketEwma> table;
-  std::lock_guard<std::mutex> lk(mu);
-  return table[key];
+  auto& reg = target_bucket_ewma_registry();
+  std::lock_guard<std::mutex> lk(reg.mu);
+  auto it = reg.table.find(key);
+  return (it != reg.table.end()) ? it->second : TargetBucketEwma{};
 }
 
 void save_target_bucket_ewma(const void* key, const TargetBucketEwma& ewma) {
-  static std::mutex mu;
-  static std::unordered_map<const void*, TargetBucketEwma> table;
-  std::lock_guard<std::mutex> lk(mu);
-  if (table.size() >= 16 && table.find(key) == table.end()) table.clear();
-  table[key] = ewma;
+  auto& reg = target_bucket_ewma_registry();
+  std::lock_guard<std::mutex> lk(reg.mu);
+  if (reg.table.size() >= 16 && reg.table.find(key) == reg.table.end()) reg.table.clear();
+  reg.table[key] = ewma;
 }
 
 bool subtract_sparse_q_and_normalize(std::vector<float>& p_rem,
@@ -403,14 +564,12 @@ void apply_suffix_extend(const int32_t* hist, int hist_len, int32_t root_token,
                          int max_total, std::vector<int32_t>& draft, int bkt_rows) {
   if (!hist || hist_len < 4 || static_cast<int>(draft.size()) >= max_total) return;
   static const int cliff_k = [] {
-    const char* e = std::getenv("VXD_DFLASH2_SFX_CLIFF_K");
-    if (!e || !*e) e = std::getenv("VX_DFLASH2_SFX_CLIFF_K");
-    return (e && *e) ? std::atoi(e) : 5;
+    const char* e = getenv_bxd_or_vxd("BXD_DFLASH2_SFX_CLIFF_K", "VXD_DFLASH2_SFX_CLIFF_K", "VX_DFLASH2_SFX_CLIFF_K");
+    return e ? std::atoi(e) : 5;
   }();
   static const int no_self_cliff = [] {
-    const char* e = std::getenv("VXD_DFLASH2_SFX_NOSELF");
-    if (!e || !*e) e = std::getenv("VX_DFLASH2_SFX_NOSELF");
-    return (!e || !*e) ? 1 : std::atoi(e);
+    const char* e = getenv_bxd_or_vxd("BXD_DFLASH2_SFX_NOSELF", "VXD_DFLASH2_SFX_NOSELF", "VX_DFLASH2_SFX_NOSELF");
+    return !e ? 1 : std::atoi(e);
   }();
   const int orig_lim = hist_len + 1;
   const int same_bkt_cap = (bkt_rows > 1) ? std::min(max_total, bkt_rows - 1) : max_total;
@@ -499,9 +658,8 @@ int verify_relaxed_from_topk20(const engine::TreeWindow& tree,
                                std::vector<int32_t>& accepted_nodes,
                                int32_t& bonus_tok) {
   static const bool mtp3_ru = [] {
-    const char* s = std::getenv("VXD_MTP3_RUNNER_UP");
-    if (!s || !*s) s = std::getenv("VX_MTP3_RUNNER_UP");
-    return s && *s && std::atoi(s) != 0;
+    const char* s = getenv_bxd_or_vxd("BXD_MTP3_RUNNER_UP", "VXD_MTP3_RUNNER_UP", "VX_MTP3_RUNNER_UP");
+    return s && std::atoi(s) != 0;
   }();
 
   accepted_nodes.clear();
@@ -582,7 +740,10 @@ void verify_specinfer_tree_sample(const engine::TreeWindow& tree,
                                   const std::function<bool(int32_t)>& is_stop_tok,
                                   std::mt19937_64& rng,
                                   std::vector<int32_t>& accepted_nodes,
-                                  int32_t& bonus_tok) {
+                                  int32_t& bonus_tok,
+                                  float top_p,
+                                  int top_k,
+                                  float min_p) {
   accepted_nodes.clear();
   accepted_nodes.push_back(0);
   bonus_tok = -1;
@@ -594,7 +755,8 @@ void verify_specinfer_tree_sample(const engine::TreeWindow& tree,
 
   int cur_node = 0;
   while (true) {
-    softmax_temp(target_logits + static_cast<size_t>(cur_node) * V, V, temperature, p_orig);
+    softmax_sample_probs(target_logits + static_cast<size_t>(cur_node) * V, V, temperature,
+                         top_p, top_k, min_p, p_orig);
     p_rem = p_orig;
 
     // Collect children of `cur_node`: at most 1 stochastic child tested first, followed by deterministic children.
@@ -624,7 +786,9 @@ void verify_specinfer_tree_sample(const engine::TreeWindow& tree,
           if (sparse_ids[sb + j] == cand) qd += sparse_probs[sb + j];
         }
       } else if (dense_chain_probs) {
-        qd = std::max(1e-12f, dense_chain_probs[static_cast<size_t>(step) * V + cand]);
+        qd = (cand >= 0 && cand < V)
+                 ? std::max(1e-12f, dense_chain_probs[static_cast<size_t>(step) * V + cand])
+                 : 1e-12f;
       }
 
       if (qd <= 0.0f ? (pt > 0.0f) : (u01(rng) * static_cast<double>(qd) < static_cast<double>(pt))) {
@@ -725,9 +889,24 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
   const int V = target.spec().n_vocab;
   const bool greedy = (cfg.temperature <= 0.0f);
   const bool has_grammar = (cfg.grammar != nullptr);
-  const bool need_host_logits = (!greedy) || has_grammar;
+  const bool use_logit_mods = has_logit_modifiers(cfg);
+  const bool need_host_logits = (!greedy) || has_grammar || use_logit_mods;
   const int M_cap = std::clamp(cfg.window_size, 1, engine::kMaxSpecWindow);
   std::mt19937_64 rng(cfg.seed);
+  std::unordered_map<int32_t, int> gen_counts;
+  std::unordered_set<int32_t> seen_all;
+  if (std::abs(cfg.repetition_penalty - 1.0f) > 1e-6f) {
+    seen_all.reserve(prompt.size() + static_cast<size_t>(std::min(max_new_tokens, 4096)));
+    for (int32_t t : prompt) seen_all.insert(t);
+  }
+  auto record_generated_tok = [&](int32_t tok) {
+    if (cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f) {
+      gen_counts[tok] += 1;
+    }
+    if (std::abs(cfg.repetition_penalty - 1.0f) > 1e-6f) {
+      seen_all.insert(tok);
+    }
+  };
   auto is_stop_tok = [&](int32_t t) -> bool {
     if (eos_id >= 0 && t == eos_id) return true;
     for (int32_t e : cfg.extra_eos_ids) if (e >= 0 && t == e) return true;
@@ -741,29 +920,27 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
 
   ProseState prose_state(cfg.tokenizer ? ProseTable::from_tokenizer(*cfg.tokenizer) : nullptr);
   AdaptiveRelaxState adaptive_relax;
-  const bool relax_eligible = greedy && !has_grammar && (cfg.relax_r > 0.0f || cfg.relax_r_prose > 0.0f);
+  const bool relax_eligible = greedy && !has_grammar && !use_logit_mods &&
+                              (cfg.relax_r > 0.0f || cfg.relax_r_prose > 0.0f);
   const bool force_full_chain = []() {
-    const char* s = std::getenv("VXD_DFLASH_FULL_CHAIN");
-    return s && *s && std::atoi(s) != 0;
+    const char* s = getenv_bxd_or_vxd("BXD_DFLASH_FULL_CHAIN", "VXD_DFLASH_FULL_CHAIN");
+    return s && std::atoi(s) != 0;
   }();
   const bool pre_suffix_on = []() {
-    const char* s = std::getenv("VXD_DFLASH2_PRE_SUFFIX");
-    if (!s || !*s) s = std::getenv("VX_DFLASH2_PRE_SUFFIX");
-    return !s || !*s || std::atoi(s) != 0;
+    const char* s = getenv_bxd_or_vxd("BXD_DFLASH2_PRE_SUFFIX", "VXD_DFLASH2_PRE_SUFFIX", "VX_DFLASH2_PRE_SUFFIX");
+    return !s || std::atoi(s) != 0;
   }();
   const bool dflash_suffix_on = []() {
-    const char* s = std::getenv("VXD_DFLASH2_SUFFIX");
-    if (!s || !*s) s = std::getenv("VX_DFLASH2_SUFFIX");
-    return !s || !*s || std::atoi(s) != 0;
+    const char* s = getenv_bxd_or_vxd("BXD_DFLASH2_SUFFIX", "VXD_DFLASH2_SUFFIX", "VX_DFLASH2_SUFFIX");
+    return !s || std::atoi(s) != 0;
   }();
   const bool gram_jump_on = []() {
-    const char* s = std::getenv("VXD_GRAMMAR_JUMP");
-    if (!s || !*s) s = std::getenv("VX_GRAMMAR_JUMP");
-    return !s || !*s || std::atoi(s) != 0;
+    const char* s = getenv_bxd_or_vxd("BXD_GRAMMAR_JUMP", "VXD_GRAMMAR_JUMP", "VX_GRAMMAR_JUMP");
+    return !s || std::atoi(s) != 0;
   }();
   const bool spec_trace = []() {
-    const char* s = std::getenv("VXD_SPEC_TRACE");
-    return s && *s && std::atoi(s) != 0;
+    const char* s = getenv_bxd_or_vxd("BXD_SPEC_TRACE", "VXD_SPEC_TRACE");
+    return s && std::atoi(s) != 0;
   }();
   const int recycling_mode = env_token_recycling_mode();
   std::unique_ptr<TokenRecyclingCache> recycling;
@@ -799,12 +976,16 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
     }
   }
   int32_t cur_tok = target.prefill(pf_span, need_host_logits ? first_logits.data() : nullptr, pf_mm_spans);
+  if (use_logit_mods) {
+    apply_logit_modifiers(first_logits.data(), V, cfg, gen_counts, seen_all);
+    if (greedy && !has_grammar) cur_tok = argmax_logits(first_logits.data(), V);
+  }
   if (has_grammar) {
     const int32_t g_top = cfg.grammar->mask_logits(g_state, first_logits.data(), V);
     if (greedy) cur_tok = g_top;
   }
   if (!greedy) {
-    softmax_temp(first_logits.data(), V, cfg.temperature, p_buf);
+    softmax_sample_probs(first_logits.data(), V, cfg.temperature, cfg.top_p, cfg.top_k, cfg.min_p, p_buf);
     cur_tok = sample_categorical(p_buf, rng);
   }
   if (companion_drafter) {
@@ -817,6 +998,7 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
   suffix_drafter.reset(prompt);
 
   res.tokens.push_back(cur_tok);
+  record_generated_tok(cur_tok);
   prose_state.push(cur_tok);
   if (is_stop_tok(cur_tok)) {
     res.hit_stop_token = true;
@@ -889,6 +1071,7 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
     const int target_base_seq = target.seq_len();
     const int drafter_base_seq = companion_drafter ? companion_drafter->seq_len() : 0;
     bool companion_ran = false;
+    std::vector<int32_t> companion_kv_tokens;
     bool dflash_ran_this_round = false;
     int primary_chain_len = 0;
     int dflash2_early_reject_leaf = -1;
@@ -1012,7 +1195,7 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
               continue;
             }
 
-            if (gram_jump_on) {
+            if (gram_jump_on && (greedy || !on_stoch_chain || !have_df)) {
               const auto jf = cfg.grammar->forced_tokens(g_chain[static_cast<size_t>(step)], K_cap - step);
               if (!jf.empty()) {
                 on_stoch_chain = false;
@@ -1224,9 +1407,9 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
             const double dms = std::max(0.5, dflash_drafter->last_propose_ms());
             // Volta `sm_70` `m8n8k4` executes `M = 2..8` in 1 HMMA pass and `M = 9..16` in 2 HMMA passes:
             // never truncate to `B = 2/4` and waste free `m8` Tensor Core verification slots!
-            int cand_buckets[2];
+            int cand_buckets[3];
             int n_cb = 0;
-            for (int raw_b : {8, 16}) {
+            for (int raw_b : {8, 16, 32}) {
               const int b = std::min(raw_b, win_budget);
               if (b >= 2 && (n_cb == 0 || cand_buckets[n_cb - 1] != b)) {
                 cand_buckets[n_cb++] = b;
@@ -1331,7 +1514,7 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
             // First fill any unused slots from Token Recycling, then from unselected DFlash-2 candidates / primary chain tail.
             if (recycling && greedy && !has_grammar && tree.tokens.size() >= 2) {
               const int cur_m = static_cast<int>(tree.tokens.size());
-              const int hw_tile_cap = std::min(win_budget, (cur_m <= 8) ? 8 : 16);
+              const int hw_tile_cap = std::min(win_budget, (cur_m <= 8) ? 8 : ((cur_m <= 16) ? 16 : 32));
               auto has_child = [&](int p_nid, int32_t tk) -> bool {
                 for (size_t i = static_cast<size_t>(p_nid + 1); i < tree.tokens.size(); ++i) {
                   if (tree.parent[i] == p_nid && tree.tokens[i] == tk) return true;
@@ -1364,7 +1547,7 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
 
             if (tree.tokens.size() >= 2) {
               const int cur_m = static_cast<int>(tree.tokens.size());
-              const int hw_tile_cap = std::min(win_budget, (cur_m <= 8) ? 8 : 16);
+              const int hw_tile_cap = std::min(win_budget, (cur_m <= 8) ? 8 : ((cur_m <= 16) ? 16 : 32));
               auto has_child = [&](int p_nid, int32_t tk) -> bool {
                 for (size_t i = static_cast<size_t>(p_nid + 1); i < tree.tokens.size(); ++i) {
                   if (tree.parent[i] == p_nid && tree.tokens[i] == tk) return true;
@@ -1406,6 +1589,10 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
                   chain_tail_nid = nid;
                   ++chain_tail_step;
                   primary_chain_len = std::max(primary_chain_len, chain_tail_step);
+                  if (!greedy && chain_tail_step == K_valid && grammar_blocked_step == K_valid) {
+                    dflash2_early_reject_leaf = chain_tail_nid;
+                    dflash2_early_reject_step = K_valid;
+                  }
                 } else {
                   const int d = best_take[static_cast<size_t>(best_f)];
                   const int parent_nid = (d == 0) ? fams[static_cast<size_t>(best_f)].parent_step
@@ -1479,6 +1666,7 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
         JsonGrammarState d_gstate = g_state;
         int32_t d_in = cur_tok;
         for (int step = 0; step < K; ++step) {
+          companion_kv_tokens.push_back(d_in);
           int32_t d_out = companion_drafter->decode_one(d_in, need_host_logits ? dl_buf.data() : nullptr);
           if (has_grammar) {
             const int32_t dg_top = cfg.grammar->mask_logits(d_gstate, dl_buf.data(), V);
@@ -1489,7 +1677,15 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
             std::copy(p_buf.begin(), p_buf.end(), draft_chain_probs.begin() + static_cast<size_t>(step) * V);
             d_out = sample_categorical(p_buf, rng);
           }
-          if (is_stop_tok(d_out)) break;
+          if (is_stop_tok(d_out)) {
+            if (!greedy) {
+              const int nid = static_cast<int>(tree.tokens.size());
+              tree.parent.push_back(nid - 1);
+              tree.tokens.push_back(d_out);
+              node_stoch_step[static_cast<size_t>(nid)] = step;
+            }
+            break;
+          }
           if (has_grammar) d_gstate = cfg.grammar->advance(d_gstate, d_out);
           const int nid = static_cast<int>(tree.tokens.size());
           tree.parent.push_back(nid - 1);
@@ -1531,9 +1727,13 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
           const int rp = remap[static_cast<size_t>(tree.parent[i])];
           if (rp < 0) continue;
           const int32_t cand = tree.tokens[i];
-          if (is_stop_tok(cand)) continue;
-          if (has_grammar && !cfg.grammar->is_token_allowed(node_states[static_cast<size_t>(rp)], cand)) {
-            continue;
+          const bool cand_is_stop = is_stop_tok(cand);
+          if (cand_is_stop && (greedy || node_stoch_step[i] < 0)) continue;
+          if (has_grammar) {
+            const bool ok = cand_is_stop
+                                ? cfg.grammar->can_end(node_states[static_cast<size_t>(rp)])
+                                : cfg.grammar->is_token_allowed(node_states[static_cast<size_t>(rp)], cand);
+            if (!ok) continue;
           }
           const int new_id = static_cast<int>(clean_tree.tokens.size());
           remap[i] = new_id;
@@ -1541,7 +1741,8 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
           clean_tree.tokens.push_back(cand);
           clean_stoch[static_cast<size_t>(new_id)] = node_stoch_step[i];
           if (has_grammar) {
-            node_states.push_back(cfg.grammar->advance(node_states[static_cast<size_t>(rp)], cand));
+            node_states.push_back(cand_is_stop ? node_states[static_cast<size_t>(rp)]
+                                               : cfg.grammar->advance(node_states[static_cast<size_t>(rp)], cand));
           }
         }
         tree = std::move(clean_tree);
@@ -1559,12 +1760,16 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
     // Fast M=1 direct decode path whenever no draft candidates survived!
     if (tree.tokens.size() <= 1) {
       int32_t nxt = target.decode_one(cur_tok, need_host_logits ? target_logits.data() : nullptr);
+      if (use_logit_mods) {
+        apply_logit_modifiers(target_logits.data(), V, cfg, gen_counts, seen_all);
+        if (greedy && !has_grammar) nxt = argmax_logits(target_logits.data(), V);
+      }
       if (has_grammar) {
         const int32_t g_top = cfg.grammar->mask_logits(g_state, target_logits.data(), V);
         if (greedy) nxt = g_top;
       }
       if (!greedy) {
-        softmax_temp(target_logits.data(), V, cfg.temperature, p_buf);
+        softmax_sample_probs(target_logits.data(), V, cfg.temperature, cfg.top_p, cfg.top_k, cfg.min_p, p_buf);
         if (dflash2_sparse && dflash2_early_reject_step == 0) {
           std::vector<float> p_rem = p_buf;
           if (subtract_sparse_q_and_normalize(p_rem, df_sparse_ids.data(), df_sparse_probs.data(), sel_top_k, V)) {
@@ -1574,9 +1779,10 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
         nxt = sample_categorical(p_buf, rng);
       }
       if (companion_drafter) {
-        if (companion_ran) {
+        if (companion_ran && !companion_kv_tokens.empty() && companion_kv_tokens[0] == cur_tok) {
           companion_drafter->truncate_kv(drafter_base_seq + 1);
         } else {
+          companion_drafter->truncate_kv(drafter_base_seq);
           (void)companion_drafter->decode_one(cur_tok, nullptr);
         }
       }
@@ -1587,6 +1793,7 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
       prev_root_tok = cur_tok;
       cur_tok = nxt;
       res.tokens.push_back(cur_tok);
+      record_generated_tok(cur_tok);
       prose_state.push(cur_tok);
       res.rounds += 1;
       res.total_accepted += 1;
@@ -1614,6 +1821,23 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
                          use_top20_relax ? node_top20.data() : nullptr);
     const auto tv1 = std::chrono::steady_clock::now();
     bucket_ewma.observe(M, std::chrono::duration<double, std::milli>(tv1 - tv0).count());
+
+    if (use_logit_mods) {
+      std::vector<int32_t> path_toks;
+      path_toks.reserve(static_cast<size_t>(M));
+      for (int m = 0; m < M; ++m) {
+        path_toks.clear();
+        // Ancestors strictly after root (root = cur_tok is already in gen_counts / seen_all!)
+        for (int anc = m; anc > 0; anc = tree.parent[static_cast<size_t>(anc)]) {
+          path_toks.push_back(tree.tokens[static_cast<size_t>(anc)]);
+        }
+        float* row_logits = target_logits.data() + static_cast<size_t>(m) * V;
+        apply_logit_modifiers(row_logits, V, cfg, gen_counts, seen_all, path_toks);
+        if (greedy && !has_grammar) {
+          node_argmax[static_cast<size_t>(m)] = argmax_logits(row_logits, V);
+        }
+      }
+    }
 
     if (has_grammar) {
       for (int m = 0; m < M; ++m) {
@@ -1683,7 +1907,10 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
           is_stop_tok,
           rng,
           accepted_nodes,
-          bonus_tok);
+          bonus_tok,
+          cfg.top_p,
+          cfg.top_k,
+          cfg.min_p);
     }
 
     // Harvest ALL M verified tree transitions (including rejected branches!) into TokenRecyclingCache!
@@ -1706,6 +1933,7 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
     for (size_t i = 1; i < accepted_nodes.size(); ++i) {
       const int32_t tok_i = tree.tokens[static_cast<size_t>(accepted_nodes[i])];
       res.tokens.push_back(tok_i);
+      record_generated_tok(tok_i);
       prose_state.push(tok_i);
       if (cfg.on_token && !cfg.on_token(tok_i)) {
         res.stopped_by_callback = true;
@@ -1724,9 +1952,10 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
     }
 
     if (companion_drafter) {
-      size_t match_prefix = 1;
+      size_t match_prefix = 0;
       while (match_prefix < accepted_nodes.size() &&
-             accepted_nodes[match_prefix] == static_cast<int32_t>(match_prefix)) {
+             match_prefix < companion_kv_tokens.size() &&
+             tree.tokens[static_cast<size_t>(accepted_nodes[match_prefix])] == companion_kv_tokens[match_prefix]) {
         ++match_prefix;
       }
       companion_drafter->truncate_kv(drafter_base_seq + static_cast<int>(match_prefix));
@@ -1822,6 +2051,7 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
     cur_tok = bonus_tok;
     if (static_cast<int>(res.tokens.size()) < max_new_tokens) {
       res.tokens.push_back(cur_tok);
+      record_generated_tok(cur_tok);
       prose_state.push(cur_tok);
       if (is_stop_tok(cur_tok)) {
         res.hit_stop_token = true;

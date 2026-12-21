@@ -28,6 +28,7 @@ struct JsonGrammarFrame {
   uint8_t phase = 0;
   uint8_t sub = 0;
   uint16_t key_pos = 0;
+  uint16_t pad = 0;
   uint64_t seen_mask = 0;
   uint64_t cand_mask = 0;
 
@@ -36,6 +37,7 @@ struct JsonGrammarFrame {
            key_pos == o.key_pos && seen_mask == o.seen_mask && cand_mask == o.cand_mask;
   }
 };
+static_assert(sizeof(JsonGrammarFrame) == 24, "JsonGrammarFrame must have zero uninitialized padding");
 
 struct JsonGrammarState {
   std::vector<JsonGrammarFrame> frames;
@@ -122,17 +124,23 @@ class JsonSchemaGrammar {
     Number,
     Boolean,
     Null,
+    Literal,
+    Union,
     Any,
   };
   struct SchemaNode {
     Kind kind = Kind::Any;
     int items_idx = 0;
+    int add_props_schema_idx = 0;
     std::vector<Prop> props;
+    std::vector<std::string> literals;
+    std::vector<int> alts;
     uint64_t required_mask = 0;
     bool additional_props = true;
   };
 
   void push_node(JsonGrammarState& st, int idx) const;
+  bool node_accepts_first_byte(int idx, uint8_t b) const;
   const std::vector<uint64_t>& allowed_bitset(const JsonGrammarState& st) const;
   static std::string serialize_state(const JsonGrammarState& st);
 
@@ -141,6 +149,8 @@ class JsonSchemaGrammar {
   std::vector<SchemaNode> nodes_;
   int root_idx_ = 0;
   int any_val_idx_ = 0;
+  int any_arr_idx_ = 0;
+  int any_obj_idx_ = 0;
 
   mutable std::unordered_map<std::string, std::vector<uint64_t>> mask_cache_;
 };

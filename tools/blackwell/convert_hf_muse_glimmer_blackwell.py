@@ -131,18 +131,26 @@ def read_raw(tensors: dict, name: str, file_cache: dict) -> tuple[bytes, str, li
 def read_scalar_f32(tensors: dict, name: str, file_cache: dict) -> float:
     raw, dtype, _ = read_raw(tensors, name, file_cache)
     if dtype == "F32":
-        return float(struct.unpack_from("<f", raw, 0)[0])
-    if dtype == "F16":
-        return float(np.frombuffer(raw[:2], dtype=np.float16)[0])
-    if dtype == "BF16":
+        val = float(struct.unpack_from("<f", raw, 0)[0])
+    elif dtype == "F16":
+        val = float(np.frombuffer(raw[:2], dtype=np.float16)[0])
+    elif dtype == "BF16":
         u16 = struct.unpack_from("<H", raw, 0)[0]
-        return float(struct.unpack("<f", struct.pack("<I", u16 << 16))[0])
-    raise ValueError(f"Unsupported scalar dtype {dtype} for {name}")
+        val = float(struct.unpack("<f", struct.pack("<I", u16 << 16))[0])
+    else:
+        raise ValueError(f"Unsupported scalar dtype {dtype} for {name}")
+    if not np.isfinite(val):
+        raise ValueError(f"Non-finite scalar value {val} in {name}")
+    return val
 
 
 def pack_modelopt_nvfp4_to_ggml(w_raw: bytes, sc_raw: bytes, nrows: int, ncols: int) -> bytes:
     assert ncols % 64 == 0
     nb = ncols // 64
+    if len(w_raw) != nrows * nb * 32:
+        raise ValueError(f"NVFP4 weight byte size mismatch: got {len(w_raw)}, expected {nrows * nb * 32}")
+    if len(sc_raw) != nrows * nb * 4:
+        raise ValueError(f"NVFP4 scale byte size mismatch: got {len(sc_raw)}, expected {nrows * nb * 4}")
     w_u8 = np.frombuffer(w_raw, dtype=np.uint8).reshape(nrows, nb, 32)
     sc_u8 = np.frombuffer(sc_raw, dtype=np.uint8).reshape(nrows, nb, 4)
     out = np.empty((nrows, nb, 36), dtype=np.uint8)
@@ -154,6 +162,10 @@ def pack_modelopt_nvfp4_to_ggml(w_raw: bytes, sc_raw: bytes, nrows: int, ncols: 
 def dequant_modelopt_nvfp4_to_f32(w_raw: bytes, sc_raw: bytes, scale2: float, nrows: int, ncols: int) -> np.ndarray:
     assert ncols % 16 == 0
     nsb = ncols // 16
+    if len(w_raw) != nrows * nsb * 8:
+        raise ValueError(f"NVFP4 weight byte size mismatch: got {len(w_raw)}, expected {nrows * nsb * 8}")
+    if len(sc_raw) != nrows * nsb:
+        raise ValueError(f"NVFP4 scale byte size mismatch: got {len(sc_raw)}, expected {nrows * nsb}")
     w_u8 = np.frombuffer(w_raw, dtype=np.uint8).reshape(nrows, nsb, 8)
     sc_u8 = np.frombuffer(sc_raw, dtype=np.uint8).reshape(nrows, nsb)
     lo = _E2M1_LUT[w_u8 & 0x0F]
@@ -170,6 +182,8 @@ def quantize_f32_to_ggml_nvfp4(arr_f32: np.ndarray) -> tuple[bytes, float]:
     """Fallback CPU NVFP4 quantizer when input HF checkpoint is BF16/F16 instead of ModelOpt NVFP4."""
     nrows, ncols = arr_f32.shape
     assert ncols % 64 == 0
+    if not np.all(np.isfinite(arr_f32)):
+        arr_f32 = np.nan_to_num(arr_f32, nan=0.0, posinf=0.0, neginf=0.0)
     amax_global = float(np.max(np.abs(arr_f32)))
     scale2 = max(amax_global / (6.0 * 448.0), 1e-30)
     blks16 = arr_f32.reshape(nrows, ncols // 16, 16)
@@ -211,8 +225,7 @@ def encode_f32_to_vtq(enc_lib, gpu_id: int, dst_type: int, blk_bytes: int, arr_f
     nb_total = n_elems // 128
     max_blk = 131072
     out = bytearray(nb_total * blk_bytes)
-    sqnr_sum = 0.0
-    chunks = 0
+    sqnr_weighted = 0.0
     in_base = flat.ctypes.data
     for b0 in range(0, nb_total, max_blk):
         nb = min(max_blk, nb_total - b0)
@@ -224,9 +237,8 @@ def encode_f32_to_vtq(enc_lib, gpu_id: int, dst_type: int, blk_bytes: int, arr_f
         )
         if rc != 0:
             raise RuntimeError(f"vtq128_encode_f32 failed rc={rc}")
-        sqnr_sum += sqnr.value
-        chunks += 1
-    return bytes(out), sqnr_sum / max(1, chunks)
+        sqnr_weighted += sqnr.value * nb
+    return bytes(out), sqnr_weighted / max(1, nb_total)
 
 
 def main():
@@ -258,9 +270,13 @@ def main():
         if not lib_path:
             script_root = Path(__file__).resolve().parents[2]
             for cand in (
-                script_root / "build-cuda" / "libvtq_encoder.so",
-                script_root / "bin" / "libvtq_encoder.so",
+                script_root / "build-cuda" / "Release" / "vtq_encoder.dll",
+                script_root / "build" / "Release" / "vtq_encoder.dll",
                 script_root / "build-cuda" / "vtq_encoder.dll",
+                script_root / "bin" / "vtq_encoder.dll",
+                script_root / "build-cuda" / "libvtq_encoder.so",
+                script_root / "build" / "libvtq_encoder.so",
+                script_root / "bin" / "libvtq_encoder.so",
             ):
                 if cand.exists():
                     lib_path = str(cand)
@@ -315,7 +331,7 @@ def main():
         kv_f32(f"{arch}.output_multiplier", out_mult),
         kv_f32(f"{arch}.final_logit_softcapping", softcap),
     ]
-    kvs.extend(build_muse_tokenizer_kvs(model_dir, tcfg))
+    kvs.extend(build_muse_tokenizer_kvs(model_dir, tcfg, cfg_raw))
 
     tensors = load_safetensors_headers(model_dir)
     prefix = "model.language_model." if "model.language_model.embed_tokens.weight" in tensors else "model."
@@ -457,12 +473,13 @@ def main():
     )
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_name(out_path.name + ".tmp")
     t0 = time.time()
     file_cache = {}
     vtq_sqnr_sum, vtq_count, nvfp4_copied = 0.0, 0, 0
 
     try:
-        with open(out_path, "wb", buffering=16 * 1024 * 1024) as out:
+        with open(tmp_path, "wb", buffering=16 * 1024 * 1024) as out:
             hdr_buf = bytearray()
             hdr_buf += b"GGUF"
             hdr_buf += struct.pack("<IQQ", 3, len(plan), len(kvs))
@@ -565,6 +582,14 @@ def main():
                         f"| nvfp4_bitexact={nvfp4_copied} vtq={vtq_count} (mean SQNR={mean_sqnr:.2f} dB)",
                         flush=True,
                     )
+        os.replace(tmp_path, out_path)
+    except Exception:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
     finally:
         for f in file_cache.values():
             f.close()
