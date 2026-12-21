@@ -953,6 +953,20 @@ void test_v011_planner_wddm_and_presets() {
   AXD_EXPECT(sp5080_lin.ffn_vram_ratio == 1.0 && sp5080_lin.host_pinned_dma_bytes == 0 && sp5080_lin.host_avx2_ram_bytes == 0,
              "RTX 5080 16GB Linux + Win16G + FULL DFlash-2 VTQ_T3 (2,015 MiB) + 32K KV stays 100% Full-VRAM!");
 
+  // Verify Linux 16GB Pure NVFP4 AR 116K limit documented in README (`14.96 / 14.98 GiB`)
+  const auto nv_pure_spec = axd::model::make_preset_spec(
+      "muse-glimmer-30b",
+      static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4),
+      static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4),
+      static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4));
+  axd::plan::PlanOptions po116;
+  po116.max_context = 118784;
+  po116.spec_window_m = 1;
+  po116.drafter_vram_bytes = 0;
+  const auto sp16_nv116 = axd::plan::build_split_plan(nv_pure_spec, axd::plan::make_preset_card("rtx5080-16g"), po116);
+  AXD_EXPECT(sp16_nv116.host_pinned_dma_bytes == 0 && sp16_nv116.host_avx2_ram_bytes == 0,
+             "RTX 5080 16GB Linux Pure NVFP4 AR 116K INT8 KV fits 100% Full-VRAM (14.96 / 14.98 GiB)");
+
   // 2) Vision VRAM reservation directly increases workspace_vram_bytes by vision_vram_bytes (no loose || check!)
   axd::plan::PlanOptions po_vis = po;
   po_vis.drafter_vram_bytes = 0;
@@ -1211,25 +1225,27 @@ void test_v011_muse_tool_calling_and_multiseq_parser() {
                "Inline <atem:function_calls> held back cleanly without leaking XML into content");
   }
 
-  // Case D (P1-10): tool_choice enforcement (disabled tools, Named forced tool, parallel_tool_calls=false, undeclared tool)
+  // Case D (P1-10 + Mode::Discard): tool_choice enforcement (disabled tools, Named forced tool, parallel_tool_calls=false)
   {
     axd::server::MuseOutputStreamParser p_disabled(
         tok, id_start, id_eom, id_msg, axd::server::MuseInitialChannel::Header, "", {weather_tool}, false);
     const std::vector<int32_t> seq = {8, id_msg, 14, 15, 16, 17, 18};  // to=get_weather<|message|><atem:...>
-    std::string c;
+    std::string r, c;
     std::vector<axd::server::ToolCall> tcs;
     for (int32_t id : seq) {
       axd::server::MuseParsedChunk ch;
       p_disabled.push_token(id, ch);
+      r += ch.reasoning_delta;
       c += ch.content_delta;
       tcs.insert(tcs.end(), ch.tool_calls.begin(), ch.tool_calls.end());
     }
     axd::server::MuseParsedChunk fin;
     p_disabled.finish(fin);
+    r += fin.reasoning_delta;
     c += fin.content_delta;
     tcs.insert(tcs.end(), fin.tool_calls.begin(), fin.tool_calls.end());
-    AXD_EXPECT(tcs.empty() && c.find("<atem:") == std::string::npos,
-               "tools_enabled=false rejects to=<tool> calls and never leaks ATEM XML to content");
+    AXD_EXPECT(tcs.empty() && c.empty() && r.empty(),
+               "tools_enabled=false discards to=<tool> segments (empty tool_calls, content, AND reasoning_content)");
 
     // Named forced tool rejects calls to other tools; parallel_tool_calls=false caps at 1 call!
     axd::server::MuseOutputStreamParser parser_named(
@@ -1562,6 +1578,36 @@ void test_v011_tokenizer_and_json_schema_regression() {
       threw_ambig = true;
     }
     AXD_EXPECT(threw_ambig, "Ambiguous multi-object oneOf throws cleanly at compile time instead of accepting {}");
+
+    // Overlapping oneOf exclusivity checks (number+integer, overlapping enums, duplicate $ref):
+    bool threw_oneof_num = false;
+    try {
+      axd::spec::JsonSchemaGrammar g_num(R"({"oneOf":[{"type":"number"},{"type":"integer"}]})", trie, {0});
+    } catch (const std::exception&) {
+      threw_oneof_num = true;
+    }
+    AXD_EXPECT(threw_oneof_num, "oneOf [number, integer] throws cleanly to preserve mutual exclusivity");
+
+    bool threw_oneof_enum = false;
+    try {
+      axd::spec::JsonSchemaGrammar g_en(R"({"oneOf":[{"enum":["A","B"]},{"enum":["B","C"]}]})", trie, {0});
+    } catch (const std::exception&) {
+      threw_oneof_enum = true;
+    }
+    AXD_EXPECT(threw_oneof_enum, "oneOf with overlapping enum value 'B' throws cleanly");
+
+    bool threw_oneof_dup_ref = false;
+    try {
+      axd::spec::JsonSchemaGrammar g_dr(R"({"$defs":{"s":{"type":"string"}},"oneOf":[{"$ref":"#/$defs/s"},{"$ref":"#/$defs/s"}]})", trie, {0});
+    } catch (const std::exception&) {
+      threw_oneof_dup_ref = true;
+    }
+    AXD_EXPECT(threw_oneof_dup_ref, "oneOf with duplicate $ref branch throws cleanly");
+
+    // Whereas disjunctive anyOf [number, integer] remains valid and accepts both integer and float:
+    axd::spec::JsonSchemaGrammar g_any_num(R"({"anyOf":[{"type":"number"},{"type":"integer"}]})", trie, {0});
+    AXD_EXPECT(g_any_num.validate_complete_json("1") && g_any_num.validate_complete_json("1.5"),
+               "anyOf [number, integer] compiles and accepts both 1 and 1.5");
   }
 
   // 3) JsonValue::parse ERANGE overflow rejection & unpaired surrogate -> U+FFFD

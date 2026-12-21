@@ -967,14 +967,38 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
     const int pf_hi = static_cast<int>(prompt.size());
     const int embd = target.spec().n_embd;
     for (const auto& sp : cfg.mm_spans) {
-      if (sp.num_tokens <= 0 || !sp.embeds_f32) continue;
+      if (sp.num_tokens <= 0) continue;
+      if (!sp.embeds_f32) {
+        vx::fail("generate_speculative: null multimodal embeds_f32 span");
+      }
+      if (sp.hidden_size > 0 && sp.hidden_size != embd) {
+        vx::fail("generate_speculative: multimodal hidden_size ({}) != target n_embd ({})",
+                 sp.hidden_size, embd);
+      }
+      const size_t full_need = static_cast<size_t>(sp.num_tokens) * static_cast<size_t>(embd);
+      if (sp.num_elems > 0 && sp.num_elems < full_need) {
+        vx::fail("generate_speculative: multimodal embeds buffer too small ({} < {})",
+                 sp.num_elems, full_need);
+      }
+      if (sp.token_offset < 0 ||
+          static_cast<size_t>(sp.token_offset) + static_cast<size_t>(sp.num_tokens) > prompt.size()) {
+        vx::fail("generate_speculative: multimodal span [{}, {}) out of prompt bounds ({})",
+                 sp.token_offset, sp.token_offset + sp.num_tokens, prompt.size());
+      }
       const int lo = std::max(pf_lo, sp.token_offset);
       const int hi = std::min(pf_hi, sp.token_offset + sp.num_tokens);
       if (lo < hi) {
+        const size_t row_skip = static_cast<size_t>(lo - sp.token_offset);
+        const size_t skip_elems = row_skip * static_cast<size_t>(embd);
+        const size_t rem_elems = (sp.num_elems > 0)
+                                     ? (sp.num_elems - skip_elems)
+                                     : (static_cast<size_t>(hi - lo) * static_cast<size_t>(embd));
         pf_mm_spans.push_back(engine::MultimodalEmbedSpan{
             lo - pf_lo,
             hi - lo,
-            sp.embeds_f32 + static_cast<size_t>(lo - sp.token_offset) * static_cast<size_t>(embd),
+            sp.embeds_f32 + skip_elems,
+            (sp.hidden_size > 0) ? sp.hidden_size : embd,
+            rem_elems,
         });
       }
     }

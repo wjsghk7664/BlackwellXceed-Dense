@@ -578,9 +578,11 @@ JsonSchemaGrammar::JsonSchemaGrammar(std::string_view schema_json,
       return my_idx;
     }
 
-    // 4) `anyOf` / `oneOf` union disjunction (kept as exact branch indices; finalized & validated after all $refs compile!)
-    const MiniJson* unode = dom.find("anyOf");
-    if (!unode) unode = dom.find("oneOf");
+    // 4) `oneOf` (mutually exclusive) / `anyOf` (disjunctive) union
+    const MiniJson* one_of_node = dom.find("oneOf");
+    const MiniJson* any_of_node = dom.find("anyOf");
+    const MiniJson* unode = one_of_node ? one_of_node : any_of_node;
+    const bool is_one_of = (one_of_node != nullptr);
     if (unode && unode->type == MiniJson::Type::Array && !unode->arr.empty()) {
       std::vector<int> alts;
       alts.reserve(unode->arr.size());
@@ -589,6 +591,7 @@ JsonSchemaGrammar::JsonSchemaGrammar(std::string_view schema_json,
       }
       auto& dst = nodes_[static_cast<size_t>(my_idx)];
       dst.kind = Kind::Union;
+      dst.exclusive_union = is_one_of;
       dst.alts = std::move(alts);
       return my_idx;
     }
@@ -711,37 +714,53 @@ JsonSchemaGrammar::JsonSchemaGrammar(std::string_view schema_json,
 
   root_idx_ = compile_into(compile_into, root_dom, -1, 0);
 
-  // Post-compile Union finalization & strict disjointness validation (now all recursive $ref targets have final Kinds!):
+  // Post-compile Union finalization & strict disjointness/exclusivity validation (now all recursive $ref targets have final Kinds!):
   const size_t n_compiled = nodes_.size();
   for (size_t ni = 0; ni < n_compiled; ++ni) {
     if (nodes_[ni].kind != Kind::Union) continue;
+    const bool is_excl = nodes_[ni].exclusive_union;
     std::vector<int> flat_alts;
     std::vector<std::string> merged_lits;
-    std::vector<uint8_t> vis(nodes_.size(), 0);
+    std::vector<uint8_t> vis_union(nodes_.size(), 0);
     bool has_any = false;
-    auto collect_alts = [&](auto& self_c, int cur_idx) -> void {
+    int any_count = 0;
+    int non_empty_branch_count = 0;
+    auto collect_alts = [&](auto& self_c, int cur_idx, bool top_level) -> void {
       if (cur_idx < 0 || static_cast<size_t>(cur_idx) >= nodes_.size()) return;
-      if (vis[static_cast<size_t>(cur_idx)]) return;
-      vis[static_cast<size_t>(cur_idx)] = 1;
       const auto& cn = nodes_[static_cast<size_t>(cur_idx)];
       if (cn.kind == Kind::Any) {
         has_any = true;
-      } else if (cn.kind == Kind::Union) {
-        for (int sub_a : cn.alts) self_c(self_c, sub_a);
+        ++any_count;
+      } else if (cn.kind == Kind::Union && (!is_excl || top_level || cn.alts.size() == 1)) {
+        if (vis_union[static_cast<size_t>(cur_idx)]) return;
+        vis_union[static_cast<size_t>(cur_idx)] = 1;
+        for (int sub_a : cn.alts) self_c(self_c, sub_a, false);
+        vis_union[static_cast<size_t>(cur_idx)] = 0;
       } else if (cn.kind == Kind::Literal) {
+        ++non_empty_branch_count;
         for (const auto& lit : cn.literals) {
-          if (std::find(merged_lits.begin(), merged_lits.end(), lit) == merged_lits.end()) {
-            merged_lits.push_back(lit);
+          const bool dup = (std::find(merged_lits.begin(), merged_lits.end(), lit) != merged_lits.end());
+          if (dup && is_excl) {
+            vx::fail("JsonSchemaGrammar: oneOf branches overlap on duplicate literal {}", lit);
           }
+          if (!dup) merged_lits.push_back(lit);
         }
       } else {
-        if (std::find(flat_alts.begin(), flat_alts.end(), cur_idx) == flat_alts.end()) {
+        ++non_empty_branch_count;
+        if (std::find(flat_alts.begin(), flat_alts.end(), cur_idx) != flat_alts.end()) {
+          if (is_excl) {
+            vx::fail("JsonSchemaGrammar: oneOf contains duplicate identical branch");
+          }
+        } else {
           flat_alts.push_back(cur_idx);
         }
       }
     };
-    collect_alts(collect_alts, static_cast<int>(ni));
+    collect_alts(collect_alts, static_cast<int>(ni), true);
     if (has_any) {
+      if (is_excl && (any_count > 1 || non_empty_branch_count > 0)) {
+        vx::fail("JsonSchemaGrammar: oneOf cannot combine unrestricted schema with other branches");
+      }
       nodes_[ni].kind = Kind::Any;
       nodes_[ni].alts.clear();
       continue;
@@ -763,11 +782,12 @@ JsonSchemaGrammar::JsonSchemaGrammar(std::string_view schema_json,
     nodes_[ni].alts = std::move(flat_alts);
   }
 
-  // Validate that every multi-branch Union has unambiguous first-byte dispatch (never silently weaken to any_obj/any_arr!).
+  // Validate that every multi-branch Union has unambiguous first-byte dispatch AND preserves `oneOf` exclusivity:
   static constexpr uint8_t kStartBytes[] = {
       '"', '{', '[', 't', 'f', 'n', '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9'};
   for (size_t ni = 0; ni < nodes_.size(); ++ni) {
     if (nodes_[ni].kind != Kind::Union || nodes_[ni].alts.size() <= 1) continue;
+    const bool is_excl = nodes_[ni].exclusive_union;
     const auto& alts = nodes_[ni].alts;
     for (uint8_t sb : kStartBytes) {
       std::vector<int> matched;
@@ -775,7 +795,13 @@ JsonSchemaGrammar::JsonSchemaGrammar(std::string_view schema_json,
         if (node_accepts_first_byte(a, sb)) matched.push_back(a);
       }
       if (matched.size() <= 1) continue;
-      // Only permit unambiguous primitive supersets (String > str Literal, Number > Integer/num Literal, Bool/Null > Literal).
+      if (is_excl) {
+        // Under `oneOf`, ANY overlap between two branches (including number vs integer or string vs const literal)
+        // violates mutual exclusivity and cannot be flattened to a superset.
+        vx::fail("JsonSchemaGrammar: unsupported overlapping oneOf branches for starting byte '{}'",
+                 static_cast<char>(sb));
+      }
+      // Under `anyOf`, permit unambiguous primitive supersets (String > str Literal, Number > Integer/num Literal, Bool/Null > Literal).
       int superset = -1;
       for (int a : matched) {
         const Kind ka = nodes_[static_cast<size_t>(a)].kind;
@@ -800,7 +826,7 @@ JsonSchemaGrammar::JsonSchemaGrammar(std::string_view schema_json,
         }
       }
       if (!ok) {
-        vx::fail("JsonSchemaGrammar: unsupported ambiguous oneOf/anyOf union with overlapping branches for starting byte '{}'",
+        vx::fail("JsonSchemaGrammar: unsupported ambiguous anyOf union with overlapping branches for starting byte '{}'",
                  static_cast<char>(sb));
       }
     }

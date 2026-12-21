@@ -757,6 +757,19 @@ const ToolDef* find_tool_def(const std::vector<ToolDef>& tools, std::string_view
   return nullptr;
 }
 
+bool is_tool_call_permitted(std::string_view name,
+                            const std::vector<ToolDef>& tools,
+                            bool tools_enabled,
+                            ToolChoiceMode tool_choice,
+                            std::string_view forced_tool_name) {
+  if (!tools_enabled || tool_choice == ToolChoiceMode::None) return false;
+  if (!tools.empty() && find_tool_def(tools, name) == nullptr) return false;
+  if (tool_choice == ToolChoiceMode::Named && !forced_tool_name.empty() && name != forced_tool_name) {
+    return false;
+  }
+  return true;
+}
+
 bool extract_attr_value(std::string_view tag_attrs, std::string_view attr_name, std::string& out_val) {
   size_t pos = 0;
   while (pos < tag_attrs.size()) {
@@ -1216,18 +1229,14 @@ MuseOutputStreamParser::MuseOutputStreamParser(const tok::Tokenizer& tok,
     case MuseInitialChannel::Header: mode_ = Mode::Header; break;
     case MuseInitialChannel::Self:   mode_ = Mode::BodySelf; break;
     case MuseInitialChannel::User:   mode_ = Mode::BodyUser; break;
-    case MuseInitialChannel::Tool:   mode_ = tools_enabled_ ? Mode::BodyTool : Mode::BodySelf; break;
+    case MuseInitialChannel::Tool:   mode_ = tools_enabled_ ? Mode::BodyTool : Mode::Discard; break;
   }
 }
 
 void MuseOutputStreamParser::emit_parsed_tool_calls(std::vector<ToolCall>& parsed, MuseParsedChunk& out) {
-  if (!tools_enabled_ || tool_choice_ == ToolChoiceMode::None) return;
   for (auto& tc : parsed) {
     if (!parallel_tool_calls_ && emitted_tool_calls_ >= 1) break;
-    if (!tools_.empty() && find_tool_def(tools_, tc.name) == nullptr) continue;
-    if (tool_choice_ == ToolChoiceMode::Named && !forced_tool_name_.empty() && tc.name != forced_tool_name_) {
-      continue;
-    }
+    if (!is_tool_call_permitted(tc.name, tools_, tools_enabled_, tool_choice_, forced_tool_name_)) continue;
     ++emitted_tool_calls_;
     out.tool_calls.push_back(std::move(tc));
   }
@@ -1256,8 +1265,9 @@ void MuseOutputStreamParser::apply_header(std::string_view hdr) {
     mode_ = Mode::BodyTool;
     tool_name_ = std::string(recipient);
   } else {
-    // Tools are disabled (`tool_choice: "none"` or no tools): never emit tool_calls or leak tool XML into content.
-    mode_ = Mode::BodySelf;
+    // Tools are disabled (`tool_choice: "none"` or no tools): silently discard until next segment boundary
+    // so raw ATEM XML leaks into NEITHER `content_delta` NOR `reasoning_delta` NOR `tool_calls`.
+    mode_ = Mode::Discard;
   }
 }
 
@@ -1350,6 +1360,9 @@ void MuseOutputStreamParser::flush_segment_body(MuseParsedChunk& out) {
     header_buf_ += rem;
     return;
   }
+  if (mode_ == Mode::Discard) {
+    return;
+  }
   if (mode_ == Mode::BodySelf) {
     if (!rem.empty()) {
       if (!reasoning_seg_started_ && has_emitted_reasoning_) out.reasoning_delta += "\n\n";
@@ -1413,6 +1426,9 @@ void MuseOutputStreamParser::push_token(int32_t tok_id, MuseParsedChunk& out) {
     }
     return;
   }
+  if (mode_ == Mode::Discard) {
+    return;
+  }
   if (mode_ == Mode::BodySelf) {
     if (!reasoning_seg_started_ && has_emitted_reasoning_) {
       out.reasoning_delta += "\n\n";
@@ -1420,6 +1436,9 @@ void MuseOutputStreamParser::push_token(int32_t tok_id, MuseParsedChunk& out) {
     out.reasoning_delta += piece;
     has_emitted_reasoning_ = true;
     reasoning_seg_started_ = true;
+    return;
+  }
+  if (mode_ == Mode::Discard) {
     return;
   }
   if (mode_ == Mode::BodyTool) {
@@ -2882,6 +2901,12 @@ void OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
   }
 
   const bool tools_active = (!fmt_opts.tools.empty() && fmt_opts.tool_choice != ToolChoiceMode::None);
+  if (tools_active && !is_muse &&
+      (fmt_opts.tool_choice == ToolChoiceMode::Required || fmt_opts.tool_choice == ToolChoiceMode::Named)) {
+    send_json_error(csock, 400, "Bad Request",
+                    "Forced tool_choice ('required' or named function) is currently supported only for Muse-Glimmer models");
+    return;
+  }
   if (tools_active && !schema_json.empty()) {
     send_json_error(csock, 400, "Bad Request",
                     "Combining active 'tools' with 'response_format' JSON grammar is not supported; set tool_choice='none' or omit response_format");
@@ -3069,11 +3094,11 @@ void OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
   };
 
   auto emit_tool_calls = [&](std::vector<ToolCall>& parsed_tcs) -> bool {
-    if (!tools_active || fmt_opts.tool_choice == ToolChoiceMode::None) return true;
     for (auto& tc : parsed_tcs) {
       if (!fmt_opts.parallel_tool_calls && !acc_tool_calls.empty()) break;
-      if (find_tool_def(fmt_opts.tools, tc.name) == nullptr) continue;
-      if (fmt_opts.tool_choice == ToolChoiceMode::Named && tc.name != fmt_opts.forced_tool_name) continue;
+      if (!is_tool_call_permitted(tc.name, fmt_opts.tools, tools_active, fmt_opts.tool_choice, fmt_opts.forced_tool_name)) {
+        continue;
+      }
       const size_t tc_idx = acc_tool_calls.size();
       if (tc.id.empty()) {
         tc.id = "call_bxd_" + std::to_string(req_num) + "_" + std::to_string(tc_idx);
@@ -3258,10 +3283,34 @@ void OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
 
   const int completion_tokens = static_cast<int>(res.tokens.size()) - (res.hit_stop_token ? 1 : 0);
   const int reported_completion_tokens = std::max(0, completion_tokens);
+  const bool natural_stop = (res.hit_stop_token || stop_filter.hit_stop());
+  const bool tool_call_mandatory =
+      tools_active &&
+      (fmt_opts.tool_choice == ToolChoiceMode::Required || fmt_opts.tool_choice == ToolChoiceMode::Named);
+  if (tool_call_mandatory && natural_stop && acc_tool_calls.empty()) {
+    const std::string err_msg =
+        (fmt_opts.tool_choice == ToolChoiceMode::Named)
+            ? ("Model finished without invoking required tool '" + fmt_opts.forced_tool_name + "'")
+            : "Model finished without invoking any required tool";
+    if (!stream || !sse_headers_sent) {
+      send_json_error(csock, 502, "Bad Gateway", err_msg);
+    } else if (!client_disconnected) {
+      vx::JsonWriter ejw;
+      ejw.begin_object();
+      ejw.key("error").begin_object();
+      ejw.key("message").value(err_msg);
+      ejw.key("type").value("server_error");
+      ejw.key("code").value("required_tool_not_called");
+      ejw.end_object();
+      ejw.end_object();
+      (void)send_all(csock, "data: " + ejw.str() + "\n\ndata: [DONE]\n\n");
+    }
+    return;
+  }
   const std::string_view finish_reason =
       !acc_tool_calls.empty()
           ? "tool_calls"
-          : ((res.hit_stop_token || stop_filter.hit_stop()) ? "stop" : "length");
+          : (natural_stop ? "stop" : "length");
 
   std::printf("[REQ #%llu] prompt=%d (reused=%d, prefill=%d in %.1f ms) | gen=%d tok in %.1f ms (%.2f tok/s, E[tau]=%.2f) | stream=%s%s%s\n",
               static_cast<unsigned long long>(req_num),

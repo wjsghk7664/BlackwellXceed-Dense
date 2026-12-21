@@ -350,7 +350,7 @@ def main():
         kv_f32(f"{arch}.output_multiplier", out_mult),
         kv_f32(f"{arch}.final_logit_softcapping", softcap),
     ]
-    kvs.extend(build_muse_tokenizer_kvs(model_dir, tcfg))
+    kvs.extend(build_muse_tokenizer_kvs(model_dir, tcfg, cfg_raw))
 
     tensors = load_safetensors_headers(model_dir)
     prefix = "model.language_model." if "model.language_model.embed_tokens.weight" in tensors else "model."

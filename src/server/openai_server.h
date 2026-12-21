@@ -180,7 +180,7 @@ class MuseOutputStreamParser {
   void finish(MuseParsedChunk& out);
 
  private:
-  enum class Mode : uint8_t { Header, BodySelf, BodyUser, BodyTool };
+  enum class Mode : uint8_t { Header, BodySelf, BodyUser, BodyTool, Discard };
 
   void flush_segment_body(MuseParsedChunk& out);
   void emit_user_text(std::string_view text, MuseParsedChunk& out, bool final_flush);

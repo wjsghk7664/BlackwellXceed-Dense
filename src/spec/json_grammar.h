@@ -137,6 +137,7 @@ class JsonSchemaGrammar {
     std::vector<int> alts;
     uint64_t required_mask = 0;
     bool additional_props = true;
+    bool exclusive_union = false;  // true for `oneOf` (branches must be mutually exclusive), false for `anyOf`
   };
 
   void push_node(JsonGrammarState& st, int idx) const;
