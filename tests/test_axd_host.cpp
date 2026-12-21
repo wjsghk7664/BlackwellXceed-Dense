@@ -1800,6 +1800,13 @@ void write_kv_f32(std::ofstream& f, std::string_view k, float v) {
   write_u32_le(f, 6u);  // GGUF_TYPE_FLOAT32
   write_f32_le(f, v);
 }
+void write_kv_bool_arr(std::ofstream& f, std::string_view k, const std::vector<bool>& arr) {
+  write_gguf_str(f, k);
+  write_u32_le(f, 9u);  // GGUF_TYPE_ARRAY
+  write_u32_le(f, 7u);  // GGUF_TYPE_BOOL
+  write_u64_le(f, static_cast<uint64_t>(arr.size()));
+  for (bool b : arr) f.put(b ? '\x01' : '\x00');
+}
 
 void test_v020_ggml_all_formats_spark_dense_and_tags() {
   // 1) Exhaustive CPU dequant_row / row_bytes / can_dequant_type across ALL 28 standard GGML formats
@@ -2174,6 +2181,377 @@ void test_v020_ggml_all_formats_spark_dense_and_tags() {
   std::printf(" [PASS] v0.2.0 All-28 GGML Codecs, DGX Spark sm_121a, Heterogeneous Dense, Phi Fused GGUF & TagOutputStreamParser\n");
 }
 
+void test_v020_pr3_p1_regressions() {
+  namespace fs = std::filesystem;
+  struct TDef {
+    std::string name;
+    std::vector<uint64_t> dims;
+    uint32_t type;
+    std::vector<uint8_t> data;
+    uint64_t off = 0;
+  };
+  auto make_f32 = [](std::string name, std::vector<uint64_t> dims, std::mt19937& rng,
+                     bool fill_const = false, float fill_val = 1.0f) {
+    TDef td;
+    td.name = std::move(name);
+    td.dims = std::move(dims);
+    td.type = static_cast<uint32_t>(vx::GgmlType::F32);
+    size_t ne = 1;
+    for (uint64_t d : td.dims) ne *= static_cast<size_t>(d);
+    td.data.resize(ne * 4);
+    auto* fp = reinterpret_cast<float*>(td.data.data());
+    std::normal_distribution<float> nd(0.0f, 0.08f);
+    for (size_t i = 0; i < ne; ++i) fp[i] = fill_const ? fill_val : nd(rng);
+    return td;
+  };
+  auto finish_gguf = [](std::ofstream& ofs, std::vector<TDef>& tensors) {
+    uint64_t cur_off = 0;
+    for (auto& td : tensors) {
+      cur_off = (cur_off + 31ull) & ~31ull;
+      td.off = cur_off;
+      cur_off += td.data.size();
+    }
+    for (const auto& td : tensors) {
+      write_gguf_str(ofs, td.name);
+      write_u32_le(ofs, static_cast<uint32_t>(td.dims.size()));
+      for (uint64_t d : td.dims) write_u64_le(ofs, d);
+      write_u32_le(ofs, td.type);
+      write_u64_le(ofs, td.off);
+    }
+    const auto pos = static_cast<uint64_t>(ofs.tellp());
+    const uint64_t pad = ((pos + 31ull) & ~31ull) - pos;
+    for (uint64_t p = 0; p < pad; ++p) ofs.put('\0');
+    uint64_t written = 0;
+    for (const auto& td : tensors) {
+      while (written < td.off) { ofs.put('\0'); ++written; }
+      ofs.write(reinterpret_cast<const char*>(td.data.data()), static_cast<std::streamsize>(td.data.size()));
+      written += td.data.size();
+    }
+  };
+
+  // P1 #1: Standard Llama 3.1/3.2/3.3 GGUF `rope_freqs.weight` binding & GoldenCpuReference application
+  {
+    const fs::path gpath = fs::temp_directory_path() /
+                           vx::platform::utf8_path("bxd_rope_freqs_" + std::to_string(vx::platform::now_ns()) + ".gguf");
+    const uint32_t H = 64, FF = 128, V = 32;
+    std::mt19937 rng(31337);
+    std::vector<TDef> tensors;
+    tensors.push_back(make_f32("token_embd.weight", {H, V}, rng));
+    tensors.push_back(make_f32("output_norm.weight", {H}, rng, true, 1.0f));
+    tensors.push_back(make_f32("output.weight", {H, V}, rng));
+    tensors.push_back(make_f32("rope_freqs.weight", {16}, rng, true, 8.0f));
+    tensors.push_back(make_f32("blk.0.attn_norm.weight", {H}, rng, true, 1.0f));
+    tensors.push_back(make_f32("blk.0.attn_q.weight", {H, H}, rng));
+    tensors.push_back(make_f32("blk.0.attn_k.weight", {H, H}, rng));
+    tensors.push_back(make_f32("blk.0.attn_v.weight", {H, H}, rng));
+    tensors.push_back(make_f32("blk.0.attn_output.weight", {H, H}, rng));
+    tensors.push_back(make_f32("blk.0.ffn_norm.weight", {H}, rng, true, 1.0f));
+    tensors.push_back(make_f32("blk.0.ffn_gate.weight", {H, FF}, rng));
+    tensors.push_back(make_f32("blk.0.ffn_up.weight", {H, FF}, rng));
+    tensors.push_back(make_f32("blk.0.ffn_down.weight", {FF, H}, rng));
+    {
+      std::ofstream ofs(gpath, std::ios::binary | std::ios::trunc);
+      ofs.write("GGUF", 4);
+      write_u32_le(ofs, 3u);
+      write_u64_le(ofs, static_cast<uint64_t>(tensors.size()));
+      write_u64_le(ofs, 9u);
+      write_kv_str(ofs, "general.architecture", "llama");
+      write_kv_u32(ofs, "llama.block_count", 1u);
+      write_kv_u32(ofs, "llama.embedding_length", H);
+      write_kv_u32(ofs, "llama.feed_forward_length", FF);
+      write_kv_u32(ofs, "llama.attention.head_count", 2u);
+      write_kv_u32(ofs, "llama.attention.head_count_kv", 2u);
+      write_kv_u32(ofs, "llama.context_length", 131072u);
+      write_kv_f32(ofs, "llama.rope.freq_base", 500000.0f);
+      write_kv_f32(ofs, "llama.attention.layer_norm_rms_epsilon", 1e-5f);
+      finish_gguf(ofs, tensors);
+    }
+    {
+      const auto mf = vx::gguf::ModelFiles::open(vx::platform::path_to_utf8(gpath));
+      const auto bm = axd::model::bind_dense_gguf(mf);
+      AXD_EXPECT(bm.rope_freqs != nullptr && bm.spec.has_rope_freqs,
+                 "P1 #1: bind_dense_gguf detects and binds optional rope_freqs.weight tensor");
+      const auto rw_rf = axd::ref::load_raw_weights_from_gguf(mf, bm);
+      AXD_EXPECT(rw_rf.rope_freqs.size() == 16 && std::fabs(rw_rf.rope_freqs[0] - 8.0f) < 1e-6f,
+                 "P1 #1: load_raw_weights_from_gguf loads FP32 rope_freqs.weight divisors");
+
+      auto rw_unscaled = rw_rf;
+      rw_unscaled.rope_freqs.clear();
+      auto rw_lin8 = rw_rf;
+      rw_lin8.rope_freqs.clear();
+      rw_lin8.spec.layers[0].rope_scaling_type = axd::model::RopeScalingType::Linear;
+      rw_lin8.spec.layers[0].rope_llama3_factor = 8.0f;
+
+      axd::ref::GoldenCpuReference ref_rf(rw_rf, 32, false);
+      axd::ref::GoldenCpuReference ref_un(rw_unscaled, 32, false);
+      axd::ref::GoldenCpuReference ref_l8(rw_lin8, 32, false);
+      std::vector<float> l_rf(V), l_un(V), l_l8(V);
+      for (int32_t tk : {1, 3, 7, 11, 15, 21}) {
+        ref_rf.forward_token(tk, l_rf.data());
+        ref_un.forward_token(tk, l_un.data());
+        ref_l8.forward_token(tk, l_l8.data());
+      }
+      float max_diff_lin = 0.0f, max_diff_un = 0.0f;
+      for (uint32_t i = 0; i < V; ++i) {
+        max_diff_lin = std::max(max_diff_lin, std::fabs(l_rf[i] - l_l8[i]));
+        max_diff_un = std::max(max_diff_un, std::fabs(l_rf[i] - l_un[i]));
+      }
+      AXD_EXPECT(max_diff_lin < 1e-5f && max_diff_un > 1e-4f,
+                 "P1 #1: uniform rope_freqs.weight=8.0 matches Linear(8.0) and differs from unscaled RoPE");
+    }
+    std::error_code ec;
+    fs::remove(gpath, ec);
+  }
+
+  // P1 #2: Standard Gemma 4 GGUF `attention.sliding_window_pattern` as `BOOL[]` maps `true -> default_swa`, `false -> 0`
+  {
+    const fs::path gpath = fs::temp_directory_path() /
+                           vx::platform::utf8_path("bxd_gemma4_bool_swa_" + std::to_string(vx::platform::now_ns()) + ".gguf");
+    const uint32_t H = 64, FF = 128, V = 32;
+    std::mt19937 rng(4242);
+    std::vector<TDef> tensors;
+    tensors.push_back(make_f32("token_embd.weight", {H, V}, rng));
+    tensors.push_back(make_f32("output_norm.weight", {H}, rng, true, 1.0f));
+    for (int l = 0; l < 2; ++l) {
+      const std::string p = "blk." + std::to_string(l) + ".";
+      tensors.push_back(make_f32(p + "attn_norm.weight", {H}, rng, true, 1.0f));
+      tensors.push_back(make_f32(p + "attn_q.weight", {H, H}, rng));
+      tensors.push_back(make_f32(p + "attn_k.weight", {H, H}, rng));
+      tensors.push_back(make_f32(p + "attn_v.weight", {H, H}, rng));
+      tensors.push_back(make_f32(p + "attn_output.weight", {H, H}, rng));
+      tensors.push_back(make_f32(p + "ffn_norm.weight", {H}, rng, true, 1.0f));
+      tensors.push_back(make_f32(p + "ffn_gate.weight", {H, FF}, rng));
+      tensors.push_back(make_f32(p + "ffn_up.weight", {H, FF}, rng));
+      tensors.push_back(make_f32(p + "ffn_down.weight", {FF, H}, rng));
+    }
+    {
+      std::ofstream ofs(gpath, std::ios::binary | std::ios::trunc);
+      ofs.write("GGUF", 4);
+      write_u32_le(ofs, 3u);
+      write_u64_le(ofs, static_cast<uint64_t>(tensors.size()));
+      write_u64_le(ofs, 10u);
+      write_kv_str(ofs, "general.architecture", "gemma4");
+      write_kv_u32(ofs, "gemma4.block_count", 2u);
+      write_kv_u32(ofs, "gemma4.embedding_length", H);
+      write_kv_u32(ofs, "gemma4.feed_forward_length", FF);
+      write_kv_u32(ofs, "gemma4.attention.head_count", 2u);
+      write_kv_u32(ofs, "gemma4.attention.head_count_kv", 2u);
+      write_kv_u32(ofs, "gemma4.context_length", 8192u);
+      write_kv_f32(ofs, "gemma4.attention.layer_norm_rms_epsilon", 1e-6f);
+      write_kv_u32(ofs, "gemma4.attention.sliding_window", 1024u);
+      write_kv_bool_arr(ofs, "gemma4.attention.sliding_window_pattern", {true, false});
+      finish_gguf(ofs, tensors);
+    }
+    {
+      const auto mf = vx::gguf::ModelFiles::open(vx::platform::path_to_utf8(gpath));
+      const auto bm = axd::model::bind_dense_gguf(mf);
+      AXD_EXPECT(bm.spec.layers.size() == 2 &&
+                     bm.spec.layers[0].is_sliding && bm.spec.layers[0].sliding_window == 1024 &&
+                     !bm.spec.layers[1].is_sliding && bm.spec.layers[1].sliding_window == 0,
+                 "P1 #2: BOOL[] sliding_window_pattern maps true->1024 (not 1!) and false->0");
+    }
+    std::error_code ec;
+    fs::remove(gpath, ec);
+  }
+
+  // P1 #3: Command-R / Cohere parallel-attention architecture fails fast with explicit message
+  {
+    const fs::path gpath = fs::temp_directory_path() /
+                           vx::platform::utf8_path("bxd_cohere_reject_" + std::to_string(vx::platform::now_ns()) + ".gguf");
+    const uint32_t H = 64, V = 32;
+    std::mt19937 rng(77);
+    std::vector<TDef> tensors;
+    tensors.push_back(make_f32("token_embd.weight", {H, V}, rng));
+    tensors.push_back(make_f32("output_norm.weight", {H}, rng, true, 1.0f));
+    {
+      std::ofstream ofs(gpath, std::ios::binary | std::ios::trunc);
+      ofs.write("GGUF", 4);
+      write_u32_le(ofs, 3u);
+      write_u64_le(ofs, static_cast<uint64_t>(tensors.size()));
+      write_u64_le(ofs, 5u);
+      write_kv_str(ofs, "general.architecture", "command-r");
+      write_kv_u32(ofs, "command-r.block_count", 1u);
+      write_kv_u32(ofs, "command-r.embedding_length", H);
+      write_kv_u32(ofs, "command-r.attention.head_count", 2u);
+      write_kv_u32(ofs, "command-r.feed_forward_length", 128u);
+      finish_gguf(ofs, tensors);
+    }
+    bool rejected = false;
+    try {
+      const auto mf = vx::gguf::ModelFiles::open(vx::platform::path_to_utf8(gpath));
+      (void)axd::model::bind_dense_gguf(mf);
+    } catch (const std::exception& e) {
+      const std::string msg = e.what();
+      rejected = (msg.find("command-r") != std::string::npos && msg.find("not supported") != std::string::npos);
+    }
+    AXD_EXPECT(rejected, "P1 #3: command-r / cohere architecture is rejected with explicit unsupported error");
+    std::error_code ec;
+    fs::remove(gpath, ec);
+  }
+
+  // P1 #4: Phi-4 vs Phi-3 and Qwen2.5 vs Qwen3 template style detection, formatting, wrapping & EOS
+  {
+    auto mk_tok = [](std::vector<std::string> toks, std::string chat_tmpl) {
+      axd::tok::VocabConfig vc;
+      vc.model = "gpt2";
+      vc.tokens = std::move(toks);
+      vc.types.assign(vc.tokens.size(), 3);
+      vc.scores.assign(vc.tokens.size(), 0.0f);
+      vc.bos_id = 0;
+      vc.eos_id = 1;
+      vc.chat_template = std::move(chat_tmpl);
+      return axd::tok::Tokenizer(std::move(vc));
+    };
+    auto mk_msg = [](std::string r, std::string c) {
+      axd::server::ChatMessage m;
+      m.role = std::move(r);
+      m.content = std::move(c);
+      return m;
+    };
+
+    const auto tok_phi4 = mk_tok({"<|endoftext|>", "<|im_end|>", "<|im_start|>", "<|im_sep|>"},
+                                 "{% for m in messages %}<|im_start|>{{m.role}}<|im_sep|>{{m.content}}<|im_end|>{% endfor %}");
+    const auto tok_phi4_notmpl = mk_tok({"<|endoftext|>", "<|im_end|>", "<|im_start|>", "<|im_sep|>"}, "");
+    const auto tok_phi3 = mk_tok({"<s>", "<|endoftext|>", "<|user|>", "<|assistant|>", "<|end|>"},
+                                 "{% for m in messages %}<|user|>\n{{m.content}}<|end|>\n{% endfor %}");
+    const auto tok_qwen25 = mk_tok({"<|endoftext|>", "<|im_end|>", "<|im_start|>"},
+                                   "{% for m in messages %}<|im_start|>{{m.role}}\n{{m.content}}<|im_end|>\n{% endfor %}");
+    const auto tok_qwen3 = mk_tok({"<|endoftext|>", "<|im_end|>", "<|im_start|>", "<think>", "</think>"},
+                                  "{% if enable_thinking %}<think>{% endif %}<|im_start|>assistant\n");
+
+    const auto st_phi4 = axd::server::detect_chat_template_style(axd::model::Family::Phi, tok_phi4);
+    const auto st_phi4_nt = axd::server::detect_chat_template_style(axd::model::Family::Phi, tok_phi4_notmpl);
+    const auto st_phi3 = axd::server::detect_chat_template_style(axd::model::Family::Phi, tok_phi3);
+    const auto st_q25 = axd::server::detect_chat_template_style(axd::model::Family::Qwen, tok_qwen25);
+    const auto st_q3 = axd::server::detect_chat_template_style(axd::model::Family::Qwen, tok_qwen3);
+
+    AXD_EXPECT(st_phi4 == axd::server::ChatTemplateStyle::Phi4 &&
+                   st_phi4_nt == axd::server::ChatTemplateStyle::Phi4 &&
+                   st_phi3 == axd::server::ChatTemplateStyle::Phi3,
+               "P1 #4: Phi-4 (<|im_sep|>) and Phi-3 (<|user|>) styles distinguished cleanly");
+    AXD_EXPECT(st_q25 == axd::server::ChatTemplateStyle::ChatML &&
+                   st_q3 == axd::server::ChatTemplateStyle::Qwen3,
+               "P1 #4: Qwen2.5 (ChatML) and Qwen3 (thinking) styles distinguished cleanly");
+
+    axd::server::ChatFormatOptions fo_phi4;
+    fo_phi4.template_style = st_phi4;
+    const std::string p_phi4 = axd::server::format_chat_messages(axd::model::Family::Phi, {mk_msg("user", "Hi")}, fo_phi4);
+    AXD_EXPECT(p_phi4 == "<|im_start|>user<|im_sep|>Hi<|im_end|><|im_start|>assistant<|im_sep|>" &&
+                   axd::server::is_prompt_already_wrapped(st_phi4, p_phi4),
+               "P1 #4: Phi-4 renders official <|im_start|>role<|im_sep|>...<|im_end|> format");
+    const auto eos_phi4 = axd::server::collect_family_extra_eos(axd::model::Family::Phi, st_phi4, tok_phi4);
+    AXD_EXPECT(std::find(eos_phi4.begin(), eos_phi4.end(), 1) != eos_phi4.end(),
+               "P1 #4: Phi-4 registers <|im_end|> in extra EOS tokens");
+
+    axd::server::ChatFormatOptions fo_q25;
+    fo_q25.template_style = st_q25;
+    fo_q25.enable_thinking = false;
+    const std::string p_q25 = axd::server::format_chat_messages(axd::model::Family::Qwen, {mk_msg("user", "Hi")}, fo_q25);
+    AXD_EXPECT(p_q25 == "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n" &&
+                   p_q25.find("<think>") == std::string::npos,
+               "P1 #4: Qwen2.5 uses pure ChatML without empty <think> block");
+
+    axd::server::ChatFormatOptions fo_q3;
+    fo_q3.template_style = st_q3;
+    fo_q3.enable_thinking = false;
+    const std::string p_q3 = axd::server::format_chat_messages(axd::model::Family::Qwen, {mk_msg("user", "Hi")}, fo_q3);
+    AXD_EXPECT(p_q3 == "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+               "P1 #4: Qwen3 keeps empty <think> prefill when enable_thinking=false");
+  }
+
+  // P1 #5: DGX Spark unified memory accounts for host embeddings (untied & tied) and rejects OOM plans
+  {
+    const auto spark = axd::plan::make_preset_card("dgx-spark-128g");
+    const auto l70_f16 = axd::model::make_preset_spec(
+        "llama3-70b",
+        static_cast<uint32_t>(vx::GgmlType::F16),
+        static_cast<uint32_t>(vx::GgmlType::F16),
+        static_cast<uint32_t>(vx::GgmlType::F16));
+    axd::plan::PlanOptions po_oom;
+    po_oom.max_context = 32768;
+    po_oom.kv_fp8_or_q8 = false;
+    po_oom.drafter_vram_bytes = 0;
+    bool threw_oom = false;
+    try {
+      (void)axd::plan::build_split_plan(l70_f16, spark, po_oom);
+    } catch (const std::exception& e) {
+      const std::string msg = e.what();
+      threw_oom = (msg.find("unified-memory") != std::string::npos);
+    }
+    AXD_EXPECT(threw_oom, "P1 #5: DGX Spark rejects Llama-3 70B F16 + 32K FP16 KV instead of offloading to host RAM");
+
+    const auto l70_q4k = axd::model::make_preset_spec(
+        "llama3-70b",
+        static_cast<uint32_t>(vx::GgmlType::Q4_K),
+        static_cast<uint32_t>(vx::GgmlType::Q4_K),
+        static_cast<uint32_t>(vx::GgmlType::Q6_K));
+    axd::plan::PlanOptions po_ok;
+    po_ok.max_context = 8192;
+    po_ok.kv_fp8_or_q8 = true;
+    po_ok.drafter_vram_bytes = 0;
+    const auto sp_ok = axd::plan::build_split_plan(l70_q4k, spark, po_ok);
+    const uint64_t expected_min = sp_ok.kv_cache_vram_bytes + sp_ok.workspace_vram_bytes +
+                                  sp_ok.host_embd_ple_bytes + sp_ok.pinned_head_vram_bytes +
+                                  sp_ok.pinned_attn_vram_bytes + sp_ok.static_ffn_vram_bytes;
+    AXD_EXPECT(sp_ok.host_pinned_dma_bytes == 0 && sp_ok.host_avx2_ram_bytes == 0 &&
+                   sp_ok.dma_pingpong_vram_bytes == 0 && sp_ok.host_embd_ple_bytes > 0 &&
+                   sp_ok.total_vram_used_bytes >= expected_min,
+               "P1 #5: DGX Spark counts host_embd inside total_vram_used_bytes with zero DMA/CPU offload");
+
+    const auto g31_tied = axd::model::make_preset_spec("gemma4-31b");
+    const auto sp_tied = axd::plan::build_split_plan(g31_tied, spark, po_ok);
+    AXD_EXPECT(g31_tied.tied_lm_head && sp_tied.host_embd_ple_bytes >= g31_tied.bytes_head &&
+                   sp_tied.total_vram_used_bytes >= sp_tied.pinned_head_vram_bytes + sp_tied.host_embd_ple_bytes,
+               "P1 #5: DGX Spark counts tied-head host h_token_embd copy in unified footprint");
+  }
+
+  // P1 #6 (planner defense-in-depth): sliding_window >= ctx allocates ctx KV, NOT sliding_window KV
+  {
+    auto m_swa = axd::model::make_preset_spec("qwen3-32b",
+                                              static_cast<uint32_t>(vx::GgmlType::Q4_K),
+                                              static_cast<uint32_t>(vx::GgmlType::Q4_K),
+                                              static_cast<uint32_t>(vx::GgmlType::Q6_K));
+    auto m_lin = m_swa;
+    for (auto& ls : m_swa.layers) {
+      ls.is_sliding = true;
+      ls.sliding_window = 131072;
+    }
+    const auto spark = axd::plan::make_preset_card("dgx-spark-128g");
+    axd::plan::PlanOptions po;
+    po.max_context = 4096;
+    po.kv_fp8_or_q8 = false;
+    po.drafter_vram_bytes = 0;
+    const auto p_swa = axd::plan::build_split_plan(m_swa, spark, po);
+    const auto p_lin = axd::plan::build_split_plan(m_lin, spark, po);
+    AXD_EXPECT(p_swa.kv_cache_vram_bytes == p_lin.kv_cache_vram_bytes,
+               "P1 #6: planner caps sliding_window >= ctx to linear ctx KV allocation");
+  }
+
+  // P1 #9: `--global-ffn-type F32` (type ID 0) is preserved instead of overwritten via sentinel collision
+  {
+    const auto m_q4k = axd::model::make_preset_spec(
+        "muse-glimmer-30b",
+        static_cast<uint32_t>(vx::GgmlType::Q4_K),
+        static_cast<uint32_t>(vx::GgmlType::Q4_K),
+        static_cast<uint32_t>(vx::GgmlType::Q6_K),
+        static_cast<uint32_t>(vx::GgmlType::Q4_K));
+    const auto m_f32 = axd::model::make_preset_spec(
+        "muse-glimmer-30b",
+        static_cast<uint32_t>(vx::GgmlType::Q4_K),
+        static_cast<uint32_t>(vx::GgmlType::Q4_K),
+        static_cast<uint32_t>(vx::GgmlType::Q6_K),
+        static_cast<uint32_t>(vx::GgmlType::F32));
+    const uint64_t delta_b = (m_f32.bytes_ffn_total > m_q4k.bytes_ffn_total)
+                                 ? (m_f32.bytes_ffn_total - m_q4k.bytes_ffn_total)
+                                 : 0ull;
+    AXD_EXPECT(m_f32.global_ffn_type == static_cast<uint32_t>(vx::GgmlType::F32) &&
+                   delta_b > (15ull << 30),
+               "P1 #9: explicit global_ffn_type=F32 (ID 0) is preserved and adds >15 GiB for 13 global layers");
+  }
+
+  std::printf(" [PASS] v0.2.0 PR #3 P1 Regressions (rope_freqs, BOOL[] SWA, Command-R reject, Phi-4/Qwen2.5 templates, Spark unified RAM, SWA>=ctx, F32 global FFN)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2196,6 +2574,7 @@ int main() {
     test_v011_platform_utf8_and_mapped_file();
     test_dense_multimodel_rope_and_presets();
     test_v020_ggml_all_formats_spark_dense_and_tags();
+    test_v020_pr3_p1_regressions();
 #if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();

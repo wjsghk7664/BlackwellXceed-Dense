@@ -113,6 +113,19 @@ struct ChatMessage {
   std::vector<std::string> images;
 };
 
+enum class ChatTemplateStyle : uint8_t {
+  Auto = 0,
+  MuseGlimmer = 1,
+  Gemma4 = 2,
+  Gemma23 = 3,
+  Llama3 = 4,
+  Mistral = 5,
+  Phi3 = 6,
+  Phi4 = 7,
+  ChatML = 8,  // Qwen 2 / 2.5 & generic ChatML (no empty `<think>` prefill)
+  Qwen3 = 9,   // Qwen 3 / thinking ChatML (prefills `<think>\n\n</think>\n\n` when `!enable_thinking`)
+};
+
 struct ChatFormatOptions {
   bool enable_thinking = false;
   std::string reasoning_effort;       // `"auto"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"none"`
@@ -121,6 +134,7 @@ struct ChatFormatOptions {
   std::string forced_tool_name;       // Used when `tool_choice == ToolChoiceMode::Named`
   bool parallel_tool_calls = true;
   std::string response_schema_json;   // Non-empty for `response_format.type == "json_schema"`
+  ChatTemplateStyle template_style = ChatTemplateStyle::Auto;
 };
 
 enum class MuseInitialChannel : uint8_t {
@@ -136,7 +150,19 @@ enum class MuseInitialChannel : uint8_t {
 bool should_use_muse_thinking_auto(const std::vector<ChatMessage>& messages,
                                    bool has_json_schema = false);
 
-// Formats multi-turn chat messages according to the target model family (`MuseGlimmer`, `Gemma4`, `Gemma2/3`, `Qwen`, `Llama`, etc.).
+// Detects the exact chat template dialect from `model::Family`, GGUF `tokenizer.chat_template`, and special tokens
+// (e.g. distinguishing Phi-4 `<|im_sep|>` from Phi-3 `<|user|>`, and Qwen2/2.5 ChatML from Qwen3 thinking).
+ChatTemplateStyle detect_chat_template_style(model::Family family, const tok::Tokenizer& tok);
+
+// Returns true if `prompt` already contains the chat template's native turn markers.
+bool is_prompt_already_wrapped(ChatTemplateStyle style, std::string_view prompt);
+
+// Collects exact vocabulary control/EOS stop token IDs matching `(family, style)`.
+std::vector<int32_t> collect_family_extra_eos(model::Family family,
+                                              ChatTemplateStyle style,
+                                              const tok::Tokenizer& tok);
+
+// Formats multi-turn chat messages according to the target model family (`MuseGlimmer`, `Gemma4`, `Gemma2/3`, `Qwen`, `Llama`, `Phi-3/4`, etc.).
 std::string format_chat_messages(model::Family family,
                                  const std::vector<ChatMessage>& messages,
                                  const ChatFormatOptions& opts,
@@ -337,6 +363,7 @@ class OpenAIServer {
   vision::VisionEncoder* vision_encoder_ = nullptr;
   const tok::Tokenizer& tok_;
   ServerConfig cfg_;
+  ChatTemplateStyle template_style_ = ChatTemplateStyle::Auto;
 
   std::vector<int32_t> extra_eos_ids_;
   std::vector<int32_t> all_end_toks_;

@@ -193,6 +193,9 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
       find_arch_kv(mf, s.arch_str, "ssm.state_size") != nullptr) {
     vx::fail("bind_dense_gguf: '{}' uses recurrent/SSM layers; BlackwellXceed-Dense targets Dense Transformer models", s.arch_str);
   }
+  if (s.arch_str.starts_with("command") || s.arch_str.starts_with("cohere")) {
+    vx::fail("bind_dense_gguf: '{}' uses parallel attention+FFN without separate ffn_norm; not supported by BlackwellXceed-Dense", s.arch_str);
+  }
 
   s.family = detect_family(s.arch_str);
   const bool is_gemma = (s.family == Family::Gemma4 || s.family == Family::Gemma3 || s.family == Family::Gemma2);
@@ -221,7 +224,6 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
     s.embd_scale = static_cast<float>(es->as_float());
   }
   const bool is_non_neox_arch = (s.family == Family::Llama || s.family == Family::Mistral ||
-                                 s.arch_str.starts_with("command") || s.arch_str.starts_with("cohere") ||
                                  s.arch_str == "falcon" || s.arch_str == "internlm2");
   s.rope_neox = !is_non_neox_arch;
   if (const auto* rn = find_arch_kv(mf, s.arch_str, "rope.is_neox")) {
@@ -235,6 +237,17 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
   bm.output_norm = mf.tensor("output_norm.weight");
   bm.output_head = mf.tensor("output.weight");
   bm.ple_table = mf.tensor("per_layer_token_embd.weight");
+  bm.rope_freqs = mf.tensor("rope_freqs.weight");
+  if (bm.rope_freqs) {
+    if (bm.rope_freqs->shape.size() != 1 || bm.rope_freqs->n_elems == 0) {
+      vx::fail("bind_dense_gguf: rope_freqs.weight must be a non-empty 1D tensor");
+    }
+    if (!vx::quant::can_dequant_type(bm.rope_freqs->type)) {
+      vx::fail("bind_dense_gguf: rope_freqs.weight uses unsupported quantization type {} ({})",
+               vx::ggml_type_name(bm.rope_freqs->type), bm.rope_freqs->type);
+    }
+    s.has_rope_freqs = true;
+  }
 
   if (!bm.token_embd || !bm.output_norm) {
     vx::fail("bind_dense_gguf: missing token_embd.weight or output_norm.weight");
@@ -286,7 +299,7 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
   s.layer_ffn_bytes.assign(s.n_layer, 0);
   s.bytes_embd = s.tied_lm_head ? 0 : bm.token_embd->nbytes;
   s.bytes_head = bm.output_head->nbytes;
-  s.bytes_norms = bm.output_norm->nbytes;
+  s.bytes_norms = bm.output_norm->nbytes + (bm.rope_freqs ? bm.rope_freqs->nbytes : 0ull);
 
   const int default_swa = static_cast<int>(kv_int_or(mf, s.arch_str, "attention.sliding_window", is_muse ? 2048 : 0));
   const double default_rope_base = kv_float_or(mf, s.arch_str, "rope.freq_base", is_muse ? 500000.0 : 10000.0);
@@ -490,7 +503,22 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
       vx::fail("bind_dense_gguf: layer {} invalid head counts n_head={} n_head_kv={}", l, ls.n_head, ls.n_head_kv);
     }
 
-    int swa = static_cast<int>(kv_int_or(mf, s.arch_str, "attention.sliding_window_pattern", -1, l));
+    int swa = -1;
+    if (const auto* swp = find_arch_kv(mf, s.arch_str, "attention.sliding_window_pattern")) {
+      if (swp->type == vx::gguf::ValueType::ARRAY && !swp->ints.empty()) {
+        const size_t idx = (static_cast<size_t>(l) < swp->ints.size()) ? static_cast<size_t>(l) : 0;
+        if (swp->elem == vx::gguf::ValueType::BOOL) {
+          // Standard llama.cpp GGUF (e.g. Gemma 4): `BOOL[]` where `true` = local SWA (`default_swa`), `false` = global (`0`).
+          swa = (swp->ints[idx] != 0) ? default_swa : 0;
+        } else {
+          swa = static_cast<int>(swp->ints[idx]);
+        }
+      } else if (swp->type == vx::gguf::ValueType::BOOL) {
+        swa = (swp->as_int() != 0) ? default_swa : 0;
+      } else if (swp->is_int()) {
+        swa = static_cast<int>(swp->as_int());
+      }
+    }
     if (swa < 0 && default_swa > 0) {
       if (s.family == Family::MuseGlimmer) {
         swa = ((l % 4) == 3) ? 0 : default_swa;
@@ -585,7 +613,9 @@ DenseModelSpec make_preset_spec(std::string_view preset_name,
   s.attn_type = attn_type;
   s.ffn_type = local_ffn_type;
   const bool is_muse_preset = (preset_name == "muse-glimmer-30b" || preset_name == "muse-glimmer-1.5-30b");
-  s.global_ffn_type = (global_ffn_type != 0) ? global_ffn_type : (is_muse_preset ? local_ffn_type : attn_type);
+  s.global_ffn_type = (global_ffn_type != LayerSpec::kTypeInherit)
+                          ? global_ffn_type
+                          : (is_muse_preset ? local_ffn_type : attn_type);
   s.head_type = head_type;
   s.embd_type = is_muse_preset ? local_ffn_type : head_type;
 

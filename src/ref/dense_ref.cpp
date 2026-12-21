@@ -118,14 +118,16 @@ void ref_rmsnorm(const float* x, const std::vector<float>& w, int D, float eps, 
 void ref_rope_inplace(float* vec, int head_dim, int rope_dim, int pos, float base, bool neox, bool proportional,
                       model::RopeScalingType scaling_type = model::RopeScalingType::None,
                       float scale_factor = 1.0f, float p0 = 1.0f, float p1 = 4.0f,
-                      int orig_ctx = 8192, float yarn_mscale = 1.0f) {
+                      int orig_ctx = 8192, float yarn_mscale = 1.0f,
+                      const float* rope_freqs = nullptr, int rope_freqs_len = 0) {
   if (rope_dim <= 0) return;
   const int half = rope_dim / 2;
   const float denom = static_cast<float>(proportional ? head_dim : rope_dim);
   const int neox_stride = proportional ? (head_dim / 2) : half;
   constexpr float kTwoPi = 6.28318530717958647692f;
   float yarn_low = 0.0f, yarn_high = 0.0f;
-  const bool do_yarn = (scaling_type == model::RopeScalingType::Yarn && scale_factor > 1.0f &&
+  const bool use_freq_factors = (rope_freqs != nullptr && rope_freqs_len > 0);
+  const bool do_yarn = (!use_freq_factors && scaling_type == model::RopeScalingType::Yarn && scale_factor > 1.0f &&
                         orig_ctx > 0 && base > 1.0f);
   if (do_yarn) {
     auto corr_dim = [&](float nrot) -> float {
@@ -134,11 +136,15 @@ void ref_rope_inplace(float* vec, int head_dim, int rope_dim, int pos, float bas
     yarn_low = std::max(0.0f, std::floor(corr_dim(p0)));
     yarn_high = std::min(static_cast<float>(half - 1), std::ceil(corr_dim(p1)));
   }
-  const bool do_llama3 = (scaling_type == model::RopeScalingType::Llama3 ||
-                          (scaling_type == model::RopeScalingType::None && scale_factor > 1.0f));
+  const bool do_llama3 = (!use_freq_factors && (scaling_type == model::RopeScalingType::Llama3 ||
+                          (scaling_type == model::RopeScalingType::None && scale_factor > 1.0f)));
   for (int p = 0; p < half; ++p) {
     float freq = std::pow(base, -static_cast<float>(2 * p) / denom);
-    if (scaling_type == model::RopeScalingType::Linear && scale_factor > 1.0f) {
+    if (use_freq_factors) {
+      if (p < rope_freqs_len && rope_freqs[p] > 0.0f) {
+        freq /= rope_freqs[p];
+      }
+    } else if (scaling_type == model::RopeScalingType::Linear && scale_factor > 1.0f) {
       freq /= scale_factor;
     } else if (do_yarn) {
       const float span = std::max(0.001f, yarn_high - yarn_low);
@@ -157,7 +163,7 @@ void ref_rope_inplace(float* vec, int head_dim, int rope_dim, int pos, float bas
       }
     }
     const float ang = static_cast<float>(pos) * freq;
-    const float ms = (scaling_type == model::RopeScalingType::Yarn) ? yarn_mscale : 1.0f;
+    const float ms = (!use_freq_factors && scaling_type == model::RopeScalingType::Yarn) ? yarn_mscale : 1.0f;
     const float c = std::cos(ang) * ms;
     const float s = std::sin(ang) * ms;
     const int i0 = neox ? p : (2 * p);
@@ -187,6 +193,7 @@ RawDenseWeights load_raw_weights_from_gguf(const vx::gguf::ModelFiles& mf, const
   rw.token_embd = bind_raw_tensor(mf, bm.token_embd);
   rw.output_norm = read_norm_fp32(mf, bm.output_norm);
   rw.output_head = bind_raw_tensor(mf, bm.output_head);
+  if (bm.rope_freqs) rw.rope_freqs = read_norm_fp32(mf, bm.rope_freqs);
 
   rw.layers.resize(bm.spec.n_layer);
   for (int l = 0; l < bm.spec.n_layer; ++l) {
@@ -381,7 +388,7 @@ RawDenseWeights make_synthetic_muse_glimmer_fitq(int n_layer, int n_embd, int n_
   if (n_embd % 128 != 0 || n_ff % 128 != 0) {
     vx::fail("make_synthetic_muse_glimmer_fitq: n_embd={} and n_ff={} must be multiples of 128", n_embd, n_ff);
   }
-  const uint32_t eff_ffn_type = (ffn_type_override != 0) ? ffn_type_override : fitq_type;
+  const uint32_t eff_ffn_type = (ffn_type_override != model::LayerSpec::kTypeInherit) ? ffn_type_override : fitq_type;
   RawDenseWeights rw;
   auto& s = rw.spec;
   s.name = "synthetic-muse-glimmer-fitq";
@@ -748,7 +755,9 @@ void GoldenCpuReference::forward_token(int32_t token_id, float* logits_out) {
                                 : ls.rope_llama3_high_freq;
       ref_rope_inplace(qh, ls.head_dim, ls.rope_dim, pos, ls.rope_base, s.rope_neox, ls.rope_proportional,
                        ls.rope_scaling_type, ls.rope_llama3_factor, rope_p0, rope_p1,
-                       ls.rope_llama3_orig_ctx, ls.rope_yarn_mscale);
+                       ls.rope_llama3_orig_ctx, ls.rope_yarn_mscale,
+                       w_.rope_freqs.empty() ? nullptr : w_.rope_freqs.data(),
+                       static_cast<int>(w_.rope_freqs.size()));
     }
 
     float* k_dst = k_hist_[l].data() + static_cast<size_t>(pos) * ls.kv_dim();
@@ -777,7 +786,9 @@ void GoldenCpuReference::forward_token(int32_t token_id, float* logits_out) {
                                 : ls.rope_llama3_high_freq;
       ref_rope_inplace(kh_out, ls.head_dim, ls.rope_dim, pos, ls.rope_base, s.rope_neox, ls.rope_proportional,
                        ls.rope_scaling_type, ls.rope_llama3_factor, rope_p0, rope_p1,
-                       ls.rope_llama3_orig_ctx, ls.rope_yarn_mscale);
+                       ls.rope_llama3_orig_ctx, ls.rope_yarn_mscale,
+                       w_.rope_freqs.empty() ? nullptr : w_.rope_freqs.data(),
+                       static_cast<int>(w_.rope_freqs.size()));
       if (kv_int8_) {
         auto quant_deq_head = [&](float* vec) {
           float amax = 0.0f;

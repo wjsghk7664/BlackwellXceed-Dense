@@ -164,7 +164,7 @@ BXD_W4A4_MODE=2 "$BXD" run \
 
 ### 4. 범용 Dense GGUF & DGX Spark (`sm_121a`) 지원 (`v0.2.0`)
 - **28종 표준 GGML 양자화 포맷 전면 지원**: `F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q8_1`, `Q1_0`, `Q2_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`, `TQ1_0`, `TQ2_0`를 Blackwell GPU 네이티브 커널(`k_ggml_gemv_sm120` 디코드 + cuBLAS FP16 스트립 텐서 코어 프리필) 및 CPU 레퍼런스로 직접 실행합니다. 텐서별 혼합 양자화(`Q4_K_M`, `Q5_K_M`, `Q3_K_M` 등)를 지원하며 기존 특화 `NVFP4`/`VTQ`/`MXFP` 고속 경로에는 일절 영향이 없습니다.
-- **범용 Dense 트랜스포머 모델**: `Muse-Glimmer`, `Gemma 2/3/4`, `Llama 3/3.1/3.2/3.3/4`, `Qwen 2/2.5/3`, `Mistral`/`Ministral`/`Devstral`/`Codestral`, `Phi-3/4`(융합 `attn_qkv`·`ffn_up` 지원), `DeepSeek-R1-Distill`, `EXAONE`, `Cohere`/`Command-R` 등을 바로 실행할 수 있으며 `Linear`/`Llama-3`/`YaRN` RoPE 스케일링 및 임의의 `head_dim <= 512`를 지원합니다. *(Dense 전용 엔진으로 MoE 및 순환형/SSM 아키텍처는 지원 대상에서 제외됩니다.)*
+- **범용 Dense 트랜스포머 모델**: `Muse-Glimmer`, `Gemma 2/3/4`, `Llama 3/3.1/3.2/3.3/4`, `Qwen 2/2.5/3`, `Mistral`/`Ministral`/`Devstral`/`Codestral`, `Phi-3/4`(융합 `attn_qkv`·`ffn_up` 지원), `DeepSeek-R1-Distill`, `EXAONE` 등을 바로 실행할 수 있으며 `Linear`/`Llama-3`/`YaRN` RoPE 스케일링(`rope_freqs.weight`·메타데이터) 및 임의의 `head_dim <= 512`를 지원합니다. *(Dense 전용 엔진으로 MoE, 순환형/SSM, 별도 `ffn_norm` 없는 병렬 어텐션 아키텍처(Cohere/Command-R 등)는 지원 대상에서 제외됩니다.)*
 - **NVIDIA DGX Spark (`GB10`, `sm_121a` ARM64)**: Linux `aarch64` 네이티브 빌드 및 릴리즈 바이너리(`bxd-linux-aarch64-sm121a`), 통합 메모리 플래너(`dgx-spark-128g`, 페이지 캐시 회수 반영 및 2 GiB OS 여유 확보), 256원소 K/I-quant 정렬을 지원합니다.
 
 ---

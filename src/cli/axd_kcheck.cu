@@ -33,13 +33,18 @@ namespace axd::cli {
 namespace {
 
 double cosine_similarity(const std::vector<float>& a, const std::vector<float>& b) {
+  if (a.size() != b.size()) return 0.0;
   double ab = 0.0, aa = 0.0, bb = 0.0;
   for (size_t i = 0; i < a.size(); ++i) {
+    if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return 0.0;
     ab += static_cast<double>(a[i]) * b[i];
     aa += static_cast<double>(a[i]) * a[i];
     bb += static_cast<double>(b[i]) * b[i];
   }
-  return (aa > 1e-30 && bb > 1e-30) ? (ab / (std::sqrt(aa) * std::sqrt(bb))) : 1.0;
+  if (!std::isfinite(ab) || !std::isfinite(aa) || !std::isfinite(bb)) return 0.0;
+  if (aa <= 1e-30 && bb <= 1e-30) return 1.0;
+  if (aa <= 1e-30 || bb <= 1e-30) return 0.0;
+  return ab / (std::sqrt(aa) * std::sqrt(bb));
 }
 
 double kl_divergence_logits(const float* p_logits, const float* q_logits, int V) {
@@ -1630,6 +1635,7 @@ int run_gpu_kcheck(int device) {
   // ---- Suite 6: Standard GGML 28-Format Blackwell GPU Kernels (M=1 Warp GEMV + M=32 cuBLAS Strip) & Heterogeneous Dense ----
   {
     const uint32_t ggml_types[] = {
+        static_cast<uint32_t>(vx::GgmlType::F32),
         static_cast<uint32_t>(vx::GgmlType::F16),
         static_cast<uint32_t>(vx::GgmlType::BF16),
         static_cast<uint32_t>(vx::GgmlType::Q4_0),
@@ -1638,16 +1644,23 @@ int run_gpu_kcheck(int device) {
         static_cast<uint32_t>(vx::GgmlType::Q5_1),
         static_cast<uint32_t>(vx::GgmlType::Q8_0),
         static_cast<uint32_t>(vx::GgmlType::Q8_1),
+        static_cast<uint32_t>(vx::GgmlType::Q1_0),
+        static_cast<uint32_t>(vx::GgmlType::Q2_0),
         static_cast<uint32_t>(vx::GgmlType::Q2_K),
         static_cast<uint32_t>(vx::GgmlType::Q3_K),
         static_cast<uint32_t>(vx::GgmlType::Q4_K),
         static_cast<uint32_t>(vx::GgmlType::Q5_K),
         static_cast<uint32_t>(vx::GgmlType::Q6_K),
+        static_cast<uint32_t>(vx::GgmlType::Q8_K),
+        static_cast<uint32_t>(vx::GgmlType::IQ1_S),
+        static_cast<uint32_t>(vx::GgmlType::IQ1_M),
+        static_cast<uint32_t>(vx::GgmlType::IQ2_XXS),
+        static_cast<uint32_t>(vx::GgmlType::IQ2_XS),
+        static_cast<uint32_t>(vx::GgmlType::IQ2_S),
+        static_cast<uint32_t>(vx::GgmlType::IQ3_XXS),
+        static_cast<uint32_t>(vx::GgmlType::IQ3_S),
         static_cast<uint32_t>(vx::GgmlType::IQ4_NL),
         static_cast<uint32_t>(vx::GgmlType::IQ4_XS),
-        static_cast<uint32_t>(vx::GgmlType::IQ3_S),
-        static_cast<uint32_t>(vx::GgmlType::IQ2_XS),
-        static_cast<uint32_t>(vx::GgmlType::IQ1_S),
         static_cast<uint32_t>(vx::GgmlType::TQ1_0),
         static_cast<uint32_t>(vx::GgmlType::TQ2_0),
     };

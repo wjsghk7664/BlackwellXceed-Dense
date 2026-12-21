@@ -214,7 +214,7 @@ int cmd_plan(int argc, char** argv) {
   std::string card = "live";
   uint32_t attn_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T4);
   uint32_t ffn_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T3P5);
-  uint32_t global_ffn_type = 0;
+  uint32_t global_ffn_type = axd::model::LayerSpec::kTypeInherit;
   uint32_t head_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T4);
   axd::plan::PlanOptions popts;
   popts.drafter_vram_bytes = 1380ull * 1024 * 1024;  // Official 5L DFlash-2 FITQ_T3P5 + Q8_0 Selector (~1.35 GiB)
@@ -309,32 +309,31 @@ axd::ref::RawDenseWeights build_fast_physical_footprint_weights(const axd::model
   auto make_seed_matrix = [&](uint32_t tp, int nrows, int ncols) -> axd::ref::RawTensor {
     const size_t rb = vx::quant::row_bytes(tp, ncols);
     const size_t total_b = static_cast<size_t>(nrows) * rb;
-    arena.pools.emplace_back(total_b);
+    arena.pools.emplace_back(total_b, 0u);
     uint8_t* dst = arena.pools.back().data();
 
-    const int seed_blks = 1024;
-    std::mt19937 rng(42 + static_cast<uint32_t>(nrows ^ ncols ^ tp));
-    std::normal_distribution<float> nd(0.0f, 0.02f);
-    std::vector<float> seed_f32(static_cast<size_t>(seed_blks) * 128);
-    for (float& x : seed_f32) x = nd(rng);
+    if (vx::quant::fitq::is_fitq(static_cast<int>(tp)) || vx::quant::vtq::is_vtq(static_cast<int>(tp))) {
+      const int seed_blks = 1024;
+      std::mt19937 rng(42 + static_cast<uint32_t>(nrows ^ ncols ^ tp));
+      std::normal_distribution<float> nd(0.0f, 0.02f);
+      std::vector<float> seed_f32(static_cast<size_t>(seed_blks) * 128);
+      for (float& x : seed_f32) x = nd(rng);
 
-    const size_t blk_b = vx::quant::row_bytes(tp, 128);
-    std::vector<uint8_t> seed_q(static_cast<size_t>(seed_blks) * blk_b);
-    if (vx::quant::fitq::is_fitq(static_cast<int>(tp))) {
+      const size_t blk_b = vx::quant::row_bytes(tp, 128);
+      std::vector<uint8_t> seed_q(static_cast<size_t>(seed_blks) * blk_b);
       double sqnr = 0.0;
-      (void)fitq128_encode_f32(device, static_cast<int>(tp), seed_f32.data(), seed_blks, seed_q.data(), &sqnr);
-    } else if (vx::quant::vtq::is_vtq(static_cast<int>(tp))) {
-      double sqnr = 0.0;
-      (void)vtq128_encode_f32(device, static_cast<int>(tp), seed_f32.data(), seed_blks, seed_q.data(), &sqnr);
-    } else {
-      std::memset(seed_q.data(), 0, seed_q.size());
-    }
+      if (vx::quant::fitq::is_fitq(static_cast<int>(tp))) {
+        (void)fitq128_encode_f32(device, static_cast<int>(tp), seed_f32.data(), seed_blks, seed_q.data(), &sqnr);
+      } else {
+        (void)vtq128_encode_f32(device, static_cast<int>(tp), seed_f32.data(), seed_blks, seed_q.data(), &sqnr);
+      }
 
-    size_t copied = 0;
-    while (copied < total_b) {
-      const size_t chunk = std::min(seed_q.size(), total_b - copied);
-      std::memcpy(dst + copied, seed_q.data(), chunk);
-      copied += chunk;
+      size_t copied = 0;
+      while (copied < total_b) {
+        const size_t chunk = std::min(seed_q.size(), total_b - copied);
+        std::memcpy(dst + copied, seed_q.data(), chunk);
+        copied += chunk;
+      }
     }
 
     axd::ref::RawTensor rt;
@@ -630,7 +629,7 @@ int cmd_quantize(int argc, char** argv) {
   const std::string out_path = argv[3];
   uint32_t attn_t = static_cast<uint32_t>(vx::GgmlType::VTQ_T4);
   uint32_t ffn_t = static_cast<uint32_t>(vx::GgmlType::VTQ_T3P5);
-  uint32_t global_ffn_t = 0;
+  uint32_t global_ffn_t = axd::model::LayerSpec::kTypeInherit;
   uint32_t head_t = static_cast<uint32_t>(vx::GgmlType::VTQ_T4);
   int dev = 0;
 
@@ -647,7 +646,7 @@ int cmd_quantize(int argc, char** argv) {
     else if (a == "--device") dev = std::stoi(std::string(next()));
     else vx::fail("bxd quantize: unknown argument '{}'", a);
   }
-  if (global_ffn_t == 0) global_ffn_t = attn_t;
+  if (global_ffn_t == axd::model::LayerSpec::kTypeInherit) global_ffn_t = attn_t;
   auto check_trellis = [](uint32_t t, const char* flag) {
     if (!vx::quant::fitq::is_fitq(static_cast<int>(t)) && !vx::quant::vtq::is_vtq(static_cast<int>(t))) {
       vx::fail("bxd quantize: {}='{}' is not supported by native GPU trellis quantize (expected FITQ_T2..T5 or VTQ_T2..T5; "
@@ -1269,42 +1268,18 @@ int cmd_run(int argc, char** argv) {
     }
   }
 
-  std::vector<int32_t> extra_eos;
-  auto add_eos_tok = [&](std::string_view s) {
-    // Only register exact special/control tokens; NEVER split unrecognized strings into ordinary pieces!
-    const int32_t exact = tok.find_token_id(s);
-    if (exact >= 0 && std::find(extra_eos.begin(), extra_eos.end(), exact) == extra_eos.end()) {
-      extra_eos.push_back(exact);
-    }
-  };
+  const auto chat_style = axd::server::detect_chat_template_style(bound.spec.family, tok);
+  std::vector<int32_t> extra_eos = axd::server::collect_family_extra_eos(bound.spec.family, chat_style, tok);
   int32_t muse_start_id = -1, muse_eom_id = -1, muse_msg_id = -1;
   if (bound.spec.family == axd::model::Family::MuseGlimmer) {
-    add_eos_tok("<|eot|>");
     muse_start_id = tok.find_token_id("<|start|>");
     muse_eom_id = tok.find_token_id("<|eom|>");
     muse_msg_id = tok.find_token_id("<|message|>");
-  } else if (bound.spec.family == axd::model::Family::Gemma4) {
-    add_eos_tok("<turn|>");
-  } else if (bound.spec.family == axd::model::Family::Gemma2 || bound.spec.family == axd::model::Family::Gemma3) {
-    add_eos_tok("<end_of_turn>");
-  } else if (bound.spec.family == axd::model::Family::Qwen) {
-    add_eos_tok("<|im_end|>");
-    add_eos_tok("<|endoftext|>");
-  } else if (bound.spec.family == axd::model::Family::Llama) {
-    add_eos_tok("<|eot_id|>");
-    add_eos_tok("<|eom_id|>");
-  } else if (bound.spec.family == axd::model::Family::Phi) {
-    add_eos_tok("<|end|>");
-    add_eos_tok("<|endoftext|>");
-  } else if (bound.spec.family == axd::model::Family::Mistral) {
-    add_eos_tok("</s>");
-  } else {
-    add_eos_tok("<|im_end|>");
-    add_eos_tok("<|eot_id|>");
-    add_eos_tok("<|end|>");
   }
   std::vector<int32_t> all_end_toks = extra_eos;
-  if (tok.eos_id() >= 0) all_end_toks.push_back(tok.eos_id());
+  if (tok.eos_id() >= 0 && std::find(all_end_toks.begin(), all_end_toks.end(), tok.eos_id()) == all_end_toks.end()) {
+    all_end_toks.push_back(tok.eos_id());
+  }
 
   std::shared_ptr<const axd::spec::VocabByteTrie> vocab_trie;
 
@@ -1314,15 +1289,7 @@ int cmd_run(int argc, char** argv) {
       std::string route_tag = "raw";
       axd::server::MuseInitialChannel muse_init_chan = axd::server::MuseInitialChannel::User;
       if (use_chat) {
-        const bool already_wrapped =
-            (bound.spec.family == axd::model::Family::MuseGlimmer && formatted.find("<|start|>") != std::string::npos) ||
-            (bound.spec.family == axd::model::Family::Gemma4 && formatted.find("<|turn>") != std::string::npos) ||
-            ((bound.spec.family == axd::model::Family::Gemma3 || bound.spec.family == axd::model::Family::Gemma2) &&
-             formatted.find("<start_of_turn>") != std::string::npos) ||
-            (bound.spec.family == axd::model::Family::Qwen && formatted.find("<|im_start|>") != std::string::npos) ||
-            (bound.spec.family == axd::model::Family::Llama && formatted.find("<|start_header_id|>") != std::string::npos) ||
-            (bound.spec.family == axd::model::Family::Mistral && formatted.find("[INST]") != std::string::npos) ||
-            (bound.spec.family == axd::model::Family::Phi && formatted.find("<|user|>") != std::string::npos);
+        const bool already_wrapped = axd::server::is_prompt_already_wrapped(chat_style, formatted);
         if (!already_wrapped) {
           std::string user_body = formatted;
           if (!cli_encoded_images.empty()) {
@@ -1357,6 +1324,7 @@ int cmd_run(int argc, char** argv) {
           fopts.enable_thinking = think_on;
           fopts.reasoning_effort = reasoning_effort;
           fopts.response_schema_json = c.json_schema;
+          fopts.template_style = chat_style;
           formatted = axd::server::format_chat_messages(bound.spec.family, msgs, fopts, &muse_init_chan);
         }
       } else if (!cli_encoded_images.empty() && formatted.find("<|patch|>") == std::string::npos) {

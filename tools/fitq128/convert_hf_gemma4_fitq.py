@@ -349,7 +349,8 @@ def build_dense_model_kvs(model_dir: Path, cfg_raw: dict, tcfg: dict, arch: str,
     rms_eps = float(tcfg.get("rms_norm_eps", 1e-5 if arch in ("llama", "muse_glimmer") else 1e-6))
     softcap = float(tcfg.get("final_logit_softcapping") or 0.0)
     attn_softcap = float(tcfg.get("attn_logit_softcapping") or 0.0)
-    swa_win = int(tcfg.get("sliding_window") or 0)
+    use_swa_flag = tcfg.get("use_sliding_window", True)
+    swa_win = 0 if (use_swa_flag is False) else int(tcfg.get("sliding_window") or 0)
     layer_types = tcfg.get("layer_types") or []
 
     rope_params = tcfg.get("rope_parameters") or {}
@@ -367,12 +368,19 @@ def build_dense_model_kvs(model_dir: Path, cfg_raw: dict, tcfg: dict, arch: str,
         rope_local = float(tcfg.get("rope_local_base_freq", rope_global))
         rope_prop = 1.0
 
-    # Detect Llama-3 smoothstep RoPE scaling from either `rope_scaling` or `rope_parameters`
+    # Detect Llama-3 / YaRN / Linear RoPE scaling from `rope_scaling` or `rope_parameters`
     rs_src = None
-    for cand in (rope_scaling, rope_params):
-        if isinstance(cand, dict) and str(cand.get("rope_type", cand.get("type", ""))).lower() == "llama3":
-            rs_src = cand
-            break
+    rs_type = ""
+    rs_cands = [rope_scaling, rope_params]
+    if isinstance(rope_params, dict) and isinstance(rope_params.get("full_attention"), dict):
+        rs_cands.append(rope_params["full_attention"])
+    for cand in rs_cands:
+        if isinstance(cand, dict):
+            rt = str(cand.get("rope_type", cand.get("type", ""))).lower()
+            if rt in ("llama3", "yarn", "linear"):
+                rs_src = cand
+                rs_type = rt
+                break
 
     kvs = [
         kv_str("general.architecture", arch),
@@ -427,21 +435,147 @@ def build_dense_model_kvs(model_dir: Path, cfg_raw: dict, tcfg: dict, arch: str,
         kvs.append(kv_f32(f"{arch}.attn_logit_softcapping", attn_softcap))
 
     if rs_src is not None:
-        kvs.extend([
-            kv_str(f"{arch}.rope.scaling.type", "llama3"),
-            kv_f32(f"{arch}.rope.scaling.factor", float(rs_src.get("factor", 8.0))),
-            kv_f32(f"{arch}.rope.scaling.low_freq_factor", float(rs_src.get("low_freq_factor", 1.0))),
-            kv_f32(f"{arch}.rope.scaling.high_freq_factor", float(rs_src.get("high_freq_factor", 4.0))),
-            kv_u32(f"{arch}.rope.scaling.original_context_length", int(rs_src.get("original_max_position_embeddings", 8192))),
-        ])
-        print(
-            f"[RoPE] Llama-3 smoothstep scaling: factor={rs_src.get('factor')} "
-            f"low={rs_src.get('low_freq_factor')} high={rs_src.get('high_freq_factor')} "
-            f"orig_ctx={rs_src.get('original_max_position_embeddings')}",
-            flush=True,
-        )
+        if rs_type == "llama3":
+            factor = float(rs_src.get("factor", 8.0))
+            low_f = float(rs_src.get("low_freq_factor", 1.0))
+            high_f = float(rs_src.get("high_freq_factor", 4.0))
+            orig_ctx = int(rs_src.get("original_max_position_embeddings", 8192))
+            kvs.extend([
+                kv_str(f"{arch}.rope.scaling.type", "llama3"),
+                kv_f32(f"{arch}.rope.scaling.factor", factor),
+                kv_f32(f"{arch}.rope.scaling.low_freq_factor", low_f),
+                kv_f32(f"{arch}.rope.scaling.high_freq_factor", high_f),
+                kv_u32(f"{arch}.rope.scaling.original_context_length", orig_ctx),
+            ])
+            print(
+                f"[RoPE] Llama-3 smoothstep scaling: factor={factor} "
+                f"low={low_f} high={high_f} orig_ctx={orig_ctx}",
+                flush=True,
+            )
+        elif rs_type == "yarn":
+            factor = float(rs_src.get("factor", 1.0))
+            orig_ctx = int(rs_src.get("original_max_position_embeddings", ctx_len))
+            beta_fast = float(rs_src.get("beta_fast", rs_src.get("yarn_beta_fast", 32.0)))
+            beta_slow = float(rs_src.get("beta_slow", rs_src.get("yarn_beta_slow", 1.0)))
+            attn_factor = float(rs_src.get("attention_factor", rs_src.get("attn_factor", 1.0)))
+            log_mul = float(rs_src.get("mscale", rs_src.get("yarn_log_multiplier", 0.1)))
+            kvs.extend([
+                kv_str(f"{arch}.rope.scaling.type", "yarn"),
+                kv_f32(f"{arch}.rope.scaling.factor", factor),
+                kv_u32(f"{arch}.rope.scaling.original_context_length", orig_ctx),
+                kv_f32(f"{arch}.rope.scaling.yarn_beta_fast", beta_fast),
+                kv_f32(f"{arch}.rope.scaling.yarn_beta_slow", beta_slow),
+                kv_f32(f"{arch}.rope.scaling.attn_factor", attn_factor),
+                kv_f32(f"{arch}.rope.scaling.yarn_log_multiplier", log_mul),
+            ])
+            print(
+                f"[RoPE] YaRN scaling: factor={factor} orig_ctx={orig_ctx} "
+                f"beta_fast={beta_fast} beta_slow={beta_slow} attn_factor={attn_factor}",
+                flush=True,
+            )
+        elif rs_type == "linear":
+            factor = float(rs_src.get("factor", 1.0))
+            kvs.extend([
+                kv_str(f"{arch}.rope.scaling.type", "linear"),
+                kv_f32(f"{arch}.rope.scaling.factor", factor),
+                kv_f32(f"{arch}.rope.scale_linear", factor),
+            ])
+            print(f"[RoPE] Linear scaling: factor={factor}", flush=True)
 
     return kvs, layer_types
+
+
+def run_reader_gpu_pipeline(jobs, devices, process_job, max_queue_size=12, out_buf_bytes=0):
+    """Shared bounded-queue reader -> multi-GPU worker pipeline with deadlock-free abort on any exception."""
+    ready_q = queue.Queue(maxsize=max_queue_size)
+    abort_event = threading.Event()
+    err_lock = threading.Lock()
+    first_error = [None]
+
+    def record_error(ex: BaseException):
+        with err_lock:
+            if first_error[0] is None:
+                first_error[0] = ex
+        abort_event.set()
+
+    def put_or_abort(val) -> bool:
+        while not abort_event.is_set():
+            try:
+                ready_q.put(val, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def get_or_abort():
+        while not abort_event.is_set():
+            try:
+                return True, ready_q.get(timeout=0.1)
+            except queue.Empty:
+                continue
+        return False, None
+
+    def reader_worker():
+        local_files = {}
+        local_pos = {}
+        try:
+            for item in jobs:
+                if abort_event.is_set():
+                    break
+                spath_s, src_off, in_b, dst_off, idx, p, nb = item
+                f = local_files.get(spath_s)
+                if f is None:
+                    f = open(spath_s, "rb", buffering=32 * 1024 * 1024)
+                    local_files[spath_s] = f
+                    local_pos[spath_s] = 0
+                if local_pos[spath_s] != src_off:
+                    f.seek(src_off)
+                    local_pos[spath_s] = src_off
+                buf = bytearray(in_b)
+                mv = memoryview(buf)
+                got = 0
+                while got < in_b:
+                    n = f.readinto(mv[got:])
+                    if not n:
+                        raise IOError(f"Short read on {p['hf_name']} at {src_off + got}")
+                    got += n
+                local_pos[spath_s] += in_b
+                if not put_or_abort((item, buf)):
+                    break
+        except BaseException as ex:
+            record_error(ex)
+        finally:
+            for f in local_files.values():
+                f.close()
+            for _ in devices:
+                if not put_or_abort(None):
+                    break
+
+    def gpu_worker(gpu_id: int):
+        worker_state = {"out_buf_cache": bytearray(out_buf_bytes) if out_buf_bytes > 0 else bytearray()}
+        try:
+            while True:
+                ok, entry = get_or_abort()
+                if not ok or entry is None:
+                    break
+                if abort_event.is_set():
+                    break
+                item, buf = entry
+                process_job(gpu_id, item, buf, worker_state)
+        except BaseException as ex:
+            record_error(ex)
+
+    rth = threading.Thread(target=reader_worker, daemon=True)
+    gths = [threading.Thread(target=gpu_worker, args=(gid,), daemon=True) for gid in devices]
+    rth.start()
+    for t in gths:
+        t.start()
+    rth.join()
+    for t in gths:
+        t.join()
+
+    if first_error[0] is not None:
+        raise first_error[0]
 
 
 def main():
@@ -684,148 +818,93 @@ def main():
                 flush=True,
             )
 
-            ready_q = queue.Queue(maxsize=max(12, len(devices) * 4))
-            err_lock = threading.Lock()
-            first_error = [None]
             progress_lock = threading.Lock()
             state = {"done_src_bytes": 0, "done_tensors": done_init, "sqnr_sum": 0.0, "sqnr_cnt": 0}
 
-            def record_error(ex: BaseException):
-                with err_lock:
-                    if first_error[0] is None:
-                        first_error[0] = ex
+            def process_fitq_job(gpu_id: int, item, buf, worker_state):
+                spath_s, src_off, in_b, dst_off, idx, p, nb = item
+                sqnr_val = None
 
-            def reader_worker():
-                local_files = {}
-                local_pos = {}
-                try:
-                    for item in jobs:
-                        if first_error[0] is not None:
-                            break
-                        spath_s, src_off, in_b, dst_off, idx, p, nb = item
-                        f = local_files.get(spath_s)
-                        if f is None:
-                            f = open(spath_s, "rb", buffering=32 * 1024 * 1024)
-                            local_files[spath_s] = f
-                            local_pos[spath_s] = 0
-                        if local_pos[spath_s] != src_off:
-                            f.seek(src_off)
-                            local_pos[spath_s] = src_off
-                        buf = bytearray(in_b)
-                        mv = memoryview(buf)
-                        got = 0
-                        while got < in_b:
-                            n = f.readinto(mv[got:])
-                            if not n:
-                                raise IOError(f"Short read on {p['hf_name']} at {src_off + got}")
-                            got += n
-                        local_pos[spath_s] += in_b
-                        ready_q.put((item, buf))
-                except BaseException as ex:
-                    record_error(ex)
-                finally:
-                    for f in local_files.values():
-                        f.close()
-                    for _ in devices:
-                        ready_q.put(None)
+                if p["dst_type"] == GGML_F32:
+                    dt = p["dtype"]
+                    if dt == "BF16":
+                        f32_bytes = bf16_bytes_to_f32_bytes(buf, p["n_elems"])
+                    elif dt == "F16":
+                        f32_bytes = fp16_bytes_to_f32_bytes(buf, p["n_elems"])
+                    elif dt == "F32":
+                        f32_bytes = bytes(buf)
+                    else:
+                        raise ValueError(f"Unsupported norm dtype {dt} on {p['hf_name']}")
+                    if p["centered_norm"]:
+                        f32_bytes = add_unit_offset_f32_bytes(f32_bytes, p["n_elems"])
+                    pwrite_all(fd, f32_bytes, dst_off, write_lock, out)
+                else:
+                    dt = p["dtype"]
+                    _, blk_bytes = FITQ_TYPES[p["dst_type_name"]]
+                    out_len = nb * blk_bytes
+                    out_buf_cache = worker_state["out_buf_cache"]
+                    if len(out_buf_cache) < out_len:
+                        out_buf_cache = bytearray(out_len)
+                        worker_state["out_buf_cache"] = out_buf_cache
+                    last_sqnr = ctypes.c_double(0.0)
+                    in_ptr = ctypes.addressof(ctypes.c_char.from_buffer(buf))
+                    out_ptr = ctypes.addressof(ctypes.c_char.from_buffer(out_buf_cache))
+                    if dt == "BF16":
+                        rc = enc_lib.fitq128_encode_bf16(
+                            gpu_id, p["dst_type"], ctypes.c_void_p(in_ptr),
+                            ctypes.c_int64(nb), ctypes.c_void_p(out_ptr), ctypes.byref(last_sqnr),
+                        )
+                    elif dt == "F32":
+                        rc = enc_lib.fitq128_encode_f32(
+                            gpu_id, p["dst_type"], ctypes.c_void_p(in_ptr),
+                            ctypes.c_int64(nb), ctypes.c_void_p(out_ptr), ctypes.byref(last_sqnr),
+                        )
+                    elif dt == "F16":
+                        f32_b = bytearray(fp16_bytes_to_f32_bytes(buf, nb * 128))
+                        f32_ptr = ctypes.addressof(ctypes.c_char.from_buffer(f32_b))
+                        rc = enc_lib.fitq128_encode_f32(
+                            gpu_id, p["dst_type"], ctypes.c_void_p(f32_ptr),
+                            ctypes.c_int64(nb), ctypes.c_void_p(out_ptr), ctypes.byref(last_sqnr),
+                        )
+                    else:
+                        raise ValueError(f"Unsupported weight dtype {dt} on {p['hf_name']}")
+                    if rc != 0:
+                        raise RuntimeError(f"fitq128_encode failed on gpu={gpu_id} {p['hf_name']} with rc={rc}")
+                    pwrite_all(fd, memoryview(out_buf_cache)[:out_len], dst_off, write_lock, out)
+                    sqnr_val = last_sqnr.value
 
-            def gpu_worker(gpu_id: int):
-                out_buf_cache = bytearray(MAX_BLOCKS_PER_CALL * 82)
-                try:
-                    while True:
-                        entry = ready_q.get()
-                        if entry is None:
-                            break
-                        if first_error[0] is not None:
-                            continue
-                        item, buf = entry
-                        spath_s, src_off, in_b, dst_off, idx, p, nb = item
-                        sqnr_val = None
+                with progress_lock:
+                    state["done_src_bytes"] += in_b
+                    if sqnr_val is not None:
+                        state["sqnr_sum"] += sqnr_val
+                        state["sqnr_cnt"] += 1
+                    tensor_rem_chunks[idx] -= 1
+                    if tensor_rem_chunks[idx] == 0:
+                        state["done_tensors"] += 1
+                        dt_n = state["done_tensors"]
+                        if sqnr_val is not None and (
+                            dt_n % 25 == 0
+                            or p["gguf_name"] in ("token_embd.weight", "output.weight")
+                            or dt_n == len(plan)
+                        ):
+                            el = max(0.001, time.time() - t_start)
+                            pct = 100.0 * state["done_src_bytes"] / max(1, total_src_bytes)
+                            mbs = (state["done_src_bytes"] / 1e6) / el
+                            eta = max(0.0, (total_src_bytes - state["done_src_bytes"]) / 1e6 / max(0.1, mbs))
+                            print(
+                                f" [{dt_n:4d}/{len(plan):4d} | {pct:5.1f}%] gpu{gpu_id} {p['gguf_name']:<32s} "
+                                f"-> {p['dst_type_name']:<9s} (SQNR={sqnr_val:5.2f} dB | "
+                                f"{mbs:5.1f} MB/s | ETA={eta:4.0f}s)",
+                                flush=True,
+                            )
 
-                        if p["dst_type"] == GGML_F32:
-                            dt = p["dtype"]
-                            if dt == "BF16":
-                                f32_bytes = bf16_bytes_to_f32_bytes(buf, p["n_elems"])
-                            elif dt == "F16":
-                                f32_bytes = fp16_bytes_to_f32_bytes(buf, p["n_elems"])
-                            elif dt == "F32":
-                                f32_bytes = bytes(buf)
-                            else:
-                                raise ValueError(f"Unsupported norm dtype {dt} on {p['hf_name']}")
-                            if p["centered_norm"]:
-                                f32_bytes = add_unit_offset_f32_bytes(f32_bytes, p["n_elems"])
-                            pwrite_all(fd, f32_bytes, dst_off, write_lock, out)
-                        else:
-                            dt = p["dtype"]
-                            _, blk_bytes = FITQ_TYPES[p["dst_type_name"]]
-                            out_len = nb * blk_bytes
-                            if len(out_buf_cache) < out_len:
-                                out_buf_cache = bytearray(out_len)
-                            last_sqnr = ctypes.c_double(0.0)
-                            in_ptr = ctypes.addressof(ctypes.c_char.from_buffer(buf))
-                            out_ptr = ctypes.addressof(ctypes.c_char.from_buffer(out_buf_cache))
-                            if dt == "BF16":
-                                rc = enc_lib.fitq128_encode_bf16(
-                                    gpu_id, p["dst_type"], ctypes.c_void_p(in_ptr),
-                                    ctypes.c_int64(nb), ctypes.c_void_p(out_ptr), ctypes.byref(last_sqnr),
-                                )
-                            elif dt == "F32":
-                                rc = enc_lib.fitq128_encode_f32(
-                                    gpu_id, p["dst_type"], ctypes.c_void_p(in_ptr),
-                                    ctypes.c_int64(nb), ctypes.c_void_p(out_ptr), ctypes.byref(last_sqnr),
-                                )
-                            elif dt == "F16":
-                                f32_b = bytearray(fp16_bytes_to_f32_bytes(buf, nb * 128))
-                                f32_ptr = ctypes.addressof(ctypes.c_char.from_buffer(f32_b))
-                                rc = enc_lib.fitq128_encode_f32(
-                                    gpu_id, p["dst_type"], ctypes.c_void_p(f32_ptr),
-                                    ctypes.c_int64(nb), ctypes.c_void_p(out_ptr), ctypes.byref(last_sqnr),
-                                )
-                            else:
-                                raise ValueError(f"Unsupported weight dtype {dt} on {p['hf_name']}")
-                            if rc != 0:
-                                raise RuntimeError(f"fitq128_encode failed on gpu={gpu_id} {p['hf_name']} with rc={rc}")
-                            pwrite_all(fd, memoryview(out_buf_cache)[:out_len], dst_off, write_lock, out)
-                            sqnr_val = last_sqnr.value
-
-                        with progress_lock:
-                            state["done_src_bytes"] += in_b
-                            if sqnr_val is not None:
-                                state["sqnr_sum"] += sqnr_val
-                                state["sqnr_cnt"] += 1
-                            tensor_rem_chunks[idx] -= 1
-                            if tensor_rem_chunks[idx] == 0:
-                                state["done_tensors"] += 1
-                                dt_n = state["done_tensors"]
-                                if sqnr_val is not None and (
-                                    dt_n % 25 == 0
-                                    or p["gguf_name"] in ("token_embd.weight", "output.weight")
-                                    or dt_n == len(plan)
-                                ):
-                                    el = max(0.001, time.time() - t_start)
-                                    pct = 100.0 * state["done_src_bytes"] / max(1, total_src_bytes)
-                                    mbs = (state["done_src_bytes"] / 1e6) / el
-                                    eta = max(0.0, (total_src_bytes - state["done_src_bytes"]) / 1e6 / max(0.1, mbs))
-                                    print(
-                                        f" [{dt_n:4d}/{len(plan):4d} | {pct:5.1f}%] gpu{gpu_id} {p['gguf_name']:<32s} "
-                                        f"-> {p['dst_type_name']:<9s} (SQNR={sqnr_val:5.2f} dB | "
-                                        f"{mbs:5.1f} MB/s | ETA={eta:4.0f}s)",
-                                        flush=True,
-                                    )
-                except BaseException as ex:
-                    record_error(ex)
-
-            rth = threading.Thread(target=reader_worker, daemon=True)
-            gths = [threading.Thread(target=gpu_worker, args=(gid,), daemon=True) for gid in devices]
-            rth.start()
-            for t in gths:
-                t.start()
-            rth.join()
-            for t in gths:
-                t.join()
-
-            if first_error[0] is not None:
-                raise first_error[0]
+            run_reader_gpu_pipeline(
+                jobs,
+                devices,
+                process_fitq_job,
+                max_queue_size=max(12, len(devices) * 3),
+                out_buf_bytes=MAX_BLOCKS_PER_CALL * 82,
+            )
             os.fsync(fd)
         os.replace(tmp_path, out_path)
     except Exception:

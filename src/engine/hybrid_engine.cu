@@ -329,6 +329,7 @@ struct HybridDenseEngine::Impl {
     uint8_t* d_wo = nullptr;
 
     // KV Cache (VRAM): FP16 (`__half*`) or INT8 (`int8_t*` + `__half*` per-head scale)
+    bool use_swa_ring = false;
     int swa_ring_cap = 0;
     int kv_cap_tokens = 0;
     void* d_k_cache = nullptr;
@@ -413,6 +414,8 @@ struct HybridDenseEngine::Impl {
   std::vector<uint8_t> h_token_embd;
 
   float* d_output_norm = nullptr;
+  float* d_rope_freqs = nullptr;
+  int rope_freqs_len = 0;
   uint32_t head_type = 0;
   size_t head_rb = 0;
   bool head_is_sp = false;
@@ -687,7 +690,7 @@ struct HybridDenseEngine::Impl {
         est_chk(lw.ffn_gate.type);
         est_chk(lw.ffn_up.type);
         est_chk(lw.ffn_down.type);
-        if (ls.is_sliding) {
+        if (ls.is_sliding && ls.sliding_window > 0 && ls.sliding_window < cfg.max_context) {
           swa_kv_per_tok += static_cast<uint64_t>(ls.kv_dim()) * 2ull * (kv_int8 ? 1ull : 2ull) +
                             (kv_int8 ? static_cast<uint64_t>(ls.n_head_kv) * 2ull * 2ull : 0ull);
         }
@@ -748,6 +751,8 @@ struct HybridDenseEngine::Impl {
     };
 
     d_output_norm = upload_fp32_vec(rw.output_norm);
+    d_rope_freqs = upload_fp32_vec(rw.rope_freqs);
+    rope_freqs_len = static_cast<int>(rw.rope_freqs.size());
     head_type = rw.output_head.type;
     head_rb = rw.output_head.row_bytes();
     head_scale2 = rw.output_head.scale2;
@@ -848,11 +853,12 @@ struct HybridDenseEngine::Impl {
       rt.wo_scale2 = lw.wo.scale2;
       rt.d_wo = upload_fitq_sp_matrix(rt.wo_type, lw.wo.ptr(), spec.n_embd, rt.rb_wo_in, ls.q_dim(), rt.wo_is_sp);
 
-      // Allocate `sliding_window + kPrefillChunkSize` slots in SWA ring so multi-chunk prefill (`chunk <= 512`)
-      // never aliases live in-window history AND multi-turn prefix reuse supports up to 512-token rewinds!
-      rt.swa_ring_cap = ls.is_sliding ? (ls.sliding_window + max_batch) : 0;
-      rt.kv_cap_tokens = ls.is_sliding ? (rt.swa_ring_cap + kMaxSpecWindow + 8)
-                                       : (cfg.max_context + kMaxSpecWindow + 8);
+      // Allocate `sliding_window + max_batch` slots in SWA ring only when `sliding_window < cfg.max_context`;
+      // when `sliding_window >= cfg.max_context`, a linear `cfg.max_context` buffer is strictly smaller and exact.
+      rt.use_swa_ring = ls.is_sliding && (ls.sliding_window > 0) && (ls.sliding_window < cfg.max_context);
+      rt.swa_ring_cap = rt.use_swa_ring ? (ls.sliding_window + max_batch) : 0;
+      rt.kv_cap_tokens = rt.use_swa_ring ? (rt.swa_ring_cap + kMaxSpecWindow + 8)
+                                         : (cfg.max_context + kMaxSpecWindow + 8);
       if (kv_int8) {
         const size_t kv_bytes = static_cast<size_t>(rt.kv_cap_tokens) * ls.kv_dim() * sizeof(int8_t);
         const size_t sc_bytes = static_cast<size_t>(rt.kv_cap_tokens) * ls.n_head_kv * sizeof(__half);
@@ -1302,7 +1308,7 @@ struct HybridDenseEngine::Impl {
         h_kvd[static_cast<size_t>(l)].kv_dim = spec.layers[l].kv_dim();
         h_kvd[static_cast<size_t>(l)].n_head_kv = spec.layers[l].n_head_kv;
         h_kvd[static_cast<size_t>(l)].swa_ring_cap = layers[l].swa_ring_cap;
-        h_kvd[static_cast<size_t>(l)].is_sliding = spec.layers[l].is_sliding ? 1 : 0;
+        h_kvd[static_cast<size_t>(l)].is_sliding = layers[l].use_swa_ring ? 1 : 0;
       }
       AXD_CU_CK(cudaMalloc(&d_kv_commit_descs, h_kvd.size() * sizeof(LayerKvCommitDesc)));
       AXD_CU_CK(cudaMemcpy(d_kv_commit_descs, h_kvd.data(),
@@ -1364,7 +1370,8 @@ struct HybridDenseEngine::Impl {
                 (spare_vram > max_batch_delta_vram + (128ull << 20))
                     ? (spare_vram - max_batch_delta_vram - (128ull << 20))
                     : 0ull;
-            avail_for_scratch = std::max(avail_for_scratch, unified_spare);
+            // Strictly respect the planner's unified-memory budget (which accounts for host_embd + OS headroom + page cache).
+            avail_for_scratch = unified_spare;
           } else if (plan.hw.is_wddm) {
             const uint64_t plan_spare_after_mb =
                 (spare_vram > max_batch_delta_vram) ? (spare_vram - max_batch_delta_vram) : 0ull;
@@ -1491,7 +1498,7 @@ struct HybridDenseEngine::Impl {
       rt.numa_allocs.clear();
     }
     layers.clear();
-    cf(d_output_norm); cf(d_output_head);
+    cf(d_output_norm); cf(d_rope_freqs); rope_freqs_len = 0; cf(d_output_head);
     for (int i = 0; i < 2; ++i) {
       cf(d_dma_pingpong[i]);
       cf(d_pf_cpu_pingpong[i]);
@@ -2135,8 +2142,9 @@ struct HybridDenseEngine::Impl {
         const float* v_prep_in = packed_qkvg ? (d_gate_buf + ls.q_dim() + ls.kv_dim()) : (ls.k_eq_v ? nullptr : d_v_raw);
         const int ld_qkv_in = packed_qkvg ? rt.qkvg_rows : 0;
 
-        const int32_t* d_layer_slots = ls.is_sliding ? eff_d_slots_swa : eff_d_slots_glob;
-        const int ring_or_cap = ls.is_sliding ? rt.swa_ring_cap : rt.kv_cap_tokens;
+        const bool use_swa = rt.use_swa_ring;
+        const int32_t* d_layer_slots = use_swa ? eff_d_slots_swa : eff_d_slots_glob;
+        const int ring_or_cap = use_swa ? rt.swa_ring_cap : rt.kv_cap_tokens;
         const int prep_items = M * (ls.n_head + ls.n_head_kv);
         const int prep_grid = std::min(1024, (prep_items + 7) / 8);
         const float rope_p0 = (ls.rope_scaling_type == model::RopeScalingType::Yarn)
@@ -2153,21 +2161,22 @@ struct HybridDenseEngine::Impl {
               rt.d_bq, rt.d_bk, rt.d_bv, rt.d_q_norm, rt.d_k_norm,
               M, ls.n_head, ls.n_head_kv, ls.head_dim, ls.rope_dim,
               ls.rope_base, spec.rope_neox, ls.rope_proportional, spec.rms_eps, spec.norm_add_unit_offset,
-              ls.k_eq_v, ls.has_v_norm, ls.is_sliding, ring_or_cap,
+              ls.k_eq_v, ls.has_v_norm, use_swa, ring_or_cap,
               eff_d_positions, d_layer_slots, rt.d_k_cache, rt.d_v_cache, rt.d_k_scale, rt.d_v_scale,
               q_prep_in, ld_qkv_in, ld_qkv_in,
               ls.rope_llama3_factor, rope_p0, rope_p1, ls.rope_llama3_orig_ctx,
-              static_cast<int>(ls.rope_scaling_type), ls.rope_yarn_mscale);
+              static_cast<int>(ls.rope_scaling_type), ls.rope_yarn_mscale,
+              d_rope_freqs, rope_freqs_len);
           pt1(3);  // QKVPrep+KVWrite
 
           pt0();
           kern::gpu::launch_flash_attention<true>(
               compute_stream, d_q, rt.d_k_cache, rt.d_v_cache,
               M, prefix_before, ls.n_head, ls.n_head_kv, ls.head_dim,
-              ls.attn_scale, ls.attn_softcap, ls.is_sliding, ls.sliding_window, ring_or_cap,
+              ls.attn_scale, ls.attn_softcap, use_swa, ls.sliding_window, ring_or_cap,
               eff_d_positions, d_layer_slots, eff_d_tree_mask,
               d_attn_out, rt.d_k_scale, rt.d_v_scale, eff_d_prefix_ptr);
-          pt1(ls.is_sliding ? 4 : 5);  // FlashAttn SWA(4) vs Global(5)
+          pt1(use_swa ? 4 : 5);  // FlashAttn SWA(4) vs Global(5)
         } else {
           pt0();
           kern::gpu::launch_qkv_prep_and_cache_write<false>(
@@ -2176,21 +2185,22 @@ struct HybridDenseEngine::Impl {
               rt.d_bq, rt.d_bk, rt.d_bv, rt.d_q_norm, rt.d_k_norm,
               M, ls.n_head, ls.n_head_kv, ls.head_dim, ls.rope_dim,
               ls.rope_base, spec.rope_neox, ls.rope_proportional, spec.rms_eps, spec.norm_add_unit_offset,
-              ls.k_eq_v, ls.has_v_norm, ls.is_sliding, ring_or_cap,
+              ls.k_eq_v, ls.has_v_norm, use_swa, ring_or_cap,
               eff_d_positions, d_layer_slots, rt.d_k_cache, rt.d_v_cache,
               nullptr, nullptr, q_prep_in, ld_qkv_in, ld_qkv_in,
               ls.rope_llama3_factor, rope_p0, rope_p1, ls.rope_llama3_orig_ctx,
-              static_cast<int>(ls.rope_scaling_type), ls.rope_yarn_mscale);
+              static_cast<int>(ls.rope_scaling_type), ls.rope_yarn_mscale,
+              d_rope_freqs, rope_freqs_len);
           pt1(3);
 
           pt0();
           kern::gpu::launch_flash_attention<false>(
               compute_stream, d_q, rt.d_k_cache, rt.d_v_cache,
               M, prefix_before, ls.n_head, ls.n_head_kv, ls.head_dim,
-              ls.attn_scale, ls.attn_softcap, ls.is_sliding, ls.sliding_window, ring_or_cap,
+              ls.attn_scale, ls.attn_softcap, use_swa, ls.sliding_window, ring_or_cap,
               eff_d_positions, d_layer_slots, eff_d_tree_mask,
               d_attn_out, nullptr, nullptr, eff_d_prefix_ptr);
-          pt1(ls.is_sliding ? 4 : 5);
+          pt1(use_swa ? 4 : 5);
         }
 
         const bool wo_fq = is_trellis128_type(rt.wo_type);
@@ -2833,8 +2843,8 @@ bool HybridDenseEngine::can_reuse_kv_prefix(int prefix_len) const {
   }
   for (int l = 0; l < impl_->spec.n_layer; ++l) {
     const auto& ls = impl_->spec.layers[l];
-    if (!ls.is_sliding) continue;
     const auto& rt = impl_->layers[l];
+    if (!rt.use_swa_ring) continue;
     const int overwritten_end = std::max(0, impl_->max_seq_since_reset - rt.swa_ring_cap);
     const int oldest_needed = std::max(0, prefix_len - ls.sliding_window + 1);
     if (overwritten_end > oldest_needed) return false;
@@ -3028,7 +3038,7 @@ void HybridDenseEngine::evaluate_tree(const TreeWindow& tree,
 
   int swa_ring = std::max(1024, kPrefillChunkSize);
   for (size_t l = 0; l < impl_->spec.layers.size(); ++l) {
-    if (impl_->spec.layers[l].is_sliding && impl_->layers[l].swa_ring_cap > 0) {
+    if (impl_->layers[l].use_swa_ring && impl_->layers[l].swa_ring_cap > 0) {
       swa_ring = impl_->layers[l].swa_ring_cap;
       break;
     }

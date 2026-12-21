@@ -401,9 +401,10 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
     // Naive baseline is always FP16 full-context (2 B * K + V on all layers).
     kv_naive += static_cast<uint64_t>(ctx) * 2ull * ls.kv_dim() * 2ull;
 
-    // HybridDenseEngine allocates `sliding_window + 512 + spec_pad` for SWA layers and `ctx + spec_pad` for Global layers,
-    // with separate K and V buffers (even when k_eq_v is true, until single-buffer unified KV is implemented).
-    const int eff_tokens = ls.is_sliding
+    // HybridDenseEngine allocates `sliding_window + 512 + spec_pad` for active SWA rings (`sliding_window < ctx`)
+    // and `ctx + spec_pad` for Global layers or when `sliding_window >= ctx`.
+    const bool eff_swa_ring = ls.is_sliding && (ls.sliding_window > 0) && (ls.sliding_window < ctx);
+    const int eff_tokens = eff_swa_ring
                                ? (ls.sliding_window + 512 + spec_pad)
                                : (ctx + spec_pad);
     kv_opt += static_cast<uint64_t>(std::ceil(static_cast<double>(eff_tokens) * 2.0 * ls.kv_dim() * elem_bytes));
@@ -416,14 +417,30 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   for (uint64_t fb : m.layer_ffn_bytes) max_l_ffn = std::max(max_l_ffn, fb);
   const uint64_t base_ws = 264ull * 1024 * 1024 + opts.vision_vram_bytes;
   p.drafter_vram_bytes = (opts.spec_window_m > 1) ? opts.drafter_vram_bytes : 0;
+  // HybridDenseEngine always keeps a host copy of token_embd for O(1) lookup (even when tied with lm_head).
+  const uint64_t host_embd_alloc =
+      (m.bytes_embd > 0) ? m.bytes_embd : (m.tied_lm_head ? m.bytes_head : 0ull);
+  p.host_embd_ple_bytes = (hw.is_unified ? host_embd_alloc : m.bytes_embd) + m.bytes_ple_ram;
+  // On unified memory (DGX Spark GB10), host-resident embeddings/PLE share the exact same physical LPDDR5X RAM pool!
+  const uint64_t unified_host_resident = hw.is_unified ? p.host_embd_ple_bytes : 0ull;
   const uint64_t all_vram_needed = p.kv_cache_vram_bytes + base_ws + p.drafter_vram_bytes +
+                                   unified_host_resident +
                                    m.bytes_head + m.bytes_norms + m.bytes_attn_total + m.bytes_ffn_total;
   const bool fits_all_vram = (all_vram_needed <= p.usable_vram_budget);
 
-  // Reserve exact 2-layer prefill CPU-stream + decode DMA ping-pong buffers when model spills to host RAM:
-  p.dma_pingpong_vram_bytes = (!fits_all_vram) ? (max_l_ffn * 2 + 16ull * 1024 * 1024) : 0ull;
+  // Reserve exact 2-layer prefill CPU-stream + decode DMA ping-pong buffers when discrete-VRAM model spills to host RAM:
+  p.dma_pingpong_vram_bytes = (!fits_all_vram && !hw.is_unified) ? (max_l_ffn * 2 + 16ull * 1024 * 1024) : 0ull;
   p.workspace_vram_bytes = base_ws + p.dma_pingpong_vram_bytes;
-  p.host_embd_ple_bytes = m.bytes_embd + m.bytes_ple_ram;
+
+  if (hw.is_unified) {
+    const uint64_t min_unified_need = p.kv_cache_vram_bytes + base_ws + unified_host_resident +
+                                      m.bytes_head + m.bytes_norms + m.bytes_attn_total + m.bytes_ffn_total;
+    if (min_unified_need > p.usable_vram_budget) {
+      vx::fail("dense_planner: unified-memory footprint ({:.2f} GiB = weights + host_embd + KV + workspace) exceeds usable unified RAM ({:.2f} GiB); host DMA/CPU offload cannot free physical RAM on unified-memory GPUs — use a smaller quantization, lower --ctx, or --kv-q8",
+               min_unified_need / 1073741824.0,
+               p.usable_vram_budget / 1073741824.0);
+    }
+  }
 
   uint64_t rem_vram = p.usable_vram_budget;
   auto consume_vram = [&](uint64_t need) -> bool {
@@ -434,13 +451,22 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
     return false;
   };
 
-  if (!consume_vram(p.kv_cache_vram_bytes + p.workspace_vram_bytes)) {
-    vx::fail("dense_planner: KV cache + workspace ({:.2f} GiB) exceeds usable VRAM ({:.2f} GiB)",
-             (p.kv_cache_vram_bytes + p.workspace_vram_bytes) / 1073741824.0,
+  if (!consume_vram(p.kv_cache_vram_bytes + p.workspace_vram_bytes + unified_host_resident)) {
+    vx::fail("dense_planner: KV cache + workspace{} ({:.2f} GiB) exceeds usable {} ({:.2f} GiB)",
+             hw.is_unified ? " + host_embd" : "",
+             (p.kv_cache_vram_bytes + p.workspace_vram_bytes + unified_host_resident) / 1073741824.0,
+             hw.is_unified ? "unified RAM" : "VRAM",
              p.usable_vram_budget / 1073741824.0);
   }
-  if (p.drafter_vram_bytes > 0 && !consume_vram(p.drafter_vram_bytes)) {
-    p.drafter_vram_bytes = 0;
+  if (p.drafter_vram_bytes > 0) {
+    const uint64_t need_for_model = hw.is_unified
+                                        ? (m.bytes_head + m.bytes_norms + m.bytes_attn_total + m.bytes_ffn_total)
+                                        : 0ull;
+    if (rem_vram >= p.drafter_vram_bytes + need_for_model) {
+      rem_vram -= p.drafter_vram_bytes;
+    } else {
+      p.drafter_vram_bytes = 0;
+    }
   }
 
   // Pin Head + Norms + All Attention layers in VRAM (HybridDenseEngine requires all attention + head in VRAM).
@@ -683,8 +709,15 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   }
 
   p.total_vram_used_bytes = p.kv_cache_vram_bytes + p.workspace_vram_bytes + p.drafter_vram_bytes +
+                            unified_host_resident +
                             p.pinned_head_vram_bytes + p.pinned_attn_vram_bytes +
                             p.static_ffn_vram_bytes + p.vram_cpu_gate_router_bytes;
+  if (hw.is_unified && (p.host_pinned_dma_bytes > 0 || p.host_avx2_ram_bytes > 0 || p.attn_layers_in_vram < m.n_layer)) {
+    const uint64_t total_req = p.total_vram_used_bytes + p.host_pinned_dma_bytes + p.host_avx2_ram_bytes;
+    vx::fail("dense_planner: unified-memory footprint ({:.2f} GiB) exceeds usable unified RAM ({:.2f} GiB); offload to host RAM is disabled on unified-memory GPUs",
+             total_req / 1073741824.0,
+             p.usable_vram_budget / 1073741824.0);
+  }
 
   if (total_blocks_all > 0) {
     p.ffn_vram_ratio = static_cast<double>(vram_blks_sum) / total_blocks_all;
@@ -817,7 +850,9 @@ std::string format_split_plan(const model::DenseModelSpec& m, const SplitPlan& p
   out += std::format("   - Dual-NUMA INT8-AVX2    : {:6.2f} GiB  ({:5.1f}% of FFN -> Active read {:.2f} GiB/step!)\n",
                      gib(p.host_avx2_ram_bytes), p.ffn_cpu_ratio * 100.0, gib(p.host_avx2_active_bytes));
   if (p.host_embd_ple_bytes > 0) {
-    out += std::format("   - Host TokenEmbd / PLE   : {:6.2f} GiB  (O(1) row gather)\n", gib(p.host_embd_ple_bytes));
+    out += std::format("   - Host TokenEmbd / PLE   : {:6.2f} GiB  ({})\n",
+                       gib(p.host_embd_ple_bytes),
+                       p.hw.is_unified ? "O(1) row gather; counted in Unified RAM above" : "O(1) row gather");
   }
   out += std::format("--------------------------------------------------------------------------------\n");
   out += std::format(" Roofline Timing & Throughput Projection:\n");

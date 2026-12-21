@@ -38,6 +38,7 @@ struct VocabConfig {
   int32_t unk_id = 3;
   bool add_bos = true;
   bool add_space_prefix = false;  // Gemma SPM does not prepend leading space by default; Llama 1/2 does
+  std::string chat_template;      // Optional GGUF `tokenizer.chat_template` Jinja string
 };
 
 VocabConfig load_vocab_from_gguf(const vx::gguf::ModelFiles& mf);

@@ -259,6 +259,9 @@ VocabConfig load_vocab_from_gguf(const vx::gguf::ModelFiles& mf) {
     if (const auto* av = mf.kv("general.architecture")) arch = av->as_string();
     cfg.add_space_prefix = (cfg.model == "llama" && arch.find("gemma") == std::string::npos);
   }
+  if (const auto* v = mf.kv("tokenizer.chat_template"); v && v->type == vx::gguf::ValueType::STRING) {
+    cfg.chat_template = v->as_string();
+  }
   return cfg;
 }
 

@@ -146,6 +146,7 @@ struct DenseModelSpec {
   float output_multiplier = 1.0f;  // 0.196116135f on Muse Glimmer (applied before final_logit_softcap = 20.0f)
   float final_logit_softcap = 0.0f;
   bool tied_lm_head = false;
+  bool has_rope_freqs = false;     // True when standard GGUF supplies `rope_freqs.weight` frequency divisors
   int ple_dim = 0;
 
   uint32_t embd_type = static_cast<uint32_t>(vx::GgmlType::F16);
@@ -185,6 +186,7 @@ struct BoundDenseModel {
   const vx::gguf::TensorInfo* output_norm = nullptr;
   const vx::gguf::TensorInfo* output_head = nullptr;
   const vx::gguf::TensorInfo* ple_table = nullptr;
+  const vx::gguf::TensorInfo* rope_freqs = nullptr;  // Optional standard GGUF `rope_freqs.weight` (Llama 3.1/3.2/3.3)
   std::vector<LayerTensors> layers;
   std::vector<std::string> notes;
 };
@@ -198,6 +200,6 @@ DenseModelSpec make_preset_spec(std::string_view preset_name,
                                 uint32_t attn_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T4),
                                 uint32_t local_ffn_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T3P5),
                                 uint32_t head_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T4),
-                                uint32_t global_ffn_type = 0);
+                                uint32_t global_ffn_type = LayerSpec::kTypeInherit);
 
 }  // namespace axd::model

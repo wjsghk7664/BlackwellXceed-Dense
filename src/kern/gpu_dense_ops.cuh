@@ -208,7 +208,9 @@ static __global__ void __launch_bounds__(256) k_qkv_prep_and_cache_write(
     float rope_llama3_high_freq = 4.0f,
     int rope_llama3_orig_ctx = 8192,
     int rope_scaling_type = 0,
-    float rope_yarn_mscale = 1.0f) {
+    float rope_yarn_mscale = 1.0f,
+    const float* __restrict__ rope_freqs = nullptr,
+    int rope_freqs_len = 0) {
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -245,12 +247,21 @@ static __global__ void __launch_bounds__(256) k_qkv_prep_and_cache_write(
       const float rope_denom = static_cast<float>(max(1, rope_proportional ? head_dim : rope_dim));
       const int neox_stride = rope_proportional ? (head_dim >> 1) : half_rope;
       const float neg_log2_base = (half_rope > 0 && rope_base > 0.0f) ? (-log2f(rope_base) / rope_denom) : 0.0f;
-      const float ms = (rope_scaling_type == 3) ? rope_yarn_mscale : 1.0f;
+      const float ms = (!(rope_freqs != nullptr && rope_freqs_len > 0) && rope_scaling_type == 3) ? rope_yarn_mscale : 1.0f;
       for (int pair = lane; pair < half_rope; pair += 32) {
-        const float freq = apply_rope_scaling(
-            exp2f(static_cast<float>(2 * pair) * neg_log2_base),
-            pair, half_rope, rope_denom, rope_base,
-            rope_scaling_type, rope_llama3_factor, rope_llama3_low_freq, rope_llama3_high_freq, rope_llama3_orig_ctx);
+        const float base_inv_freq = exp2f(static_cast<float>(2 * pair) * neg_log2_base);
+        float freq = base_inv_freq;
+        if (rope_freqs != nullptr && rope_freqs_len > 0) {
+          if (pair < rope_freqs_len) {
+            const float rf = rope_freqs[pair];
+            if (rf > 0.0f) freq = base_inv_freq / rf;
+          }
+        } else {
+          freq = apply_rope_scaling(
+              base_inv_freq,
+              pair, half_rope, rope_denom, rope_base,
+              rope_scaling_type, rope_llama3_factor, rope_llama3_low_freq, rope_llama3_high_freq, rope_llama3_orig_ctx);
+        }
         const float ang = static_cast<float>(pos) * freq;
         float s, c;
         __sincosf(ang, &s, &c);
@@ -328,12 +339,21 @@ static __global__ void __launch_bounds__(256) k_qkv_prep_and_cache_write(
       const float rope_denom = static_cast<float>(max(1, rope_proportional ? head_dim : rope_dim));
       const int neox_stride = rope_proportional ? (head_dim >> 1) : half_rope;
       const float neg_log2_base = (half_rope > 0 && rope_base > 0.0f) ? (-log2f(rope_base) / rope_denom) : 0.0f;
-      const float ms = (rope_scaling_type == 3) ? rope_yarn_mscale : 1.0f;
+      const float ms = (!(rope_freqs != nullptr && rope_freqs_len > 0) && rope_scaling_type == 3) ? rope_yarn_mscale : 1.0f;
       for (int pair = lane; pair < half_rope; pair += 32) {
-        const float freq = apply_rope_scaling(
-            exp2f(static_cast<float>(2 * pair) * neg_log2_base),
-            pair, half_rope, rope_denom, rope_base,
-            rope_scaling_type, rope_llama3_factor, rope_llama3_low_freq, rope_llama3_high_freq, rope_llama3_orig_ctx);
+        const float base_inv_freq = exp2f(static_cast<float>(2 * pair) * neg_log2_base);
+        float freq = base_inv_freq;
+        if (rope_freqs != nullptr && rope_freqs_len > 0) {
+          if (pair < rope_freqs_len) {
+            const float rf = rope_freqs[pair];
+            if (rf > 0.0f) freq = base_inv_freq / rf;
+          }
+        } else {
+          freq = apply_rope_scaling(
+              base_inv_freq,
+              pair, half_rope, rope_denom, rope_base,
+              rope_scaling_type, rope_llama3_factor, rope_llama3_low_freq, rope_llama3_high_freq, rope_llama3_orig_ctx);
+        }
         const float ang = static_cast<float>(pos) * freq;
         float s, c;
         __sincosf(ang, &s, &c);
@@ -396,7 +416,9 @@ static __global__ void __launch_bounds__(256) k_qkv_prep_d128_fast(
     int rope_llama3_orig_ctx = 8192,
     int rope_scaling_type = 0,
     float rope_base = 10000.0f,
-    float rope_yarn_mscale = 1.0f) {
+    float rope_yarn_mscale = 1.0f,
+    const float* __restrict__ rope_freqs = nullptr,
+    int rope_freqs_len = 0) {
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -404,20 +426,25 @@ static __global__ void __launch_bounds__(256) k_qkv_prep_d128_fast(
   const int work_items = M * total_heads;
   const size_t q_stride_in = (ld_q_in > 0) ? static_cast<size_t>(ld_q_in) : static_cast<size_t>(n_head) * 128;
   const size_t kv_stride_in = (ld_kv_in > 0) ? static_cast<size_t>(ld_kv_in) : static_cast<size_t>(n_head_kv) * 128;
-  const float ms = (rope_scaling_type == 3) ? rope_yarn_mscale : 1.0f;
+  const float ms = (!(rope_freqs != nullptr && rope_freqs_len > 0) && rope_scaling_type == 3) ? rope_yarn_mscale : 1.0f;
 
-  const float f0 = (rope_dim > 0)
-      ? apply_rope_scaling(
-            exp2f(static_cast<float>(2 * lane) * neg_log2_base_over_denom),
-            lane, 64, 128.0f, rope_base,
-            rope_scaling_type, rope_llama3_factor, rope_llama3_low_freq, rope_llama3_high_freq, rope_llama3_orig_ctx)
-      : 0.0f;
-  const float f1 = (rope_dim > 0)
-      ? apply_rope_scaling(
-            exp2f(static_cast<float>(2 * (lane + 32)) * neg_log2_base_over_denom),
-            lane + 32, 64, 128.0f, rope_base,
-            rope_scaling_type, rope_llama3_factor, rope_llama3_low_freq, rope_llama3_high_freq, rope_llama3_orig_ctx)
-      : 0.0f;
+  float f0 = 0.0f;
+  float f1 = 0.0f;
+  if (rope_dim > 0) {
+    const float b0 = exp2f(static_cast<float>(2 * lane) * neg_log2_base_over_denom);
+    const float b1 = exp2f(static_cast<float>(2 * (lane + 32)) * neg_log2_base_over_denom);
+    if (rope_freqs != nullptr && rope_freqs_len > 0) {
+      f0 = (lane < rope_freqs_len && rope_freqs[lane] > 0.0f) ? (b0 / rope_freqs[lane]) : b0;
+      f1 = ((lane + 32) < rope_freqs_len && rope_freqs[lane + 32] > 0.0f) ? (b1 / rope_freqs[lane + 32]) : b1;
+    } else {
+      f0 = apply_rope_scaling(
+          b0, lane, 64, 128.0f, rope_base,
+          rope_scaling_type, rope_llama3_factor, rope_llama3_low_freq, rope_llama3_high_freq, rope_llama3_orig_ctx);
+      f1 = apply_rope_scaling(
+          b1, lane + 32, 64, 128.0f, rope_base,
+          rope_scaling_type, rope_llama3_factor, rope_llama3_low_freq, rope_llama3_high_freq, rope_llama3_orig_ctx);
+    }
+  }
 
   for (int item = static_cast<int>(blockIdx.x) * 8 + warp; item < work_items; item += static_cast<int>(gridDim.x) * 8) {
     const int m = item / total_heads;
@@ -534,7 +561,8 @@ inline void launch_qkv_prep_and_cache_write(
     const float* q_in_override = nullptr, int ld_q_in = 0, int ld_kv_in = 0,
     float rope_llama3_factor = 1.0f, float rope_llama3_low_freq = 1.0f,
     float rope_llama3_high_freq = 4.0f, int rope_llama3_orig_ctx = 8192,
-    int rope_scaling_type = 0, float rope_yarn_mscale = 1.0f) {
+    int rope_scaling_type = 0, float rope_yarn_mscale = 1.0f,
+    const float* rope_freqs = nullptr, int rope_freqs_len = 0) {
   if (head_dim == 128 && (rope_dim == 0 || rope_dim == 128) && rope_neox && !rope_proportional &&
       !bq && !bk && !bv && !k_eq_v && !has_v_norm && v_raw != nullptr) {
     const float neg_log2 = (rope_dim > 0 && rope_base > 0.0f) ? (-std::log2(rope_base) / 128.0f) : 0.0f;
@@ -543,7 +571,7 @@ inline void launch_qkv_prep_and_cache_write(
         neg_log2, rms_eps, norm_add_unit, is_sliding, kv_cap_tokens,
         positions, kv_slots, k_cache_raw, v_cache_raw, k_scale_cache, v_scale_cache,
         ld_q_in, ld_kv_in, rope_llama3_factor, rope_llama3_low_freq, rope_llama3_high_freq, rope_llama3_orig_ctx,
-        rope_scaling_type, rope_base, rope_yarn_mscale);
+        rope_scaling_type, rope_base, rope_yarn_mscale, rope_freqs, rope_freqs_len);
     return;
   }
   k_qkv_prep_and_cache_write<KV_INT8><<<prep_grid, 256, 0, stream>>>(
@@ -553,7 +581,7 @@ inline void launch_qkv_prep_and_cache_write(
       k_eq_v, has_v_norm, is_sliding, kv_cap_tokens,
       positions, kv_slots, k_cache_raw, v_cache_raw, k_scale_cache, v_scale_cache,
       rope_llama3_factor, rope_llama3_low_freq, rope_llama3_high_freq, rope_llama3_orig_ctx,
-      rope_scaling_type, rope_yarn_mscale);
+      rope_scaling_type, rope_yarn_mscale, rope_freqs, rope_freqs_len);
 }
 
 // Fast Specialized `head_dim == 128` Zero-Pre-Barrier Online-Softmax Multi-Warp FlashDecoding (`4.1 KiB` SMEM,
