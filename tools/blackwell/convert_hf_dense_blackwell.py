@@ -183,7 +183,8 @@ def dequant_modelopt_nvfp4_to_f32(w_raw: bytes, sc_raw: bytes, scale2: float, nr
 
 
 def quantize_raw_to_ggml_nvfp4_chunked(
-    raw: bytes, dtype: str, nrows: int, ncols: int, strip_rows: int = 1024, max_workers: int = 8
+    raw: bytes, dtype: str, nrows: int, ncols: int, strip_rows: int = 1024, max_workers: int = 8,
+    col_scale=None,
 ) -> tuple[bytes, float]:
     """Low-RAM multi-threaded strip-chunked NVFP4 quantizer (identical math to ModelOpt NVFP4)."""
     assert ncols % 64 == 0
@@ -196,6 +197,8 @@ def quantize_raw_to_ggml_nvfp4_chunked(
     def _strip_amax(seg):
         r0, rn = seg
         arr = raw_strip_to_f32(mv[r0 * row_raw_b : (r0 + rn) * row_raw_b], dtype, rn, ncols)
+        if col_scale is not None:
+            arr = arr * col_scale[None, :]
         if not np.all(np.isfinite(arr)):
             arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
         return float(np.max(np.abs(arr)))
@@ -216,6 +219,8 @@ def quantize_raw_to_ggml_nvfp4_chunked(
     def _encode_strip(seg):
         r0, rn = seg
         arr = raw_strip_to_f32(mv[r0 * row_raw_b : (r0 + rn) * row_raw_b], dtype, rn, ncols)
+        if col_scale is not None:
+            arr = arr * col_scale[None, :]
         if not np.all(np.isfinite(arr)):
             arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
         blks16 = arr.reshape(rn, ncols // 16, 16)
@@ -502,6 +507,55 @@ def main():
         add_weight_2d(lp + "mlp.up_proj.weight", f"blk.{l}.ffn_up.weight", cur_ffn_t)
         add_weight_2d(lp + "mlp.down_proj.weight", f"blk.{l}.ffn_down.weight", cur_ffn_t)
 
+    # Exact Constant-RMS Norm Absorption for Llama/Qwen/Mistral BF16/F16 layers (skips pre-quantized ModelOpt NVFP4!)
+    if not centered_layer_norm and arch in ("llama", "mistral", "qwen2", "qwen3", "phi3", "exaone"):
+        by_gguf = {p["gguf_name"]: p for p in plan}
+        folded, max_ratio_seen = 0, 1.0
+        tmp_norm_fc = {}
+        try:
+            for p in plan:
+                gn = p["gguf_name"]
+                if not (gn.startswith("blk.") and (gn.endswith(".attn_norm.weight") or gn.endswith(".ffn_norm.weight"))):
+                    continue
+                if p.get("kind") != "norm":
+                    continue
+                l_idx = gn.split(".")[1]
+                consumers = (
+                    [f"blk.{l_idx}.attn_q.weight", f"blk.{l_idx}.attn_k.weight", f"blk.{l_idx}.attn_v.weight", f"blk.{l_idx}.attn_gate.weight"]
+                    if gn.endswith(".attn_norm.weight") else
+                    [f"blk.{l_idx}.ffn_gate.weight", f"blk.{l_idx}.ffn_up.weight"]
+                )
+                present = [by_gguf[c] for c in consumers if c in by_gguf]
+                if not present or any(c.get("src_is_nvfp4", False) for c in present):
+                    continue
+                raw_n, dt_n, _ = read_raw(tensors, p["hf_name"], tmp_norm_fc)
+                w_f32 = raw_strip_to_f32(raw_n, dt_n, 1, p["n_elems"]).reshape(-1)
+                alpha = float(np.sqrt(np.mean(w_f32.astype(np.float64) ** 2)))
+                if not (alpha > 1e-8 and np.isfinite(alpha)):
+                    continue
+                ratio = float(np.max(np.abs(w_f32))) / alpha
+                if arch != "llama" and ratio <= 2.0:
+                    continue
+                ncols_n = int(w_f32.shape[0])
+                if any(int(c["ncols"]) != ncols_n for c in present):
+                    continue
+                max_ratio_seen = max(max_ratio_seen, ratio)
+                col_scale = (w_f32 / alpha).astype(np.float32)
+                p["kind"] = "synth"
+                p["raw_bytes"] = np.full(ncols_n, alpha, dtype=np.float32).tobytes()
+                for c in present:
+                    c["fold_col_scale"] = col_scale
+                folded += 1
+        finally:
+            for f in tmp_norm_fc.values():
+                f.close()
+        if folded > 0:
+            print(
+                f"[RMSNorm Fold] Absorbed {folded} pre-norm vectors into Q/K/V & Gate/Up "
+                f"(constant-RMS alpha preserved; peak |w|/rms={max_ratio_seen:.2f}x -> 1.00x)",
+                flush=True,
+            )
+
     cur_off = 0
     for p in plan:
         cur_off = align_up(cur_off, 32)
@@ -584,7 +638,9 @@ def main():
                             nvfp4_copied += 1
                         else:
                             raw, dtype, _ = read_raw(tensors, p["hf_name"], file_cache)
-                            data, s2 = quantize_raw_to_ggml_nvfp4_chunked(raw, dtype, nrows, ncols)
+                            data, s2 = quantize_raw_to_ggml_nvfp4_chunked(
+                                raw, dtype, nrows, ncols, col_scale=p.get("fold_col_scale")
+                            )
                             p["resolved_scale2"] = s2
                             nvfp4_quantized += 1
                     else:
@@ -596,7 +652,13 @@ def main():
                             data, sqnr = encode_raw_or_f32_to_vtq(enc_lib, args.device, p["dst_type"], p["blk_bytes"], arr, "F32", nrows * ncols)
                         else:
                             raw, dtype, _ = read_raw(tensors, p["hf_name"], file_cache)
-                            data, sqnr = encode_raw_or_f32_to_vtq(enc_lib, args.device, p["dst_type"], p["blk_bytes"], raw, dtype, nrows * ncols)
+                            fold_scale = p.get("fold_col_scale")
+                            if fold_scale is not None:
+                                arr = raw_strip_to_f32(raw, dtype, nrows, ncols)
+                                arr = np.ascontiguousarray(arr * fold_scale[None, :], dtype=np.float32)
+                                data, sqnr = encode_raw_or_f32_to_vtq(enc_lib, args.device, p["dst_type"], p["blk_bytes"], arr, "F32", nrows * ncols)
+                            else:
+                                data, sqnr = encode_raw_or_f32_to_vtq(enc_lib, args.device, p["dst_type"], p["blk_bytes"], raw, dtype, nrows * ncols)
                         vtq_sqnr_sum += sqnr
                         vtq_count += 1
                 else:
