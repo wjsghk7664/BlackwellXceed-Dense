@@ -166,6 +166,7 @@ bool env_flag_on(const char* bxd_name, const char* vxd_name) {
 struct alignas(16) DecodeStepMeta {
   int32_t prefix_before;
   int32_t pad[3];
+  int32_t tokens[kMaxSpecWindow];
   int32_t positions[kMaxSpecWindow];
   int32_t slots_swa[kMaxSpecWindow];
   int32_t slots_glob[kMaxSpecWindow];
@@ -408,11 +409,14 @@ struct HybridDenseEngine::Impl {
   int seq_len = 0;
   int max_seq_since_reset = 0;
 
-  // Host embedding lookup copy (`[n_vocab, n_embd]`)
+  // Host embedding lookup copy (`[n_vocab, n_embd]`) + optional Unified-Memory zero-copy / Full-VRAM device view
   uint32_t embd_type = 0;
   size_t embd_rb = 0;
   float embd_scale2 = 1.0f;
   std::vector<uint8_t> h_token_embd;
+  uint8_t* d_token_embd_table = nullptr;
+  bool token_embd_host_registered = false;
+  bool token_embd_device_alloc = false;
 
   float* d_output_norm = nullptr;
   float* d_rope_freqs = nullptr;
@@ -432,6 +436,7 @@ struct HybridDenseEngine::Impl {
   bool any_ggml_std_weights = false;
   bool any_iq_weights = false;
   bool can_skip_f32_nvfp4 = false;
+  bool l2_adaptive_pf_chunk = false;
   uint64_t max_batch_delta_vram = 0;
 
   // Streams & Events for 3-Way Hardware Overlap
@@ -495,6 +500,7 @@ struct HybridDenseEngine::Impl {
   float* h_top20_val_pin = nullptr;
   int32_t* h_top20_idx_pin = nullptr;
   int32_t* d_positions = nullptr;
+  int32_t* d_prefill_tokens = nullptr;
   int32_t* d_slots_swa = nullptr;
   int32_t* d_slots_glob = nullptr;
   uint32_t* d_tree_mask = nullptr;
@@ -670,7 +676,14 @@ struct HybridDenseEngine::Impl {
                                    ? (plan.usable_vram_budget - plan.total_vram_used_bytes)
                                    : 0ull;
     const uint64_t spare_vram = (raw_spare > extra_reserved) ? (raw_spare - extra_reserved) : 0ull;
-    const int promo_cap = (env_max_batch_cap > 0) ? env_max_batch_cap : 4096;
+    int l2_cache_bytes = 0;
+    (void)cudaDeviceGetAttribute(&l2_cache_bytes, cudaDevAttrL2CacheSize, cfg.device);
+    // On Unified-Memory Blackwell with <= 36 MiB L2 (e.g. DGX Spark GB10 24 MiB L2, 226 GB/s LPDDR5X),
+    // allocate `max_batch = 2048` (saving ~650 MiB vs 4096) and dynamically step at `1024` for `seq_len < 24K`
+    // (L2-hot activations: +3.3% at 4K/16K!) and `2048` for `seq_len >= 24K` (halves 32K..64K+ global KV sweeps!).
+    const bool is_small_l2_unified = (plan.hw.is_unified && l2_cache_bytes > 0 && l2_cache_bytes <= (36 << 20));
+    const int auto_mb_cap = is_small_l2_unified ? 2048 : 4096;
+    const int promo_cap = (env_max_batch_cap > 0) ? env_max_batch_cap : auto_mb_cap;
     if (promo_cap > kPrefillChunkSize &&
         plan.host_pinned_dma_bytes == 0 && plan.host_avx2_ram_bytes == 0 && spare_vram > (384ull << 20)) {
       int est_max_q = 0, est_max_kv = 0, est_max_ff = 0;
@@ -743,15 +756,38 @@ struct HybridDenseEngine::Impl {
         }
       }
     }
+    l2_adaptive_pf_chunk = (env_max_batch_cap == 0 && is_small_l2_unified && max_batch >= 2048);
     stats.max_batch = max_batch;
 
-    // Host token embedding table copy + GPU output norm & head
+    // Host token embedding table copy (+ Zero-Copy Mapped GPU View on Unified Memory!) + GPU output norm & head
     embd_type = rw.token_embd.type;
     embd_rb = rw.token_embd.row_bytes();
     embd_scale2 = rw.token_embd.scale2;
     const size_t embd_total = static_cast<size_t>(spec.n_vocab) * embd_rb;
-    h_token_embd.resize(embd_total);
+    h_token_embd.resize(embd_total + 64);
     std::memcpy(h_token_embd.data(), rw.token_embd.ptr(), embd_total);
+    std::memset(h_token_embd.data() + embd_total, 0, 64);
+    if (vx::quant::nvfp4::is_nvfp4(static_cast<int>(embd_type)) && (spec.n_embd % 64 == 0) && embd_total > 0) {
+      if (plan.hw.is_unified) {
+        if (cudaHostRegister(h_token_embd.data(), h_token_embd.size(), cudaHostRegisterMapped) == cudaSuccess) {
+          token_embd_host_registered = true;
+          if (cudaHostGetDevicePointer(&d_token_embd_table, h_token_embd.data(), 0) != cudaSuccess) {
+            (void)cudaGetLastError();
+            d_token_embd_table = nullptr;
+          }
+        } else {
+          (void)cudaGetLastError();
+        }
+      } else if (!plan.hw.is_wddm && spare_vram > max_batch_delta_vram + embd_total + (4ull << 30)) {
+        if (cudaMalloc(&d_token_embd_table, h_token_embd.size()) == cudaSuccess) {
+          token_embd_device_alloc = true;
+          AXD_CU_CK(cudaMemcpy(d_token_embd_table, h_token_embd.data(), h_token_embd.size(), cudaMemcpyHostToDevice));
+        } else {
+          (void)cudaGetLastError();
+          d_token_embd_table = nullptr;
+        }
+      }
+    }
 
     auto record_weight_type = [&](uint32_t t) {
       if (vx::quant::fitq::is_fitq(static_cast<int>(t))) any_fitq_weights = true;
@@ -1334,6 +1370,9 @@ struct HybridDenseEngine::Impl {
                            h_kvd.size() * sizeof(LayerKvCommitDesc), cudaMemcpyHostToDevice));
     }
     AXD_CU_CK(cudaMalloc(&d_positions, mb * sizeof(int32_t)));
+    if (d_token_embd_table != nullptr) {
+      AXD_CU_CK(cudaMalloc(&d_prefill_tokens, mb * sizeof(int32_t)));
+    }
     AXD_CU_CK(cudaMalloc(&d_slots_swa, mb * sizeof(int32_t)));
     AXD_CU_CK(cudaMalloc(&d_slots_glob, mb * sizeof(int32_t)));
     AXD_CU_CK(cudaMalloc(&d_tree_mask, static_cast<size_t>(kMaxSpecWindow) * sizeof(uint32_t)));
@@ -1567,7 +1606,17 @@ struct HybridDenseEngine::Impl {
     cf(d_top20_s1_val); cf(d_top20_s1_idx); cf(d_top20_val); cf(d_top20_idx);
     chf(h_top20_val_pin); chf(h_top20_idx_pin);
     cf(d_kv_commit_descs);
-    cf(d_positions); cf(d_slots_swa); cf(d_slots_glob); cf(d_tree_mask);
+    cf(d_positions); cf(d_prefill_tokens); cf(d_slots_swa); cf(d_slots_glob); cf(d_tree_mask);
+    if (token_embd_device_alloc) {
+      cf(d_token_embd_table);
+      token_embd_device_alloc = false;
+    } else {
+      if (token_embd_host_registered && !h_token_embd.empty()) {
+        (void)cudaHostUnregister(h_token_embd.data());
+      }
+      token_embd_host_registered = false;
+      d_token_embd_table = nullptr;
+    }
     cf(d_splitkv_out); cf(d_splitkv_ml); max_splitkv_slots = 0;
     cf(d_vision_block_id); h_vision_block_id.clear();
     cf(d_xq); cf(d_x_rot); cf(d_x_sum); cf(d_x_rot_f16); cf(d_w_full_f16);
@@ -1608,13 +1657,31 @@ struct HybridDenseEngine::Impl {
     cleanup();
   }
 
+  bool can_gpu_gather_nvfp4_embd() const {
+    return d_token_embd_table != nullptr &&
+           vx::quant::nvfp4::is_nvfp4(static_cast<int>(embd_type)) &&
+           (spec.n_embd % 64 == 0);
+  }
+
   bool can_gpu_dequant_vtq_embd() const {
     return ((is_vtq_type(embd_type) && (spec.n_embd % 128 == 0)) ||
             (vx::quant::nvfp4::is_nvfp4(static_cast<int>(embd_type)) && (spec.n_embd % 64 == 0))) &&
            h_embd_raw_pin != nullptr && d_embd_raw_stage != nullptr;
   }
 
-  void stage_embeddings_h2d_only(const int32_t* tokens, int M, bool& out_gpu_vtq_deq) {
+  void stage_embeddings_h2d_only(const int32_t* tokens, int M, bool use_step_meta_tokens, bool& out_gpu_vtq_deq) {
+    if (can_gpu_gather_nvfp4_embd() && (use_step_meta_tokens || d_prefill_tokens != nullptr)) {
+      for (int m = 0; m < M; ++m) {
+        const int32_t tid = tokens[m];
+        if (tid < 0 || tid >= spec.n_vocab) vx::fail("HybridDenseEngine: token_id {} out of range [0, {})", tid, spec.n_vocab);
+      }
+      if (!use_step_meta_tokens) {
+        AXD_CU_CK(cudaMemcpyAsync(d_prefill_tokens, tokens, static_cast<size_t>(M) * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, compute_stream));
+      }
+      out_gpu_vtq_deq = true;
+      return;
+    }
     if (embd_raw_pending && ev_embd_raw_copied) {
       host_spin_wait_event(ev_embd_raw_copied);
       embd_raw_pending = false;
@@ -1656,7 +1723,13 @@ struct HybridDenseEngine::Impl {
     }
   }
 
-  void run_embedding_gpu_ops(int M, bool gpu_vtq_deq) {
+  void run_embedding_gpu_ops(int M, bool gpu_vtq_deq, const int32_t* d_gather_toks = nullptr) {
+    if (gpu_vtq_deq && d_gather_toks != nullptr && can_gpu_gather_nvfp4_embd()) {
+      (void)kern::nvfp4_gpu::launch_gather_dequant_nvfp4_embd_f32(
+          compute_stream, d_token_embd_table, spec.n_vocab, d_gather_toks, M, spec.n_embd,
+          embd_scale2, spec.embd_scale, spec.has_embed_norm, spec.rms_eps, d_x);
+      return;
+    }
     if (gpu_vtq_deq) {
       if (vx::quant::nvfp4::is_nvfp4(static_cast<int>(embd_type))) {
         (void)kern::nvfp4_gpu::launch_dequant_nvfp4_rows_f32(
@@ -1717,7 +1790,7 @@ struct HybridDenseEngine::Impl {
     two_term_out = false;
     if (cfg.exact_fp32_fitq || !cfg.allow_imma || !is_sp) return false;
     if (!vx::quant::nvfp4::is_nvfp4(static_cast<int>(type))) return false;
-    if (M < 32 || (K & 127) != 0 || (N & 7) != 0) return false;
+    if (M <= 32 || (K & 127) != 0 || (N & 7) != 0) return false;
     if (d_w_full_f16 == nullptr || w_full_f16_bytes == 0) return false;
     if (!kern::gpu::device_supports_sm120a_fp4(compute_stream)) return false;
     const int mode = kern::gpu::bxd_w4a4_mode();
@@ -1940,14 +2013,16 @@ struct HybridDenseEngine::Impl {
                     bool want_top20 = false,
                     bool skip_lm_head = false,
                     std::span<const MultimodalEmbedSpan> chunk_mm_spans = {}) {
-    bool gpu_vtq_deq = false;
-    stage_embeddings_h2d_only(tokens, M, gpu_vtq_deq);
-
     const bool full_vram_decode = (!is_prefill_chunk) && (!has_offload_slices) &&
                                   chunk_mm_spans.empty() &&
                                   (M >= 1 && M <= kMaxSpecWindow) &&
                                   (h_step_meta_pin != nullptr && d_step_meta != nullptr);
+    bool gpu_vtq_deq = false;
+    stage_embeddings_h2d_only(tokens, M, full_vram_decode, gpu_vtq_deq);
 
+    const int32_t* eff_d_gather_toks = can_gpu_gather_nvfp4_embd()
+                                           ? (full_vram_decode ? d_step_meta->tokens : d_prefill_tokens)
+                                           : nullptr;
     const int32_t* eff_d_positions = d_positions;
     const int32_t* eff_d_slots_swa = h_slots_swa ? d_slots_swa : nullptr;
     const int32_t* eff_d_slots_glob = h_slots_glob ? d_slots_glob : nullptr;
@@ -1956,6 +2031,7 @@ struct HybridDenseEngine::Impl {
 
     if (full_vram_decode) {
       h_step_meta_pin->prefix_before = prefix_before;
+      std::memcpy(h_step_meta_pin->tokens, tokens, static_cast<size_t>(M) * sizeof(int32_t));
       std::memcpy(h_step_meta_pin->positions, h_positions, static_cast<size_t>(M) * sizeof(int32_t));
       if (h_slots_swa) std::memcpy(h_step_meta_pin->slots_swa, h_slots_swa, static_cast<size_t>(M) * sizeof(int32_t));
       if (h_slots_glob) std::memcpy(h_step_meta_pin->slots_glob, h_slots_glob, static_cast<size_t>(M) * sizeof(int32_t));
@@ -2026,7 +2102,7 @@ struct HybridDenseEngine::Impl {
       };
 
       pt0();
-      run_embedding_gpu_ops(M, gpu_vtq_deq);
+      run_embedding_gpu_ops(M, gpu_vtq_deq, eff_d_gather_toks);
       for (const auto& sp : chunk_mm_spans) {
         if (sp.num_tokens > 0 && sp.embeds_f32 != nullptr &&
             sp.token_offset >= 0 && sp.token_offset + sp.num_tokens <= M) {
@@ -2993,7 +3069,9 @@ int32_t HybridDenseEngine::prefill(std::span<const int32_t> prompt_tokens,
   const size_t pf_chunk_cap = static_cast<size_t>(impl_->max_batch);
   std::vector<MultimodalEmbedSpan> chunk_spans;
   for (size_t off = 0; off < total; ) {
-    size_t chunk_sz = std::min<size_t>(pf_chunk_cap, total - off);
+    const size_t step_cap =
+        (impl_->l2_adaptive_pf_chunk && impl_->seq_len < 24576) ? std::min<size_t>(1024, pf_chunk_cap) : pf_chunk_cap;
+    size_t chunk_sz = std::min<size_t>(step_cap, total - off);
     if (impl_->spec.family == model::Family::Gemma4 && !mm_spans.empty()) {
       const size_t c_end = off + chunk_sz;
       for (const auto& sp : mm_spans) {
@@ -3295,6 +3373,18 @@ SharedHeadView HybridDenseEngine::shared_output_head() const {
   v.n_embd = impl_->spec.n_embd;
   v.fitq_sp = impl_->head_is_sp;
   v.scale2 = impl_->head_scale2;
+  return v;
+}
+
+SharedHeadView HybridDenseEngine::shared_token_embedding() const {
+  SharedHeadView v;
+  v.d_weight = impl_->d_token_embd_table;
+  v.type = impl_->embd_type;
+  v.row_bytes = impl_->embd_rb;
+  v.n_vocab = impl_->spec.n_vocab;
+  v.n_embd = impl_->spec.n_embd;
+  v.fitq_sp = false;
+  v.scale2 = impl_->embd_scale2;
   return v;
 }
 

@@ -1015,6 +1015,7 @@ int cmd_run(int argc, char** argv) {
   int device = 0;
   int threads = 0;
   int spec_m = 16;
+  bool explicit_spec_m = false;
   int reps = 1;
   int cooldown_temp = 0;
   int cooldown_sec = 0;
@@ -1053,7 +1054,7 @@ int cmd_run(int argc, char** argv) {
     else if (a == "--device") device = std::stoi(std::string(next()));
     else if (a == "--threads") threads = std::stoi(std::string(next()));
     else if (a == "--prefill-only") prefill_only_lens.push_back(std::stoi(std::string(next())));
-    else if (a == "--spec-m") spec_m = std::stoi(std::string(next()));
+    else if (a == "--spec-m") { spec_m = std::stoi(std::string(next())); explicit_spec_m = true; }
     else if (a == "--vram-margin-mb") vram_margin_bytes = static_cast<uint64_t>(std::stoull(std::string(next()))) * 1024ull * 1024ull;
     else if (a == "--reps") reps = std::max(1, std::stoi(std::string(next())));
     else if (a == "--cooldown-temp") cooldown_temp = std::max(0, std::stoi(std::string(next())));
@@ -1103,6 +1104,12 @@ int cmd_run(int argc, char** argv) {
   auto pr = vx::probe::probe_host(po);
   vx::probe::probe_gpus(pr, po);
   const auto hw = axd::plan::envelope_from_probe(pr, device);
+  // Auto-promote default speculative tree window to `M = 32` (`NP = 4` single weight read!) on Unified-Memory
+  // / bandwidth-bound high-memory Blackwell (e.g. DGX Spark GB10 128GB LPDDR5X)!
+  if (!explicit_spec_m && drafter_arg != "none" &&
+      (hw.is_unified || (hw.cc_major >= 12 && hw.vram_total_bytes >= (22ull << 30) && hw.gddr_bw_gbs > 0.0 && hw.gddr_bw_gbs < 400.0))) {
+    spec_m = 32;
+  }
   std::string gpu_pci_id;
   for (const auto& g : pr.gpus) {
     if (g.index == device) {
@@ -1525,6 +1532,7 @@ int cmd_serve(int argc, char** argv) {
   int device = 0;
   int threads = 0;
   int spec_m = 16;
+  bool explicit_spec_m = false;
   double geglu_skip = 0.0;
   bool kv_q8 = true;
   bool explicit_relax_prose = false;
@@ -1550,7 +1558,7 @@ int cmd_serve(int argc, char** argv) {
     else if (a == "--ctx") max_ctx = std::stoi(std::string(next()));
     else if (a == "--device") device = std::stoi(std::string(next()));
     else if (a == "--threads") threads = std::stoi(std::string(next()));
-    else if (a == "--spec-m") spec_m = std::stoi(std::string(next()));
+    else if (a == "--spec-m") { spec_m = std::stoi(std::string(next())); explicit_spec_m = true; }
     else if (a == "--vram-margin-mb") vram_margin_bytes = static_cast<uint64_t>(std::stoull(std::string(next()))) * 1024ull * 1024ull;
     else if (a == "--relax") {
       srv_cfg.default_relax_r = std::stof(std::string(next()));
@@ -1578,6 +1586,12 @@ int cmd_serve(int argc, char** argv) {
   auto pr = vx::probe::probe_host(po);
   vx::probe::probe_gpus(pr, po);
   const auto hw = axd::plan::envelope_from_probe(pr, device);
+  // Auto-promote default speculative tree window to `M = 32` (`NP = 4` single weight read!) on Unified-Memory
+  // / bandwidth-bound high-memory Blackwell (e.g. DGX Spark GB10 128GB LPDDR5X)!
+  if (!explicit_spec_m && drafter_arg != "none" &&
+      (hw.is_unified || (hw.cc_major >= 12 && hw.vram_total_bytes >= (22ull << 30) && hw.gddr_bw_gbs > 0.0 && hw.gddr_bw_gbs < 400.0))) {
+    spec_m = 32;
+  }
 
   auto mf_holder = std::make_unique<vx::gguf::ModelFiles>(
       vx::gguf::ModelFiles::open(vx::platform::utf8_path(model_path)));

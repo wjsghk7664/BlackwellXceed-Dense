@@ -15,20 +15,21 @@
 **BlackwellXceed-Dense (`bxd`)**는 **NVIDIA Blackwell (`sm_120a` & `sm_121a`)** GPU 전용 네이티브 C++20/CUDA 추론 엔진입니다.
 소비자용 **12 GB / 16 GB Windows WDDM** 카드(`RTX 5070`, `RTX 5060 Ti`, `RTX 5080`), 플래그십 **32 GB+**(`RTX 5090`, `RTX PRO 6000`), 그리고 **NVIDIA DGX Spark (`GB10`, `sm_121a` ARM64 128 GB 통합 메모리)**까지 지원하며, **`Google Gemma 4 31B Dense`** (`v0.3.0`)와 **`Meta Muse-Glimmer-1.5-30B`** 풀스택(`NVFP4`, `VTQ`, `MXFP4`, `MXFP8`, 무손실 `DFlash`/`DFlash-2` 투기 디코딩, 네이티브 비전·툴콜링)은 물론 **모든 표준 Dense 트랜스포머 GGUF 모델**(`Gemma 2/3/4`, `Llama 3/3.1/3.2/3.3/4`, `Qwen 2/2.5/3`, `Mistral`/`Ministral`/`Devstral`/`Codestral`, `Phi-3/4`, `DeepSeek-R1-Distill`, `EXAONE`)과 **28종 표준 GGML 양자화 포맷(`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`, `IQ4_XS`, `BF16` 등)**을 외부 드라이버 API/TMA 의존성 없이 **Windows MSVC**, **Linux x86_64**, **Linux ARM64 (`aarch64`)**에서 실행합니다.
 
-**빠른 이동:** [빠른 시작](#빠른-시작) · [모델 준비](#huggingface-사전-양자화-및-변환-모델) · [핵심 아키텍처](#핵심-아키텍처) · [Gemma 4 31B 벤치마크 (`v0.3.0`)](#gemma-4-31b-dense-실측-벤치마크-v030) · [Muse-Glimmer VRAM · 벤치마크](#muse-glimmer-15-30b-vram-배치-및-실측-벤치마크) · [멀티모달 비전](#멀티모달-비전-gemma-4-27l--muse-50l)
+**빠른 이동:** [빠른 시작](#빠른-시작) · [모델 준비](#huggingface-사전-양자화-및-변환-모델) · [핵심 아키텍처](#핵심-아키텍처) · [Gemma 4 31B 벤치마크 (`v0.3.0`)](#gemma-4-31b-dense-실측-벤치마크-v030) · [Muse-Glimmer · DGX Spark 벤치마크](#muse-glimmer-15-30b-vram-배치-및-실측-벤치마크) · [멀티모달 비전](#멀티모달-비전-gemma-4-27l--muse-50l)
 
 ---
 
 ## HuggingFace 사전 양자화 및 변환 모델
 
-Muse-Glimmer 30B 소비자 12 GB / 16 GB **`NVFP4+VTQ`** 번들(메인 GGUF + `DFlash-2` 드래프터 + 50L `MXFP8+NVFP4` 비전 `mmproj`)은 HuggingFace에서 바로 다운로드할 수 있습니다.
-**Gemma 4 31B Dense**와 **32 GB+ 순수 `NVFP4`** 체크포인트는 `tools/blackwell/` 변환 스크립트로 HuggingFace 원본(`nvidia/Gemma-4-31B-IT-NVFP4` 또는 `google/gemma-4-31B-it` + `z-lab/gemma-4-31B-it-dflash`)에서 직접 변환합니다.
+**Google Gemma 4 31B Dense (`v0.3.0`)**와 **Meta Muse-Glimmer 1.5 30B** 소비자 12 GB / 16 GB **`NVFP4+VTQ`** 번들(메인 GGUF + `DFlash`/`DFlash-2` 드래프터 + 비전 `mmproj`)은 HuggingFace에서 바로 다운로드할 수 있습니다.
+**32 GB+ / DGX Spark 순수 `NVFP4`** 체크포인트는 `tools/blackwell/` 변환 스크립트로 HuggingFace 원본(`nvidia/Gemma-4-31B-IT-NVFP4` + `z-lab/gemma-4-31B-it-DFlash` 또는 `meta-models/Muse-Glimmer-1.5-30B-NVFP4`)에서 CPU 약 30초 만에 직접 변환합니다.
 
 | 대상 GPU 티어 | 가중치 구성 | 다운로드 / HuggingFace 저장소 | 메인 용량 | 비고 |
 | :--- | :--- | :--- | ---: | :--- |
-| **Gemma 4 31B — RTX 5090 32GB** *(24GB+ / Spark)* | **순수 `NVFP4`** (`4.50 bpw`) | [`nvidia/Gemma-4-31B-IT-NVFP4`](https://huggingface.co/nvidia/Gemma-4-31B-IT-NVFP4) 변환 (`--preset nvfp4`) | **`16.10 GiB`** | 비트 무손실 ModelOpt `NVFP4` · **`776.3 tok/s`** 무손실 · **`256K`** Full-VRAM |
-| **Gemma 4 31B — 16 GB / 12 GB** *(Win WDDM / Linux)* | **`Win16G-DFlash`** / **`Win12G-DFlash`** | `--preset win16g-dflash` (`3.34 bpw`) / `win12g-dflash` (`2.87 bpw`) | **`11.95` / `10.24 GiB`** | 16GB 0% 오프로딩 (+DFlash `825`/`573 MiB` + 27L 비전 스트림) · 최대 **`261.0 tok/s`** |
-| **Muse 30B — RTX 5090 32GB** *(24GB+ / Linux 16GB AR)* | **순수 `NVFP4`** (`4.50 bpw`) | [`meta-models/Muse-Glimmer-1.5-30B-NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) CPU 28초 변환 | **`14.61 GiB`** | Meta QAT 100% 비트 일치 · 무손실 **`1,034.5 tok/s`** |
+| **Gemma 4 31B — RTX 5090 32GB / Spark** *(24GB+)* | **순수 `NVFP4`** (`4.50 bpw`) | [`nvidia/Gemma-4-31B-IT-NVFP4`](https://huggingface.co/nvidia/Gemma-4-31B-IT-NVFP4) 변환 (`--preset nvfp4`) | **`16.10 GiB`** | 비트 무손실 ModelOpt `NVFP4` · **`776.3 tok/s`** 무손실 · **`256K`** Full-VRAM |
+| **Gemma 4 31B — 16 GB 소비자** *(Win WDDM / Linux)* ⭐ | **`Win16G-DFlash`** (`NVFP4+VTQ`, `3.34 bpw`) | [`karwin7664/BX-Gemma-4-31B-Win16G-DFlash-VTQ`](https://huggingface.co/karwin7664/BX-Gemma-4-31B-Win16G-DFlash-VTQ) | **`11.95 GiB`** | 16GB 0% 오프로딩 (+DFlash `825`/`573 MiB` + 27L 비전 `1.07 GiB`) · **`261.0 tok/s`** |
+| **Gemma 4 31B — 12 GB / 16 GB 64K** *(Win / Linux)* | **`Win12G-DFlash`** (`NVFP4+VTQ`, `2.87 bpw`) | [`karwin7664/BX-Gemma-4-31B-Win12G-DFlash-VTQ`](https://huggingface.co/karwin7664/BX-Gemma-4-31B-Win12G-DFlash-VTQ) | **`10.24 GiB`** | DFlash `VTQ_T3`(`573 MiB`) + 27L 비전 `F16`(`1.07 GiB`) 포함 · **`228.4 tok/s`** |
+| **Muse 30B — RTX 5090 32GB / DGX Spark** *(24GB+)* | **순수 `NVFP4`** (`4.50 bpw`) | [`meta-models/Muse-Glimmer-1.5-30B-NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) CPU 28초 변환 | **`14.61 GiB`** | Meta QAT 100% 비트 일치 · **`1,034.5 tok/s`**(5090) · **`172.6 tok/s`**(Spark) |
 | **Muse 30B — RTX 5060 Ti / 5080 16GB** *(Win WDDM)* ⭐ | **`Win16G`** (`NVFP4+VTQ`, `3.85 bpw`) | [`karwin7664/BX-Muse-Glimmer-1.5-30B-Win16G-NVFP4-VTQ`](https://huggingface.co/karwin7664/BX-Muse-Glimmer-1.5-30B-Win16G-NVFP4-VTQ) | **`12.48 GiB`** | NVFP4 Attn/Head + `VTQ_T3P5` FFN (`18.93 dB`) · DF2 포함 **`13.94 GiB`** |
 | **Muse 30B — RTX 5070 12GB** *(Win WDDM / Linux)* | **`Win12G` & `Win12G-DFlash`** | [`karwin7664/BX-Muse-Glimmer-1.5-30B-Win12G-NVFP4-VTQ`](https://huggingface.co/karwin7664/BX-Muse-Glimmer-1.5-30B-Win12G-NVFP4-VTQ) | **`10.43` / `9.53 GiB`** | `3.22 bpw` AR (`33.8 tok/s`) · `2.94 bpw` +DF2 `VTQ_T3` (`10.57 GiB`) |
 | **Muse 30B — 16 GB 무검열** *(Win WDDM)* | **`Win16G` 무검열** (`NVFP4+VTQ`) | [`karwin7664/BX-Muse-Glimmer-1.5-30B-Uncensored-Win16G-NVFP4-VTQ`](https://huggingface.co/karwin7664/BX-Muse-Glimmer-1.5-30B-Uncensored-Win16G-NVFP4-VTQ) | **`12.50 GiB`** | [`OpenUncensored`](https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored)([`melkorvp`](https://huggingface.co/melkorvp/Muse-Glimmer-1.5-30B-Uncensored-NVFP4)) · `o_proj 1.00%` + DF2 + 50L 비전 |
@@ -93,13 +94,17 @@ cmake --build build-cuda --config Release -j
 
 ### 2. 모델 변환 및 준비
 
-#### A. Google Gemma 4 31B Dense (`v0.3.0` — 메인 + DFlash + 27L 비전)
+#### A. Google Gemma 4 31B Dense (`v0.3.0` — 사전 양자화 16G/12G 번들 또는 순수 `NVFP4` 변환)
 
 ```bash
-hf download nvidia/Gemma-4-31B-IT-NVFP4 --local-dir ./hf_gemma4_31b
-hf download z-lab/gemma-4-31B-it-dflash --local-dir ./hf_gemma4_dflash
+# 방법 1: 사전 양자화 16 GB / 12 GB 소비자 번들 바로 다운로드 (메인 + DFlash + 27L 비전 포함):
+hf download karwin7664/BX-Gemma-4-31B-Win16G-DFlash-VTQ --local-dir ./gemma4_win16g
+hf download karwin7664/BX-Gemma-4-31B-Win12G-DFlash-VTQ --local-dir ./gemma4_win12g
 
-# 32 GB GPU / DGX Spark (순수 NVFP4, 16.10 GiB — 비트 무손실 ModelOpt 복사):
+# 방법 2: 32 GB GPU / DGX Spark 순수 NVFP4 직접 변환 (16.10 GiB — 비트 무손실 ModelOpt 복사):
+hf download nvidia/Gemma-4-31B-IT-NVFP4 --local-dir ./hf_gemma4_31b
+hf download z-lab/gemma-4-31B-it-DFlash --local-dir ./hf_gemma4_dflash
+
 python3 tools/blackwell/convert_hf_dense_blackwell.py \
   ./hf_gemma4_31b ./out/gemma4-31b-nvfp4.gguf --preset nvfp4
 
@@ -182,10 +187,13 @@ BXD_W4A4_MODE=2 "$BXD" run \
 - **무오프로딩 활성화 버퍼 공유 (`SHARE`, `v0.3.0`)**: CPU/DMA 오프로딩이 `0%`일 때 `d_ffn_accum`과 `d_proj_tmp`를 공유해 `max_batch=4096` 기준 **`84–104 MiB`**를 절약합니다.
 - **CUDA 12/13 ABI 가드 & 서빙 편의성 (`v0.3.0`)**: CMake에서 활성 툴킷의 정규 `libcudart_static.a`를 고정 링크하고 ABI 독립형 `cudaDeviceGetAttribute`로 GPU를 감지해 CUDA 12/13 혼재 호스트의 통합 메모리 오인을 원천 차단합니다. 4K 비전 임시 버퍼 순차 할당(`-45~96 MiB`), 시작 로그 `max_batch` 출력, OpenAI/Playground 기본 `max_tokens` **`4096`** 상향(`BXD_DEFAULT_MAX_TOKENS`)을 반영했습니다.
 
-### 4. 범용 Dense GGUF & DGX Spark (`sm_121a`) 지원
-- **28종 표준 GGML 양자화 포맷 전면 지원**: `F32`, `F16`, `BF16`, `Q4_0`–`Q8_K`, `IQ1_S`–`IQ4_XS`, `TQ1_0/2_0` 및 텐서별 혼합 양자화(`Q4_K_M`, `Q5_K_M`, `Q3_K_M`)를 Blackwell GPU 네이티브 커널(`k_ggml_gemv_sm120` 디코드 + cuBLAS FP16 스트립 텐서 코어 프리필)로 실행합니다.
+### 4. 범용 Dense GGUF & NVIDIA DGX Spark (`GB10`, `sm_121a`) 통합 메모리 최적화
+- **28종 표준 GGML 양자화 포맷 전면 지원**: `F32`, `F16`, `BF16`, `Q4_0`–`Q8_K`, `IQ1_S`–`IQ4_XS`, `TQ1_0/2_0` 및 텐서별 혼합 양자화(`Q4_K_M`, `Q5_K_M`, `Q3_K_M`)를 Blackwell GPU 네이티브 커널(`k_ggml_gemv_sm120` 디코드 + cuBLAS / `k_f16_tc_sm120` 텐서 코어 프리필)로 실행합니다.
 - **범용 Dense 트랜스포머 모델**: `Muse-Glimmer`, `Gemma 2/3/4`, `Llama 3/3.1/3.2/3.3/4`, `Qwen 2/2.5/3`, `Mistral`/`Ministral`/`Devstral`/`Codestral`, `Phi-3/4`(융합 `attn_qkv`·`ffn_up`), `DeepSeek-R1-Distill`, `EXAONE` 지원 (`Linear`/`Llama-3`/`YaRN` RoPE, `head_dim <= 512`).
-- **NVIDIA DGX Spark (`GB10`, `sm_121a` ARM64)**: Linux `aarch64` 릴리즈 바이너리(`bxd-linux-aarch64-sm121a`) 및 `dgx-spark-128g` 통합 메모리 플래너 제공.
+- **DGX Spark (`GB10`, `sm_121a` ARM64, 128 GB LPDDR5X) 통합 메모리 아키텍처 (`v0.3.0`)**:
+  - **단일 읽기 `M = 17..32` (`NP = 4`) `NVFP4-SP` & 적응형 `M = 16/32` SpecTree**: 단일 LPDDR5X 가중치 스트림에서 최대 32개 투기 노드를 한 번에 검증(`M6/16/32 diff = 0.0e+00`)하며, 분기가 많은 산문 및 장거리 문법 점프에서는 `M = 32`를 열고 15토큰 선형 구간에서는 `M = 16`(`NP = 2`)을 유지해 영문 코드 **`+20.9%`**(`155.4 tok/s`), 한국어 코드 **`+14.7%`**(`154.1 tok/s`), 한국어 스키마 JSON **`+8.0%`**(`84.1 tok/s`), 영문 자유 JSON **`+5.4%`**(`83.9 tok/s`), 영문 산문 **`+4.1%`**(`52.0 tok/s`) 향상을 달성했습니다.
+  - **Zero-Copy 매핑 GPU 토큰 임베딩 게더 (`k_gather_dequant_nvfp4_embd_f32`)**: `embed_tokens`를 `sm_121a` 주소 공간에 직접 매핑(`cudaHostRegisterMapped`)하고 타깃·드래프터 CUDA Graph 내부에서 `NVFP4` 역양자화 + 입력 RMSNorm을 융합 실행해 CPU 게더·H2D·스핀 대기를 제거했습니다(단문 TTFT **`+9.3%`** 단축).
+  - **24 MB L2 적응형 프리필 청크 (`1024` `< 24K` / `2048` `>= 24K`)**: 단중문 구간에서는 `1024` 청크로 `24 MB` L2 캐시 적중률을 극대화(`2K` **`3,549.2 tok/s` `+10.1%`**, `4K` **`3,423.9 tok/s` `+8.5%`**, `16K` **`3,079.7 tok/s` `+6.1%`**)하고, `24K` 이상 장문에서는 `2048` 청크로 자동 확장해 전역 KV 스윕 횟수를 절반으로 줄입니다(`32K` **`2,743.9 tok/s`**, `64K` **`2,255.1 tok/s`**).
 
 ---
 
@@ -275,6 +283,7 @@ Gemma 4 31B (`50` Local SWA `win=1024, d=256` + `10` Global `d=512, K==V`)는 �
 | GPU / OS 프리셋 | 양자화 | 기본 VRAM (`ctx=4K`) | 최대 컨텍스트 (`+ DFlash-2`) | 최대 컨텍스트 (`Pure AR`) |
 | :--- | :--- | ---: | :--- | :--- |
 | **RTX 5090 32GB** | 순수 `NVFP4` (`4.50 bpw`) | **`16.05 GiB`** *(+DF2)* / `14.23` *(AR)* | **`256K`** *(+ 50L 비전 `1.61 GiB` 동시 상주!)* | **`256K`** (`15.88 / 30.41G`) |
+| **DGX Spark 128GB** *(ARM64)* | 순수 `NVFP4` (`4.50 bpw`) | **`16.74 GiB`** *(+DF2)* / `14.91` *(AR)* | **`512K+`** (`21.68 / 113.3G`, DF2 + 50L 비전 동시 상주!) | **`512K+`** (`19.85 / 113.3G`) |
 | **16 GB (Win WDDM)** | `Win16G` (`3.85 bpw`) | **`13.53`** *(DF2 `T3`)* / **`13.94`** *(DF2 `NVFP4`)* | **`100K`** *(DF2 `T3`)* · **`40K`** *(DF2 `NVFP4`)* | **`256K`** (`13.76 / 14.22G`) |
 | **16 GB (Linux)** | `Win16G` (`3.85 bpw`) | **`13.53`** *(DF2 `T3`)* / **`13.94`** *(DF2 `NVFP4`)* | **`208K`** *(DF2 `T3`)* · **`148K`** *(DF2 `NVFP4`)* | **`256K`** (`13.76 / 14.98G`) |
 | **16 GB (Linux)** | 순수 `NVFP4` (`4.50 bpw`) | `14.23 GiB` *(AR)* | *(Full-VRAM DF2는 `Win16G` 권장)* | **`116K`** (`14.96 / 14.98G`) |
@@ -343,6 +352,40 @@ Gemma 4 31B (`50` Local SWA `win=1024, d=256` + `10` Global `d=512, K==V`)는 �
 | **KO `json_c1` (자유)** | **`157.04 tok/s`** (`9.11`) | **`150.44 tok/s`** (`8.79`) | **`153.63 tok/s`** (`7.97`) | **`154.79 tok/s`** (`8.23`) |
 | **KO `json_guided_c1`** *(스키마)* | **`186.57 tok/s`** (`11.09`) | *(무손실)* | **`146.80 tok/s`** (`7.97`) | *(무손실)* |
 | **KO `prose_c1`** | **`53.17 tok/s`** (`2.83`) | **`57.05 tok/s`** (`3.23`) | **`53.87 tok/s`** (`2.60`) | **`80.38 tok/s`** (`4.11`) |
+
+### 4. NVIDIA DGX Spark (`GB10`, `sm_121a` 128 GB 통합 LPDDR5X) 실측 벤치마크 (Muse-Glimmer 순수 `NVFP4`)
+
+측정 환경: **`1× NVIDIA GB10 (DGX Spark, ARM64 / aarch64)`** (`48 SMs`, `24 MB` L2, `128 GB` 통합 LPDDR5X 실측 `227 GB/s`, `T=0.0`, `--no-relax`, Best-of-3, `lossless=yes`, `0%` 오프로딩, PTQ 손실 없는 100% 순수 QAT `NVFP4` `4.50 bpw`).
+
+<p align="center">
+  <img src="docs/bench_v0.3.0_dgx_spark_ko.png" alt="BlackwellXceed-Dense v0.3.0 NVIDIA DGX Spark GB10 Muse-Glimmer 실측 벤치마크" width="760" />
+</p>
+
+| 컨텍스트 길이 | `bxd` `MODE=1` *(기본 Zero-KLD)* | `bxd` `MODE=2` *(All 1-Term 최대 속도)* |
+| ---: | ---: | ---: |
+| **`2K`** (`2,048`) | **`3,189.8 tok/s`** | **`3,549.2 tok/s`** |
+| **`4K`** (`4,096`) | **`3,091.2 tok/s`** | **`3,423.9 tok/s`** |
+| **`16K`** (`16,384`) | **`2,796.3 tok/s`** | **`3,079.7 tok/s`** |
+| **`32K`** (`32,768`) | **`2,516.0 tok/s`** | **`2,743.9 tok/s`** |
+| **`64K`** (`65,536`) | **`2,102.0 tok/s`** | **`2,255.1 tok/s`** |
+
+- **순수 AR (`M=1`, `--drafter none`)**: 구조화·코드·산문 전 구간 **`13.57 tok/s`** (물리 `227 GB/s` LPDDR5X 대역폭의 **`~92%`** 효율 달성).
+- **50L 비전 `FULL-VRAM` (`1.61 GiB`) + `DFlash-2 NVFP4`**: `512×512` 인코딩 **`143.73 ms`** (`rms=0.999909`), 멀티모달 생성 **`70.92 tok/s`** (`E[τ]=7.11`, `lossless=yes`).
+- **`256K` / `512K` 통합 메모리 완전 상주 (`0%` 오프로딩)**: `Muse NVFP4 (14.61G) + DFlash-2 NVFP4 (1.83G) + 50L 비전 (1.61G)` 동시 상주 시 `ctx=256K`에서 **`20.00 / 113.3 GiB`**(`64K` 장문 바늘 **`2,248.7 tok/s` PASS**), `ctx=512K`에서도 **`21.68 / 113.3 GiB`**만 사용해 **`91 GiB+`** 여유 메모리를 확보(`1M+` 컨텍스트 확장 가능).
+- **실기 ARM64 `bxd serve` OpenAI API 3/3 E2E PASS**: 네이티브 ATEM 툴콜링, Base64 비전 `image_url`, Byte-Trie JSON Schema `response_format` 전원 통과.
+
+| 도메인 (`sparkDash` EN + `sparkDash-KO`, `T=0.0`, `--no-relax`) | 자동 라우팅 | **무손실 `DFlash-2 NVFP4`** (`E[τ]`) | 순수 AR (`M=1`) | 순수 AR 대비 |
+| :--- | :---: | ---: | ---: | ---: |
+| **`sparkDash` EN — `structured_c1`** | `to=user` | **`172.63 tok/s`** (`15.94`) | `13.57 tok/s` | **12.7×** |
+| **`sparkDash` EN — `code_c1`** | `to=user` | **`155.38 tok/s`** (`14.50`) | `13.57 tok/s` | **11.4×** |
+| **`sparkDash` EN — `json_guided_c1`** *(스키마, 무손실)* | `to=user` | **`89.09 tok/s`** (`8.79`) | `13.57 tok/s` | **6.6×** |
+| **`sparkDash` EN — `json_c1` (자유)** | `to=user` | **`83.89 tok/s`** (`7.73`) | `13.57 tok/s` | **6.2×** |
+| **`sparkDash` EN — `prose_c1`** | `to=self` | **`51.96 tok/s`** (`4.90`) | `13.57 tok/s` | **3.8×** |
+| **`sparkDash-KO` — `structured_c1`** | `to=user` | **`171.10 tok/s`** (`15.94`) | `13.57 tok/s` | **12.6×** |
+| **`sparkDash-KO` — `code_c1`** | `to=user` | **`154.08 tok/s`** (`14.50`) | `13.57 tok/s` | **11.4×** |
+| **`sparkDash-KO` — `json_guided_c1`** *(스키마, 무손실)* | `to=user` | **`84.09 tok/s`** (`8.23`) | `13.57 tok/s` | **6.2×** |
+| **`sparkDash-KO` — `json_c1` (자유)** | `to=user` | **`83.30 tok/s`** (`7.73`) | `13.57 tok/s` | **6.1×** |
+| **`sparkDash-KO` — `prose_c1`** | `to=self` | **`30.16 tok/s`** (`2.87`) | `13.57 tok/s` | **2.2×** |
 
 ---
 

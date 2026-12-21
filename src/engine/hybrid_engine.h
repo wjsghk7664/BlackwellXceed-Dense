@@ -133,8 +133,9 @@ class HybridDenseEngine {
   const uint16_t* tap_buffer_bf16() const;
   int tap_concat_dim() const;
 
-  // Read-only VRAM LM head view & raw host token embedding helper for zero-duplicate DFlash sharing.
+  // Read-only VRAM LM head & zero-copy GPU token embedding views + raw host token embedding helper for DFlash sharing.
   SharedHeadView shared_output_head() const;
+  SharedHeadView shared_token_embedding() const;
   void dequant_token_embedding(int32_t token_id, float* out_f32, float scale) const;
 
  private:

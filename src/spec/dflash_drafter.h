@@ -61,27 +61,42 @@ struct DFlashProposal {
   int32_t toks[kMaxDraft] = {};
   float probs[kMaxDraft] = {};
 
-  // Per-position Rank-2 backup fork + up to 2-step trilinear-conditioned continuations
+  // Per-position Rank-2..Rank-4 backup forks + trilinear-conditioned continuations
   int32_t alt_tok[kMaxDraft] = {};
   float alt_prob[kMaxDraft] = {};
   int32_t alt_cont1[kMaxDraft] = {};
   float alt_cont1_prob[kMaxDraft] = {};
   int32_t alt_cont2[kMaxDraft] = {};
   float alt_cont2_prob[kMaxDraft] = {};
+  int32_t alt2_tok[kMaxDraft] = {};
+  float alt2_prob[kMaxDraft] = {};
+  int32_t alt2_cont1[12] = {};
+  float alt2_cont1_prob[12] = {};
+  int32_t alt3_tok[kMaxDraft] = {};
+  float alt3_prob[kMaxDraft] = {};
 
-  // Full Selector-ranked Root (`pos = 0`) Top-16, Step-1 (`pos = 1`) Top-8 & Step-2 (`pos = 2`) Top-4 candidates
-  // plus depth-2 trilinear continuations for Root Rank-3..6 (zero-cost Volta `m8` / `m16` Prose tile packing!).
+  // Full Selector-ranked Root (`pos = 0`) Top-16, Step-1 (`pos = 1`) Top-8, Step-2 (`pos = 2`) Top-6 & Step-3 (`pos = 3`) Top-4
+  // plus depth-2/3 trilinear continuations (zero-cost single-read `NP=4` `M=32` Prose/JSON tile packing!).
   static constexpr int kRootTopK = 16;
   static constexpr int kStep1TopK = 8;
-  static constexpr int kStep2TopK = 4;
+  static constexpr int kStep2TopK = 6;
+  static constexpr int kStep3TopK = 4;
   int32_t root_rank_tok[kRootTopK] = {};
   float root_rank_prob[kRootTopK] = {};
-  int32_t root_rank_cont1[8] = {};
-  float root_rank_cont1_prob[8] = {};
+  int32_t root_rank_cont1[12] = {};
+  float root_rank_cont1_prob[12] = {};
+  int32_t root_rank_cont2[8] = {};
+  float root_rank_cont2_prob[8] = {};
   int32_t step1_rank_tok[kStep1TopK] = {};
   float step1_rank_prob[kStep1TopK] = {};
+  int32_t step1_rank_cont1[kStep1TopK] = {};
+  float step1_rank_cont1_prob[kStep1TopK] = {};
   int32_t step2_rank_tok[kStep2TopK] = {};
   float step2_rank_prob[kStep2TopK] = {};
+  int32_t step2_rank_cont1[kStep2TopK] = {};
+  float step2_rank_cont1_prob[kStep2TopK] = {};
+  int32_t step3_rank_tok[kStep3TopK] = {};
+  float step3_rank_prob[kStep3TopK] = {};
 };
 
 bool is_dflash_gguf(const vx::gguf::ModelFiles& mf);
@@ -137,6 +152,15 @@ class DFlashDrafter {
                      float* sparse_cand_probs_out = nullptr,
                      DFlashProposal* proposal_out = nullptr,
                      int max_draft_out = 0);
+
+  // 2-Step Semi-Autoregressive Block-Diffusion Continuation (`M = 32` single-read Target verification!):
+  // Conditions `[root_token, prefix_draft_tokens...]` (`1 + P` concrete embeddings, clean prefix mask) followed by
+  // `tail_draft_count` (`<= 15`) masked positions (`q_len <= 31`), evaluating `LMHead + TopK + Selector` only on the tail!
+  void propose_chained_continuation(int32_t root_token,
+                                    std::span<const int32_t> prefix_draft_tokens,
+                                    int tail_draft_count,
+                                    int32_t* tail_tokens_out,
+                                    DFlashProposal* tail_proposal_out);
 
  private:
   struct Impl;

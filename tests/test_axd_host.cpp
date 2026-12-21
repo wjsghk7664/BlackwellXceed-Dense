@@ -28,6 +28,7 @@
 #include "tokenizer/tokenizer.h"
 #include "vision/vision_image.h"
 #if defined(AXD_HAVE_CUDA)
+#include "spec/dflash_drafter.h"
 #include "spec/speculative.h"
 #endif
 
@@ -3172,6 +3173,42 @@ void test_v030_community_ergonomics_and_defaults() {
   std::printf(" [PASS] v0.3.0 Community Ergonomics (Default max_tokens=4096 + BXD_DEFAULT_MAX_TOKENS override/clamp)\n");
 }
 
+void test_v030_dgx_spark_unified_and_dflash_m32() {
+  const uint32_t T_NVFP4 = static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4);
+  const auto spark = axd::plan::make_preset_card("dgx-spark-128g");
+  AXD_EXPECT(spark.is_unified && !spark.is_wddm && spark.cc_major == 12 && spark.cc_minor == 1 &&
+                 spark.vram_total_bytes == (128ull << 30),
+             "dgx-spark-128g marks Unified LPDDR5X sm_121a 128 GiB envelope");
+
+  // Muse-Glimmer-1.5-30B Pure NVFP4 + DFlash-2 NVFP4 (M=32) + 50L Vision Full-VRAM at 256K & 512K INT8 KV!
+  const auto muse_nv = axd::model::make_preset_spec("muse-glimmer-30b", T_NVFP4, T_NVFP4, T_NVFP4, T_NVFP4);
+  for (int ctx_test : {262144, 524288}) {
+    axd::plan::PlanOptions po;
+    po.max_context = ctx_test;
+    po.spec_window_m = 32;
+    po.kv_fp8_or_q8 = true;
+    po.drafter_vram_bytes = 1880ull * 1024 * 1024;
+    po.vision_vram_bytes = 1900ull * 1024 * 1024;
+    const auto sp = axd::plan::build_split_plan(muse_nv, spark, po);
+    AXD_EXPECT(sp.host_pinned_dma_bytes == 0 && sp.host_avx2_ram_bytes == 0 &&
+                   sp.attn_layers_in_vram == 52 && sp.ffn_vram_ratio == 1.0 &&
+                   sp.total_vram_used_bytes <= (26ull << 30),
+               "Muse-Glimmer 30B Pure NVFP4 + DFlash-2 NVFP4 (M=32) + 50L Vision + 256K/512K INT8 KV stays <26 GiB Full-Unified-RAM on DGX Spark");
+  }
+
+#if defined(AXD_HAVE_CUDA)
+  static_assert(axd::engine::kMaxSpecWindow == 32, "kMaxSpecWindow must support single-read NP=4 M=32 SpecTree");
+  static_assert(axd::spec::DFlashProposal::kMaxDraft == 31, "DFlashProposal::kMaxDraft must be 31");
+  static_assert(sizeof(axd::spec::DFlashProposal) <= 4096, "DFlashProposal D2H payload must fit in one 4 KiB page");
+  axd::spec::DFlashProposal prop{};
+  AXD_EXPECT(prop.n_draft == 0 && axd::spec::DFlashProposal::kRootTopK == 16 &&
+                 axd::spec::DFlashProposal::kStep1TopK == 8 && axd::spec::DFlashProposal::kStep2TopK == 6,
+             "DFlashProposal M=32 multi-branch ranks initialized cleanly");
+#endif
+
+  std::printf(" [PASS] v0.3.0 DGX Spark (GB10 sm_121a) 256K/512K Co-Resident NVFP4+DF2+Vision & M=32 SpecTree Invariants\n");
+}
+
 }  // namespace
 
 int main() {
@@ -3198,6 +3235,7 @@ int main() {
     test_v030_gemma4_chat_reasoning_and_tools();
     test_v030_gemma4_blackwell_presets();
     test_v030_community_ergonomics_and_defaults();
+    test_v030_dgx_spark_unified_and_dflash_m32();
 #if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();

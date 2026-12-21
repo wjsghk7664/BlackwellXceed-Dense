@@ -930,7 +930,7 @@ int run_gpu_kcheck(int device) {
       }
 
       uint8_t *d_w_sp = nullptr, *d_w_raw = nullptr;
-      float *d_x = nullptr, *d_y1 = nullptr, *d_y6 = nullptr, *d_y16 = nullptr, *d_ypf = nullptr, *d_embd = nullptr;
+      float *d_x = nullptr, *d_y1 = nullptr, *d_y6 = nullptr, *d_y16 = nullptr, *d_y32 = nullptr, *d_ypf = nullptr, *d_embd = nullptr;
       __half* d_x16 = nullptr;
       void* d_scr = nullptr;
       const size_t scr_b = static_cast<size_t>(N_al) * K * sizeof(__half) * 2;
@@ -941,6 +941,7 @@ int run_gpu_kcheck(int device) {
       (void)cudaMalloc(&d_y1, static_cast<size_t>(N_tail) * sizeof(float));
       (void)cudaMalloc(&d_y6, static_cast<size_t>(6) * N_tail * sizeof(float));
       (void)cudaMalloc(&d_y16, static_cast<size_t>(16) * N_tail * sizeof(float));
+      (void)cudaMalloc(&d_y32, static_cast<size_t>(32) * N_tail * sizeof(float));
       (void)cudaMalloc(&d_ypf, static_cast<size_t>(M_pf) * N_al * sizeof(float));
       (void)cudaMalloc(&d_embd, static_cast<size_t>(8) * K * sizeof(float));
       (void)cudaMalloc(&d_scr, scr_b);
@@ -956,24 +957,28 @@ int run_gpu_kcheck(int device) {
                                           6, d_y6, N_tail, false, false, true, d_x16, false, d_scr, scr_b, true, scale2_test);
       kern::gpu::launch_dense_linear_cuda(nullptr, nv_t, d_w_sp, rb, N_tail, K, d_x, K, nullptr, nullptr, nullptr,
                                           16, d_y16, N_tail, false, false, true, d_x16, false, d_scr, scr_b, true, scale2_test);
+      kern::gpu::launch_dense_linear_cuda(nullptr, nv_t, d_w_sp, rb, N_tail, K, d_x, K, nullptr, nullptr, nullptr,
+                                          32, d_y32, N_tail, false, false, true, d_x16, false, d_scr, scr_b, true, scale2_test);
       kern::gpu::launch_dense_linear_cuda(nullptr, nv_t, d_w_sp, rb, N_al, K, d_x, K, nullptr, nullptr, nullptr,
                                           M_pf, d_ypf, N_al, false, false, true, d_x16, false, d_scr, scr_b, true, scale2_test);
       (void)kern::nvfp4_gpu::launch_dequant_nvfp4_rows_f32(nullptr, d_w_raw, 8, K, scale2_test, 1.0f, d_embd);
       (void)cudaDeviceSynchronize();
 
-      std::vector<float> h_y1(N_tail), h_y6(6 * N_tail), h_y16(16 * N_tail), h_ypf(M_pf * N_al), h_embd(8 * K);
+      std::vector<float> h_y1(N_tail), h_y6(6 * N_tail), h_y16(16 * N_tail), h_y32(32 * N_tail), h_ypf(M_pf * N_al), h_embd(8 * K);
       (void)cudaMemcpy(h_y1.data(), d_y1, h_y1.size() * sizeof(float), cudaMemcpyDeviceToHost);
       (void)cudaMemcpy(h_y6.data(), d_y6, h_y6.size() * sizeof(float), cudaMemcpyDeviceToHost);
       (void)cudaMemcpy(h_y16.data(), d_y16, h_y16.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      (void)cudaMemcpy(h_y32.data(), d_y32, h_y32.size() * sizeof(float), cudaMemcpyDeviceToHost);
       (void)cudaMemcpy(h_ypf.data(), d_ypf, h_ypf.size() * sizeof(float), cudaMemcpyDeviceToHost);
       (void)cudaMemcpy(h_embd.data(), d_embd, h_embd.size() * sizeof(float), cudaMemcpyDeviceToHost);
 
       (void)cudaFree(d_w_sp); (void)cudaFree(d_w_raw); (void)cudaFree(d_x); (void)cudaFree(d_x16);
-      (void)cudaFree(d_y1); (void)cudaFree(d_y6); (void)cudaFree(d_y16); (void)cudaFree(d_ypf);
+      (void)cudaFree(d_y1); (void)cudaFree(d_y6); (void)cudaFree(d_y16); (void)cudaFree(d_y32); (void)cudaFree(d_ypf);
       (void)cudaFree(d_embd); (void)cudaFree(d_scr);
 
       std::vector<float> ref1(y_ref.begin(), y_ref.begin() + N_tail);
       std::vector<float> ref16(y_ref.begin(), y_ref.begin() + 16 * N_tail);
+      std::vector<float> ref32(y_ref.begin(), y_ref.begin() + 32 * N_tail);
       std::vector<float> ref_pf(M_pf * N_al);
       for (int m = 0; m < M_pf; ++m) {
         std::memcpy(ref_pf.data() + static_cast<size_t>(m) * N_al,
@@ -981,19 +986,22 @@ int run_gpu_kcheck(int device) {
       }
       const double cos1 = cosine_similarity(ref1, h_y1);
       const double cos16 = cosine_similarity(ref16, h_y16);
+      const double cos32 = cosine_similarity(ref32, h_y32);
       const double cospf = cosine_similarity(ref_pf, h_ypf);
       float m6_m16_diff = 0.0f;
       for (size_t i = 0; i < h_y6.size(); ++i) m6_m16_diff = std::max(m6_m16_diff, std::fabs(h_y6[i] - h_y16[i]));
+      float m16_m32_diff = 0.0f;
+      for (size_t i = 0; i < h_y16.size(); ++i) m16_m32_diff = std::max(m16_m32_diff, std::fabs(h_y16[i] - h_y32[i]));
       float embd_diff = 0.0f;
       for (int i = 0; i < 8 * K; ++i) embd_diff = std::max(embd_diff, std::fabs(h_embd[i] - w_deq[i]));
 
       const bool w4a4_active = kern::gpu::device_supports_sm120a_fp4() && (kern::gpu::bxd_w4a4_mode() != 0);
       const double pf_min_cos = w4a4_active ? 0.975 : 0.99995;
-      const bool ok_nv = (cos1 > 0.99995) && (cos16 > 0.99995) && (cospf > pf_min_cos) &&
-                         (m6_m16_diff < 1e-5f) && (embd_diff < 1e-5f);
+      const bool ok_nv = (cos1 > 0.99995) && (cos16 > 0.99995) && (cos32 > 0.99995) && (cospf > pf_min_cos) &&
+                         (m6_m16_diff < 1e-5f) && (m16_m32_diff < 1e-5f) && (embd_diff < 1e-5f);
       if (!ok_nv) ++failures;
-      std::printf(" [%s] NVFP4-SP (scale2=%.3f, N=%d): M1=%.7f | M16=%.7f (M6/M16=%.1e) | Prefill(%s)=%.7f | gpu_deq=%.1e\n",
-                  ok_nv ? "PASS" : "FAIL", scale2_test, N_tail, cos1, cos16, m6_m16_diff,
+      std::printf(" [%s] NVFP4-SP (scale2=%.3f, N=%d): M1=%.7f | M16=%.7f | M32=%.7f (M6/16/32=%.1e/%.1e) | Prefill(%s)=%.7f | gpu_deq=%.1e\n",
+                  ok_nv ? "PASS" : "FAIL", scale2_test, N_tail, cos1, cos16, cos32, m6_m16_diff, m16_m32_diff,
                   w4a4_active ? "W4A4" : "FP16", cospf, embd_diff);
     }
 
@@ -1066,46 +1074,59 @@ int run_gpu_kcheck(int device) {
                   native_mx8 ? "MXFP8-TC" : "cuBLAS", c32);
     }
 
-    // 5b2) Direct GGML_F16 cuBLAS Tensor Core path (used by DFlash-2 conv_proj & selector_hidden!)
+    // 5b2) Direct GGML_F16 Split-K / cuBLAS Tensor Core path (M=6, M=16, M=32, non-mult-64 N_tail — used by DFlash-2 conv_proj & selector_hidden!)
     {
       const uint32_t f16_t = static_cast<uint32_t>(vx::GgmlType::F16);
       const size_t rb = static_cast<size_t>(K) * sizeof(__half);
-      const int M_f16 = 16;
-      std::vector<__half> w_f16(static_cast<size_t>(N_al) * K);
+      const int M_f16 = 32;
+      std::vector<__half> w_f16(static_cast<size_t>(N_tail) * K);
       for (auto& h : w_f16) h = __float2half_rn(nd(rng));
       std::vector<float> x_h(static_cast<size_t>(M_f16) * K);
       for (float& v : x_h) v = nd(rng);
-      std::vector<float> y_ref(static_cast<size_t>(M_f16) * N_al, 0.0f);
+      std::vector<float> y_ref(static_cast<size_t>(M_f16) * N_tail, 0.0f);
       for (int m = 0; m < M_f16; ++m) {
-        for (int r = 0; r < N_al; ++r) {
+        for (int r = 0; r < N_tail; ++r) {
           double acc = 0.0;
           for (int k = 0; k < K; ++k) {
             acc += static_cast<double>(__half2float(w_f16[static_cast<size_t>(r) * K + k])) * x_h[static_cast<size_t>(m) * K + k];
           }
-          y_ref[static_cast<size_t>(m) * N_al + r] = static_cast<float>(acc);
+          y_ref[static_cast<size_t>(m) * N_tail + r] = static_cast<float>(acc);
         }
       }
       uint8_t* d_w = nullptr;
-      float *d_x = nullptr, *d_y16 = nullptr;
+      float *d_x = nullptr, *d_y6 = nullptr, *d_y16 = nullptr, *d_y32 = nullptr;
       __half* d_x16 = nullptr;
       (void)cudaMalloc(&d_w, w_f16.size() * sizeof(__half));
       (void)cudaMalloc(&d_x, x_h.size() * sizeof(float));
       (void)cudaMalloc(&d_x16, x_h.size() * sizeof(__half));
-      (void)cudaMalloc(&d_y16, y_ref.size() * sizeof(float));
+      (void)cudaMalloc(&d_y6, static_cast<size_t>(6) * N_tail * sizeof(float));
+      (void)cudaMalloc(&d_y16, static_cast<size_t>(16) * N_tail * sizeof(float));
+      (void)cudaMalloc(&d_y32, y_ref.size() * sizeof(float));
       (void)cudaMemcpy(d_w, w_f16.data(), w_f16.size() * sizeof(__half), cudaMemcpyHostToDevice);
       (void)cudaMemcpy(d_x, x_h.data(), x_h.size() * sizeof(float), cudaMemcpyHostToDevice);
       kern::nvfp4_gpu::launch_cast_f32_to_f16_rows(nullptr, d_x, K, M_f16, K, d_x16);
-      kern::gpu::launch_dense_linear_cuda(nullptr, f16_t, d_w, rb, N_al, K, d_x, K, nullptr, nullptr, nullptr,
-                                          M_f16, d_y16, N_al, false, false, true, d_x16, false, nullptr, 0, false, 1.0f);
+      kern::gpu::launch_dense_linear_cuda(nullptr, f16_t, d_w, rb, N_tail, K, d_x, K, nullptr, nullptr, nullptr,
+                                          6, d_y6, N_tail, false, false, true, d_x16, false, nullptr, 0, false, 1.0f);
+      kern::gpu::launch_dense_linear_cuda(nullptr, f16_t, d_w, rb, N_tail, K, d_x, K, nullptr, nullptr, nullptr,
+                                          16, d_y16, N_tail, false, false, true, d_x16, false, nullptr, 0, false, 1.0f);
+      kern::gpu::launch_dense_linear_cuda(nullptr, f16_t, d_w, rb, N_tail, K, d_x, K, nullptr, nullptr, nullptr,
+                                          M_f16, d_y32, N_tail, false, false, true, d_x16, false, nullptr, 0, false, 1.0f);
       (void)cudaDeviceSynchronize();
-      std::vector<float> h_y16(y_ref.size());
+      std::vector<float> h_y6(6 * N_tail), h_y16(16 * N_tail), h_y32(y_ref.size());
+      (void)cudaMemcpy(h_y6.data(), d_y6, h_y6.size() * sizeof(float), cudaMemcpyDeviceToHost);
       (void)cudaMemcpy(h_y16.data(), d_y16, h_y16.size() * sizeof(float), cudaMemcpyDeviceToHost);
-      (void)cudaFree(d_w); (void)cudaFree(d_x); (void)cudaFree(d_x16); (void)cudaFree(d_y16);
-      const double c16 = cosine_similarity(y_ref, h_y16);
-      const bool ok_f16 = (c16 > 0.99999);
+      (void)cudaMemcpy(h_y32.data(), d_y32, h_y32.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      (void)cudaFree(d_w); (void)cudaFree(d_x); (void)cudaFree(d_x16);
+      (void)cudaFree(d_y6); (void)cudaFree(d_y16); (void)cudaFree(d_y32);
+      const std::vector<float> ref6(y_ref.begin(), y_ref.begin() + 6 * N_tail);
+      const std::vector<float> ref16(y_ref.begin(), y_ref.begin() + 16 * N_tail);
+      const double c6 = cosine_similarity(ref6, h_y6);
+      const double c16 = cosine_similarity(ref16, h_y16);
+      const double c32 = cosine_similarity(y_ref, h_y32);
+      const bool ok_f16 = (c6 > 0.99999) && (c16 > 0.99999) && (c32 > 0.99999);
       if (!ok_f16) ++failures;
-      std::printf(" [%s] F16-Direct cuBLAS TC (M=%d, N=%d, K=%d): cos=%.7f\n",
-                  ok_f16 ? "PASS" : "FAIL", M_f16, N_al, K, c16);
+      std::printf(" [%s] F16-Direct TC (N=%d, K=%d): M6=%.7f | M16=%.7f | M32=%.7f\n",
+                  ok_f16 ? "PASS" : "FAIL", N_tail, K, c6, c16, c32);
     }
 
     // 5c) End-to-End Muse-Glimmer: Pure NVFP4 + Windows 16GB Mixed (NVFP4 Attn/Head + VTQ_T3P5 FFN)
@@ -1558,8 +1579,9 @@ int run_gpu_kcheck(int device) {
         (void)cudaMemcpy(d_vs, vs_h.data(), vs_h.size() * sizeof(__half), cudaMemcpyHostToDevice);
 
         struct FaCase { const char* name; bool kv_int8; bool is_swa; int win; float softcap; };
-        const FaCase cases[3] = {
+        const FaCase cases[4] = {
             {"FP16-Global", false, false, 0, 0.0f},
+            {"INT8-Global", true,  false, 0, 0.0f},
             {"INT8-SWA64",  true,  true,  64, 0.0f},
             {"INT8-Soft30", true,  false, 0, 30.0f},
         };
