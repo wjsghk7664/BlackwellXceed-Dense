@@ -46,40 +46,24 @@ inline constexpr float kInvSqrt128 = 0.08838834764831844f;
 // Fixed non-periodic balanced 128-bit sign vector (64 ones, 64 zeros; 16 ones per u32 word).
 // Bit i == 1 flips coordinate i by -1; bit i == 0 keeps +1.
 VX_FITQ_HD VX_FITQ_FI uint32_t sign128_word(int w) {
-  // Explicit switch avoids CUDA 12.8 sm_120a cicc -O3 miscompilation of local constexpr arrays.
-  switch (w & 3) {
-    case 0: return 0xD4B26E19u;
-    case 1: return 0x71E8A34Du;
-    case 2: return 0x2B95C6E4u;
-    default: return 0x8F4359B2u;
-  }
+  // Branchless ternary avoids both CUDA 12.8 sm_120a cicc local-array miscompiles and MSVC 19.44 switch-in-loop ICE.
+  return (w & 2) ? ((w & 1) ? 0x8F4359B2u : 0x2B95C6E4u)
+                 : ((w & 1) ? 0x71E8A34Du : 0xD4B26E19u);
 }
 
 VX_FITQ_HD VX_FITQ_FI uint32_t k_syav(int phase) {
-  switch (phase & 3) {
-    case 0: return 0x229C08B7u;
-    case 1: return 0x1721C301u;
-    case 2: return 0x1CBE79B1u;
-    default: return 0xEF93FDEDu;
-  }
+  return (phase & 2) ? ((phase & 1) ? 0xEF93FDEDu : 0x1CBE79B1u)
+                     : ((phase & 1) ? 0x1721C301u : 0x229C08B7u);
 }
 
 VX_FITQ_HD VX_FITQ_FI uint32_t k_fitq0(int phase) {
-  switch (phase & 3) {
-    case 0: return 0xA4B0A0D3u;
-    case 1: return 0x56A38BFBu;
-    case 2: return 0x67BC822Du;
-    default: return 0xED744423u;
-  }
+  return (phase & 2) ? ((phase & 1) ? 0xED744423u : 0x67BC822Du)
+                     : ((phase & 1) ? 0x56A38BFBu : 0xA4B0A0D3u);
 }
 
 VX_FITQ_HD VX_FITQ_FI uint32_t k_fitq1(int phase) {
-  switch (phase & 3) {
-    case 0: return 0xCA260199u;
-    case 1: return 0xE0A3BAE7u;
-    case 2: return 0x30541CA5u;
-    default: return 0x6764AA37u;
-  }
+  return (phase & 2) ? ((phase & 1) ? 0x6764AA37u : 0x30541CA5u)
+                     : ((phase & 1) ? 0xE0A3BAE7u : 0xCA260199u);
 }
 
 VX_FITQ_HD VX_FITQ_FI uint32_t shl_pair(uint32_t lo, uint32_t hi, int sh) {

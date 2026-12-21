@@ -31,38 +31,22 @@ namespace {
 
 constexpr float kInvSqrt128 = 0.08838834764831844f;
 __host__ __device__ __forceinline__ uint32_t sign128_word(int w) {
-  // Explicit switch avoids CUDA 12.8 sm_120a cicc -O3 miscompilation of local constexpr arrays.
-  switch (w & 3) {
-    case 0: return 0xD4B26E19u;
-    case 1: return 0x71E8A34Du;
-    case 2: return 0x2B95C6E4u;
-    default: return 0x8F4359B2u;
-  }
+  // Branchless ternary avoids both CUDA 12.8 sm_120a cicc local-array miscompiles and MSVC 19.44 switch-in-loop ICE.
+  return (w & 2) ? ((w & 1) ? 0x8F4359B2u : 0x2B95C6E4u)
+                 : ((w & 1) ? 0x71E8A34Du : 0xD4B26E19u);
 }
 
 __host__ __device__ __forceinline__ uint32_t k_syav(int p) {
-  switch (p & 3) {
-    case 0: return 0x229C08B7u;
-    case 1: return 0x1721C301u;
-    case 2: return 0x1CBE79B1u;
-    default: return 0xEF93FDEDu;
-  }
+  return (p & 2) ? ((p & 1) ? 0xEF93FDEDu : 0x1CBE79B1u)
+                 : ((p & 1) ? 0x1721C301u : 0x229C08B7u);
 }
 __host__ __device__ __forceinline__ uint32_t k_fitq0(int p) {
-  switch (p & 3) {
-    case 0: return 0xA4B0A0D3u;
-    case 1: return 0x56A38BFBu;
-    case 2: return 0x67BC822Du;
-    default: return 0xED744423u;
-  }
+  return (p & 2) ? ((p & 1) ? 0xED744423u : 0x67BC822Du)
+                 : ((p & 1) ? 0x56A38BFBu : 0xA4B0A0D3u);
 }
 __host__ __device__ __forceinline__ uint32_t k_fitq1(int p) {
-  switch (p & 3) {
-    case 0: return 0xCA260199u;
-    case 1: return 0xE0A3BAE7u;
-    case 2: return 0x30541CA5u;
-    default: return 0x6764AA37u;
-  }
+  return (p & 2) ? ((p & 1) ? 0x6764AA37u : 0x30541CA5u)
+                 : ((p & 1) ? 0xE0A3BAE7u : 0xCA260199u);
 }
 
 __host__ __device__ __forceinline__ uint32_t word_syav_fast(uint32_t x, uint32_t mult) {
