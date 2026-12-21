@@ -90,10 +90,13 @@ struct CpuNumaStripe {
 
 // Repacked contiguous (optionally multi-NUMA striped & GeGLU-routed) FFN slice owned by CPU RAM for one layer:
 struct CpuFfnSlice {
-  uint32_t type = 0;
+  uint32_t type = 0;                 // Gate quant type (and fallback for up/down when 0xFFFFFFFFu)
+  uint32_t up_type = 0xFFFFFFFFu;    // Optional distinct up quant type (heterogeneous GGUFs)
+  uint32_t down_type = 0xFFFFFFFFu;  // Optional distinct down quant type (heterogeneous GGUFs)
   int n_embd = 0;
   int n_cpu = 0;      // multiple of 128 for FITQ-128
-  size_t rb_gu = 0;   // row bytes of `[n_embd]` (`gate`, `up`, and `down_transposed`)
+  size_t rb_gu = 0;   // row bytes of `[n_embd]` (`gate` and `down_transposed`)
+  size_t rb_up = 0;   // optional distinct row bytes of `[n_embd]` (`up`; 0 = same as `rb_gu`)
   size_t rb_down = 0; // row bytes of `[n_cpu]` (`down`)
   const uint8_t* gate = nullptr;
   const uint8_t* up = nullptr;

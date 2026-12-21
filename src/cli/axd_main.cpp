@@ -63,10 +63,28 @@ uint32_t parse_type_name(std::string_view s) {
   if (s == "NVFP4" || s == "GGML_NVFP4") return static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4);
   if (s == "MXFP4") return static_cast<uint32_t>(vx::GgmlType::MXFP4);
   if (s == "MXFP8") return static_cast<uint32_t>(vx::GgmlType::MXFP8);
+  if (s == "Q4_0") return static_cast<uint32_t>(vx::GgmlType::Q4_0);
+  if (s == "Q4_1") return static_cast<uint32_t>(vx::GgmlType::Q4_1);
+  if (s == "Q5_0") return static_cast<uint32_t>(vx::GgmlType::Q5_0);
+  if (s == "Q5_1") return static_cast<uint32_t>(vx::GgmlType::Q5_1);
   if (s == "Q8_0") return static_cast<uint32_t>(vx::GgmlType::Q8_0);
+  if (s == "Q2_K") return static_cast<uint32_t>(vx::GgmlType::Q2_K);
+  if (s == "Q3_K") return static_cast<uint32_t>(vx::GgmlType::Q3_K);
+  if (s == "Q4_K") return static_cast<uint32_t>(vx::GgmlType::Q4_K);
+  if (s == "Q5_K") return static_cast<uint32_t>(vx::GgmlType::Q5_K);
+  if (s == "Q6_K") return static_cast<uint32_t>(vx::GgmlType::Q6_K);
+  if (s == "Q8_K") return static_cast<uint32_t>(vx::GgmlType::Q8_K);
+  if (s == "IQ4_NL") return static_cast<uint32_t>(vx::GgmlType::IQ4_NL);
+  if (s == "IQ4_XS") return static_cast<uint32_t>(vx::GgmlType::IQ4_XS);
+  if (s == "IQ3_S") return static_cast<uint32_t>(vx::GgmlType::IQ3_S);
+  if (s == "IQ3_XXS") return static_cast<uint32_t>(vx::GgmlType::IQ3_XXS);
+  if (s == "IQ2_S") return static_cast<uint32_t>(vx::GgmlType::IQ2_S);
+  if (s == "IQ2_XS") return static_cast<uint32_t>(vx::GgmlType::IQ2_XS);
+  if (s == "IQ2_XXS") return static_cast<uint32_t>(vx::GgmlType::IQ2_XXS);
   if (s == "F16") return static_cast<uint32_t>(vx::GgmlType::F16);
   if (s == "BF16") return static_cast<uint32_t>(vx::GgmlType::BF16);
-  vx::fail("Unknown quantization type '{}' (expected NVFP4, MXFP4, MXFP8, VTQ_T2..T5, FITQ_T2..T5, Q8_0, F16, BF16)", s);
+  if (s == "F32") return static_cast<uint32_t>(vx::GgmlType::F32);
+  vx::fail("Unknown quantization type '{}' (expected NVFP4, MXFP4, MXFP8, VTQ_T2..T5, FITQ_T2..T5, Q2_K..Q8_K, IQ2..IQ4, Q4_0..Q8_0, F16, BF16, F32)", s);
 }
 
 #if defined(AXD_HAVE_CUDA)
@@ -143,13 +161,13 @@ axd::plan::SplitPlan build_companion_drafter_plan(const axd::model::DenseModelSp
 
 void print_usage() {
   std::printf(
-      "BlackwellXceed-Dense (`bxd` v0.1.1) - Blackwell sm_120a (RTX 5060 Ti/5070/5080/5090) Native NVFP4 / MXFP4 / MXFP8 / VTQ + DFlash-2 + Vision Engine\n"
+      "BlackwellXceed-Dense (`bxd` v0.2.0) - Blackwell sm_120a (RTX 50xx/PRO 6000) & sm_121a (DGX Spark GB10) Universal Dense LLM Engine\n"
       "\n"
       "Commands:\n"
       "  bxd probe\n"
-      "      Measure local GPU (sm_120a/sm_86/sm_70), GDDR7/HBM BW, PCIe H2D/D2H BW, and Per-NUMA AVX2 RAM BW.\n"
+      "      Measure local Blackwell GPU (sm_120a/sm_121a), GDDR7/LPDDR5X BW, PCIe H2D/D2H BW, and Host RAM BW.\n"
       "  bxd plan [--model <file.gguf> | --preset muse-glimmer-30b|gemma4-31b|gemma4-12b|qwen3-32b|llama3-70b]\n"
-      "           [--card live|rtx5070-12g-win|rtx5060ti-16g-win|rtx5080-16g-win|rtx5080-16g|rtx5090-32g-win|rtx5090-32g|all-blackwell|all-sm86|all-volta]\n"
+      "           [--card live|rtx5070-12g-win|rtx5060ti-16g-win|rtx5080-16g-win|rtx5080-16g|rtx5090-32g-win|rtx5090-32g|dgx-spark-128g|all-blackwell]\n"
       "           [--attn-type NVFP4] [--ffn-type VTQ_T3P5] [--global-ffn-type NVFP4] [--head-type NVFP4]\n"
       "           [--ctx 32768] [--spec-m 16] [--drafter-mib 1270] [--vram-margin-mb 640] [--geglu-skip 0.0] [--kv-q8|--kv-f16]\n"
       "      Compute exact Windows WDDM / Linux Full-VRAM or 3-Way Hybrid + DFlash-2 split & roofline tok/s.\n"
@@ -249,7 +267,8 @@ int cmd_plan(int argc, char** argv) {
     else cards.push_back(axd::plan::make_preset_card("v100-16g"));
   } else if (card == "all-blackwell") {
     for (std::string_view slug : {"rtx5070-12g-win", "rtx5070-12g", "rtx5060ti-16g-win", "rtx5060ti-16g",
-                                  "rtx5080-16g-win", "rtx5080-16g", "rtx5090-32g-win", "rtx5090-32g"}) {
+                                  "rtx5080-16g-win", "rtx5080-16g", "rtx5090-32g-win", "rtx5090-32g",
+                                  "dgx-spark-128g"}) {
       cards.push_back(axd::plan::make_preset_card(slug));
     }
   } else if (card == "all-volta") {
@@ -1089,7 +1108,13 @@ int cmd_run(int argc, char** argv) {
 
   const bool use_chat = (chat_mode == 1) ||
                         (chat_mode == -1 && (bound.spec.family == axd::model::Family::Gemma4 ||
-                                             bound.spec.family == axd::model::Family::MuseGlimmer));
+                                             bound.spec.family == axd::model::Family::Gemma3 ||
+                                             bound.spec.family == axd::model::Family::Gemma2 ||
+                                             bound.spec.family == axd::model::Family::MuseGlimmer ||
+                                             bound.spec.family == axd::model::Family::Qwen ||
+                                             bound.spec.family == axd::model::Family::Llama ||
+                                             bound.spec.family == axd::model::Family::Mistral ||
+                                             bound.spec.family == axd::model::Family::Phi));
 
   std::unique_ptr<vx::gguf::ModelFiles> draft_mf;
   std::unique_ptr<axd::ref::RawDenseWeights> draft_rw;
@@ -1264,8 +1289,19 @@ int cmd_run(int argc, char** argv) {
     add_eos_tok("<end_of_turn>");
   } else if (bound.spec.family == axd::model::Family::Qwen) {
     add_eos_tok("<|im_end|>");
+    add_eos_tok("<|endoftext|>");
   } else if (bound.spec.family == axd::model::Family::Llama) {
     add_eos_tok("<|eot_id|>");
+    add_eos_tok("<|eom_id|>");
+  } else if (bound.spec.family == axd::model::Family::Phi) {
+    add_eos_tok("<|end|>");
+    add_eos_tok("<|endoftext|>");
+  } else if (bound.spec.family == axd::model::Family::Mistral) {
+    add_eos_tok("</s>");
+  } else {
+    add_eos_tok("<|im_end|>");
+    add_eos_tok("<|eot_id|>");
+    add_eos_tok("<|end|>");
   }
   std::vector<int32_t> all_end_toks = extra_eos;
   if (tok.eos_id() >= 0) all_end_toks.push_back(tok.eos_id());
@@ -1280,7 +1316,13 @@ int cmd_run(int argc, char** argv) {
       if (use_chat) {
         const bool already_wrapped =
             (bound.spec.family == axd::model::Family::MuseGlimmer && formatted.find("<|start|>") != std::string::npos) ||
-            (bound.spec.family == axd::model::Family::Gemma4 && formatted.find("<|turn>") != std::string::npos);
+            (bound.spec.family == axd::model::Family::Gemma4 && formatted.find("<|turn>") != std::string::npos) ||
+            ((bound.spec.family == axd::model::Family::Gemma3 || bound.spec.family == axd::model::Family::Gemma2) &&
+             formatted.find("<start_of_turn>") != std::string::npos) ||
+            (bound.spec.family == axd::model::Family::Qwen && formatted.find("<|im_start|>") != std::string::npos) ||
+            (bound.spec.family == axd::model::Family::Llama && formatted.find("<|start_header_id|>") != std::string::npos) ||
+            (bound.spec.family == axd::model::Family::Mistral && formatted.find("[INST]") != std::string::npos) ||
+            (bound.spec.family == axd::model::Family::Phi && formatted.find("<|user|>") != std::string::npos);
         if (!already_wrapped) {
           std::string user_body = formatted;
           if (!cli_encoded_images.empty()) {

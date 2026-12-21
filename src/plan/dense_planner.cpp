@@ -157,10 +157,21 @@ HardwareEnvelope envelope_from_probe(const vx::probe::Result& pr, int gpu_idx) {
     env.cc_major = g.cc_major;
     env.cc_minor = g.cc_minor;
     env.is_wddm = (g.driver_model == "WDDM");
+    env.is_unified = g.integrated || (g.cc_major == 12 && g.cc_minor == 1);
     env.vram_total_bytes = g.vram_total;
     env.vram_free_bytes = g.vram_free > 0 ? g.vram_free : static_cast<uint64_t>(g.vram_total * 0.94);
+    if (env.is_unified) {
+      if (env.vram_total_bytes == 0 && pr.mem.total > 0) env.vram_total_bytes = pr.mem.total;
+      if (env.host_ram_avail_bytes > env.vram_free_bytes && env.vram_total_bytes > 0) {
+        env.vram_free_bytes = std::min(env.vram_total_bytes, env.host_ram_avail_bytes);
+      }
+      if (env.cc_major == 12 && env.cc_minor == 1) {
+        env.gddr_bw_gbs = 255.0;  // Practical sustained LPDDR5X BW on DGX Spark GB10 (273 GB/s peak)
+        env.pcie_h2d_bw_gbs = 120.0;
+      }
+    }
     const uint64_t nvml_free = query_nvml_physical_free_vram(g.pci_bus_id, g.index);
-    if (nvml_free > 0 && nvml_free < env.vram_free_bytes) {
+    if (!env.is_unified && nvml_free > 0 && nvml_free < env.vram_free_bytes) {
       env.vram_free_bytes = nvml_free;
     }
     // Keep env.vram_free_bytes as true physical free VRAM (consistent with make_preset_card):
@@ -343,8 +354,21 @@ HardwareEnvelope make_preset_card(std::string_view slug) {
     e.pcie_h2d_bw_gbs = 48.0;
     e.cpu_avx2_bw_gbs = 65.0;
     e.cpu_workers = 16;
+  } else if (slug == "dgx-spark-128g" || slug == "dgx-spark" || slug == "gb10" || slug == "gb10-128g") {
+    e.gpu_name = "NVIDIA GB10 DGX Spark (sm_121, 128GB Unified LPDDR5X 273 GB/s)";
+    e.cc_major = 12;
+    e.cc_minor = 1;
+    e.is_wddm = false;
+    e.is_unified = true;
+    e.vram_total_bytes = 128ull * 1024 * 1024 * 1024;
+    e.vram_free_bytes = 118ull * 1024 * 1024 * 1024;
+    e.host_ram_avail_bytes = 118ull * 1024 * 1024 * 1024;
+    e.gddr_bw_gbs = 255.0;
+    e.pcie_h2d_bw_gbs = 120.0;
+    e.cpu_avx2_bw_gbs = 180.0;
+    e.cpu_workers = 20;
   } else {
-    vx::fail("make_preset_card: unknown card '{}' (expected rtx5060ti-16g, rtx5060ti-16g-win, rtx5070-12g, rtx5070-12g-win, rtx5080-16g, rtx5080-16g-win, rtx5090-32g, rtx5090-32g-win, v100-16g, rtx3060-12g, rtx3090-24g)", slug);
+    vx::fail("make_preset_card: unknown card '{}' (expected rtx5060ti-16g, rtx5060ti-16g-win, rtx5070-12g, rtx5070-12g-win, rtx5080-16g, rtx5080-16g-win, rtx5090-32g, rtx5090-32g-win, dgx-spark-128g, v100-16g, rtx3060-12g, rtx3090-24g)", slug);
   }
   return e;
 }
@@ -355,8 +379,13 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   p.opts = opts;
   p.layers.resize(m.n_layer);
 
-  // 1. Strict physical GDDR6 WDDM safety margin (prevents Windows WDDM from silently paging weights to PCIe shared RAM!).
-  const uint64_t margin = hw.is_wddm ? opts.wddm_margin_bytes : (256ull * 1024 * 1024);
+  // 1. Strict physical GDDR / Unified LPDDR5X safety margin:
+  //    - Unified memory (DGX Spark GB10): reserve 2 GiB OS + page-cache headroom so Linux OOM killer never triggers.
+  //    - Windows WDDM: reserve opts.wddm_margin_bytes (640 MiB default) to avoid silent PCIe shared-RAM paging.
+  //    - Discrete Linux TCC/GDDR: reserve 256 MiB driver headroom.
+  const uint64_t margin = hw.is_unified
+                              ? (2048ull * 1024 * 1024)
+                              : (hw.is_wddm ? opts.wddm_margin_bytes : (256ull * 1024 * 1024));
   const uint64_t cap_total = (hw.vram_total_bytes > margin) ? (hw.vram_total_bytes - margin) : 0;
   const uint64_t free_safe = (hw.vram_free_bytes > margin) ? (hw.vram_free_bytes - margin) : (hw.vram_free_bytes / 2);
   p.usable_vram_budget = std::min(cap_total, free_safe);
@@ -438,11 +467,21 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
     }
   }
 
-  // 4. Hybrid FFN split across VRAM, Async PCIe DMA (GPU), and Dual-NUMA INT8-AVX2 (CPU, FITQ-only).
-  // Non-FITQ types (NVFP4/VTQ) lack pre-unpacked INT8 AVX2 CPU kernels and fall back to slow scalar dequant on CPU,
-  // so route 100% of spilled NVFP4/VTQ blocks through fast GPU PCIe DMA SP/QP slabs instead of scalar CPU offload!
-  const bool ffn_is_fitq = (m.ffn_type >= static_cast<uint32_t>(vx::GgmlType::FITQ_T2) &&
-                            m.ffn_type <= static_cast<uint32_t>(vx::GgmlType::FITQ_T5));
+  // 4. Hybrid FFN split across VRAM, Async PCIe DMA (GPU), and Dual-NUMA INT8-AVX2 (CPU, homogeneous FITQ-only).
+  // Non-FITQ types (NVFP4/VTQ/standard GGUF) lack pre-unpacked INT8 AVX2 CPU kernels and fall back to scalar dequant on CPU,
+  // so route 100% of spilled blocks through fast GPU PCIe DMA slabs instead of scalar CPU offload!
+  bool ffn_is_fitq = (m.n_layer > 0) && ((m.n_embd % 128) == 0);
+  for (int l = 0; l < m.n_layer && ffn_is_fitq; ++l) {
+    const auto& ls = m.layers[l];
+    const uint32_t gt = ls.eff_ffn_gate_type();
+    const uint32_t ut = ls.eff_ffn_up_type();
+    const uint32_t dt = ls.eff_ffn_down_type();
+    if (gt != ut || gt != dt || (ls.n_ff % 128) != 0 ||
+        gt < static_cast<uint32_t>(vx::GgmlType::FITQ_T2) ||
+        gt > static_cast<uint32_t>(vx::GgmlType::FITQ_T5)) {
+      ffn_is_fitq = false;
+    }
+  }
   const bool allow_cpu_ffn = opts.enable_cpu_avx2_overlap && (ffn_is_fitq || !opts.enable_pcie_dma_overlap);
   const double skip_r = (ffn_is_fitq && m.act == model::ActKind::GeGLU)
                             ? std::clamp(opts.cpu_geglu_skip_ratio, 0.0, 0.85)
@@ -451,11 +490,31 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
 
   int64_t total_blocks_all = 0;
   for (int l = 0; l < m.n_layer; ++l) {
-    if (m.layers[l].n_ff % 128 != 0) {
-      vx::fail("dense_planner: layer {} n_ff={} must be divisible by 128", l, m.layers[l].n_ff);
+    const int n_ff = m.layers[l].n_ff;
+    const auto ti_dn = vx::ggml_type_info(m.layers[l].eff_ffn_down_type());
+    const int down_be = (ti_dn.has_value() && ti_dn->block_elems > 0) ? static_cast<int>(ti_dn->block_elems) : 1;
+    if (n_ff <= 0 || (n_ff % down_be) != 0) {
+      vx::fail("dense_planner: layer {} has invalid n_ff={} (must be positive multiple of ffn_down block_elems={})",
+               l, n_ff, down_be);
+    }
+    int unit = 128;
+    if (down_be >= 256 && (n_ff % down_be) == 0) {
+      unit = down_be;  // K-quants & I-quants require 256-elem superblock column alignment on W_down!
+    } else if ((n_ff % 128) == 0 && (128 % down_be) == 0) {
+      unit = 128;      // Exact 128-neuron blocks for NVFP4 W4A4 / FITQ / VTQ / Q8_0 / Q4_0 / F16
+    } else {
+      unit = 0;
+      for (int cand : {128, 64, 32, down_be}) {
+        if (cand > 0 && cand >= down_be && (cand % down_be) == 0 && (n_ff % cand) == 0) {
+          unit = cand;
+          break;
+        }
+      }
+      if (unit <= 0) unit = n_ff;
     }
     p.layers[l].layer_idx = l;
-    p.layers[l].total_ffn_blocks128 = m.layers[l].n_ff / 128;
+    p.layers[l].ffn_unit_neurons = unit;
+    p.layers[l].total_ffn_blocks128 = n_ff / unit;
     total_blocks_all += p.layers[l].total_ffn_blocks128;
   }
 
@@ -701,7 +760,7 @@ std::string format_split_plan(const model::DenseModelSpec& m, const SplitPlan& p
 
   std::string out;
   out += std::format("================================================================================\n");
-  out += std::format(" BlackwellXceed-Dense v0.1 (`bxd`) sm_120a Full-VRAM & 3-Way Hybrid Plan\n");
+  out += std::format(" BlackwellXceed-Dense v0.2 (`bxd`) sm_120a / sm_121a Full-VRAM & Hybrid Plan\n");
   out += std::format("================================================================================\n");
   out += std::format(" Model          : {} ({}, {}, {:.2f}B params, {} layers)\n",
                      m.name, model::family_name(m.family), model::act_name(m.act),
@@ -715,17 +774,21 @@ std::string format_split_plan(const model::DenseModelSpec& m, const SplitPlan& p
                         m.ffn_type <= static_cast<uint32_t>(vx::GgmlType::VTQ_T5));
   const bool attn_vtq = (m.attn_type >= static_cast<uint32_t>(vx::GgmlType::VTQ_T2) &&
                          m.attn_type <= static_cast<uint32_t>(vx::GgmlType::VTQ_T5));
+  const bool ffn_fitq = (m.ffn_type >= static_cast<uint32_t>(vx::GgmlType::FITQ_T2) &&
+                         m.ffn_type <= static_cast<uint32_t>(vx::GgmlType::FITQ_T5));
   const char* tier_tag = (attn_nvfp4 && ffn_nvfp4)
                              ? "NVFP4 (Pure Blackwell FP4)"
                              : ((attn_nvfp4 && ffn_vtq)
                                     ? "NVFP4+VTQ (Blackwell Consumer Hybrid)"
-                                    : ((attn_vtq && ffn_vtq) ? "VTQ (100% VTQ 1.0)" : "Mixed/FITQ"));
+                                    : ((attn_vtq && ffn_vtq)
+                                           ? "VTQ (100% VTQ 1.0)"
+                                           : (ffn_fitq ? "Mixed/FITQ" : "Standard GGUF")));
   out += std::format(" Weight Recipe  : [{}] Attn={} | LocalFFN={} | GlobalFFN={} | Eff={:.2f} bpw ({:.2f} GiB)\n",
                      tier_tag, vx::ggml_type_name(m.attn_type), vx::ggml_type_name(m.ffn_type),
                      vx::ggml_type_name(m.global_ffn_type), m.effective_bpw(), gib(m.total_model_bytes()));
   out += std::format(" Target GPU     : {} | Usable {:.2f} / {:.2f} GiB ({})\n",
                      p.hw.gpu_name, gib(p.usable_vram_budget), gib(p.hw.vram_total_bytes),
-                     p.hw.is_wddm ? "WDDM Guard" : "Linux TCC/HBM2");
+                     p.hw.is_unified ? "Unified LPDDR5X" : (p.hw.is_wddm ? "WDDM Guard" : "Linux TCC/GDDR"));
   out += std::format(" Bandwidths     : HBM/GDDR {:.1f} GB/s | PCIe H2D {:.2f} GB/s | NUMA[{}] INT8-AVX2 {:.1f} GB/s ({} cores)\n",
                      p.hw.gddr_bw_gbs, p.hw.pcie_h2d_bw_gbs, numa_str, p.hw.cpu_avx2_bw_gbs, p.hw.cpu_workers);
   out += std::format("--------------------------------------------------------------------------------\n");
@@ -768,9 +831,11 @@ std::string format_split_plan(const model::DenseModelSpec& m, const SplitPlan& p
                      p.est_spec_code_tok_s, p.opts.spec_window_m);
   out += std::format("   - Pure Prefill (4K)      : {:6.0f} tok/s  ({})\n",
                      p.est_prefill_tok_s,
-                     (p.hw.cc_major >= 12) ? "Blackwell sm_120a NVFP4 W4A4 / MXFP8 Tensor Core"
-                                           : ((p.hw.cc_major == 7) ? "Volta sm_70 FP16 WMMA Tensor Core"
-                                                                   : "Double-Buffered H2D + Tensor Core"));
+                     (p.hw.cc_major >= 12)
+                         ? ((p.hw.cc_minor == 1) ? "Blackwell sm_121a (DGX Spark) NVFP4 / FP16 Tensor Core"
+                                                 : "Blackwell sm_120a NVFP4 W4A4 / MXFP8 / FP16 Tensor Core")
+                         : ((p.hw.cc_major == 7) ? "Volta sm_70 FP16 WMMA Tensor Core"
+                                                 : "Double-Buffered H2D + Tensor Core"));
   out += std::format("================================================================================\n");
   return out;
 }

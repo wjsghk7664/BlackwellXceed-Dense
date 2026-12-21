@@ -5,15 +5,15 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/tag/v0.1.1"><img src="https://img.shields.io/badge/release-v0.1.1-2563EB.svg" alt="Release v0.1.1" /></a>
-  <a href="#빠른-시작"><img src="https://img.shields.io/badge/CUDA-Blackwell%20sm__120a-0D9488.svg" alt="CUDA Blackwell sm_120a" /></a>
-  <a href="#huggingface-사전-양자화-모델"><img src="https://img.shields.io/badge/HuggingFace-Win16G%20%7C%20Win12G%20NVFP4%2BVTQ-F59E0B.svg" alt="HF Models" /></a>
+  <a href="https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/tag/v0.2.0"><img src="https://img.shields.io/badge/release-v0.2.0-2563EB.svg" alt="Release v0.2.0" /></a>
+  <a href="#빠른-시작"><img src="https://img.shields.io/badge/CUDA-Blackwell%20sm__120a%20%7C%20sm__121a-0D9488.svg" alt="CUDA Blackwell sm_120a / sm_121a" /></a>
+  <a href="#huggingface-사전-양자화-모델"><img src="https://img.shields.io/badge/Formats-NVFP4%20%7C%20VTQ%20%7C%2028%20GGUF-F59E0B.svg" alt="Quant Formats" /></a>
   <a href="#멀티모달-비전-50l-qat-mxfp8--nvfp4"><img src="https://img.shields.io/badge/Vision-50L%20QAT%20MXFP8%20VLM-7C3AED.svg" alt="Vision" /></a>
   <a href="#rtx-5090-32gb-실측-벤치마크-순수-nvfp4"><img src="https://img.shields.io/badge/DFlash--2-1,034.5%20tok%2Fs%20무손실-059669.svg" alt="DFlash-2 1034.5 tok/s" /></a>
 </p>
 
-**BlackwellXceed-Dense (`bxd`)**는 **NVIDIA Blackwell (`sm_120a`)** GPU 전용 네이티브 C++20/CUDA 추론 엔진입니다.
-소비자용 **12 GB / 16 GB Windows WDDM** 카드(`RTX 5070`, `RTX 5060 Ti`, `RTX 5080`)부터 플래그십 **32 GB+**(`RTX 5090`, `RTX PRO 6000`)까지 외부 드라이버 API/TMA 의존성 없이 **30B Dense VLM (`Muse-Glimmer-1.5-30B`) + 5레이어 `DFlash-2` + 50레이어 비전**을 실행합니다.
+**BlackwellXceed-Dense (`bxd`)**는 **NVIDIA Blackwell (`sm_120a` & `sm_121a`)** GPU 전용 네이티브 C++20/CUDA 추론 엔진입니다.
+소비자용 **12 GB / 16 GB Windows WDDM** 카드(`RTX 5070`, `RTX 5060 Ti`, `RTX 5080`), 플래그십 **32 GB+**(`RTX 5090`, `RTX PRO 6000`), 그리고 **NVIDIA DGX Spark (`GB10`, `sm_121a` ARM64 128 GB 통합 메모리)**까지 지원하며, **모든 표준 Dense 트랜스포머 GGUF 모델**(`Muse-Glimmer`, `Gemma 2/3/4`, `Llama 3/3.1/3.2/3.3/4`, `Qwen 2/2.5/3`, `Mistral`/`Ministral`/`Devstral`/`Codestral`, `Phi-3/4`, `DeepSeek-R1-Distill`, `EXAONE`, `Cohere`)과 **28종 표준 GGML 양자화 포맷(`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`, `IQ4_XS`, `BF16` 등)** 및 Blackwell 특화 **`NVFP4`/`VTQ`/`MXFP4`/`MXFP8`** 고속 경로를 **Windows MSVC**, **Linux x86_64**, **Linux ARM64 (`aarch64`)**에서 외부 드라이버 API/TMA 의존성 없이 실행합니다.
 
 **빠른 이동:** [빠른 시작](#빠른-시작) · [사전 양자화 모델](#huggingface-사전-양자화-모델) · [핵심 아키텍처](#핵심-아키텍처) · [VRAM · 컨텍스트 용량](#vram-배치-및-최대-int8-kv-용량-0-오프로딩) · [RTX 5090 벤치마크](#rtx-5090-32gb-실측-벤치마크-순수-nvfp4) · [RTX 5060 Ti 벤치마크](#rtx-5060-ti-16gb-실측-벤치마크-16-gb--12-gb-티어) · [비전](#멀티모달-비전-50l-qat-mxfp8--nvfp4)
 
@@ -36,13 +36,13 @@
 
 ## 빠른 시작
 
-### 1. 사전 빌드 바이너리 (`v0.1.1`) 또는 소스 빌드
+### 1. 사전 빌드 바이너리 (`v0.2.0`) 또는 소스 빌드
 
-#### Linux (`x86_64`, CUDA 12.8+, GCC 13)
+#### Linux (`x86_64`, RTX 50xx / PRO 6000 `sm_120a`, CUDA 12.8+, GCC 13)
 
 ```bash
 # 방법 A: Blackwell sm_120a 사전 빌드 바이너리
-curl -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.1.1/bxd-linux-x86_64-sm120a -o bxd
+curl -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.2.0/bxd-linux-x86_64-sm120a -o bxd
 chmod +x bxd
 export BXD=./bxd
 
@@ -57,11 +57,28 @@ export BXD=./build-cuda/bxd
 "$BXD" kcheck --device 0
 ```
 
-#### Windows (`x64`, MSVC + CUDA 12.8+, PowerShell)
+#### NVIDIA DGX Spark (`aarch64` / ARM64, GB10 `sm_121a` 128 GB 통합 메모리, CUDA 12.9+)
+
+```bash
+# 방법 A: Blackwell sm_121a ARM64 사전 빌드 바이너리
+curl -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.2.0/bxd-linux-aarch64-sm121a -o bxd
+chmod +x bxd
+export BXD=./bxd
+
+# 방법 B: 소스 빌드 (CUDA 12.9+ ARM64 환경에서 121a-real 자동 선택)
+cmake -S . -B build-spark -DCMAKE_BUILD_TYPE=Release -DBXD_CUDA=ON -DBXD_WERROR=ON
+cmake --build build-spark -j
+export BXD=./build-spark/bxd
+
+# 표준 Dense GGUF 실행 예시 (Llama 3.3 70B / Qwen3-32B Q4_K_M / Gemma 3 / Phi-4 등)
+"$BXD" serve --model ./Llama-3.3-70B-Instruct-Q4_K_M.gguf --ctx 32768 --port 8080
+```
+
+#### Windows (`x64`, RTX 50xx `sm_120a`, MSVC + CUDA 12.8+, PowerShell)
 
 ```powershell
 # 방법 A: Windows x64 Blackwell sm_120a 사전 빌드 바이너리
-curl.exe -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.1.1/bxd-win64-sm120a.exe -o bxd.exe
+curl.exe -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.2.0/bxd-win64-sm120a.exe -o bxd.exe
 
 # 방법 B: 소스 빌드
 cmake -S . -B build-cuda -DBXD_CUDA=ON -DBXD_CUDA_ARCH=120a-real -DBXD_WERROR=ON
@@ -143,7 +160,12 @@ BXD_W4A4_MODE=2 "$BXD" run \
 ### 3. `DFlash-2` 투기 디코딩 · 툴콜링 · 서빙
 - **CUDA Graph SpecTree (`B=16`)**: 배치 불변 검증(`spec_mm=0/16`) 및 무장벽 `k_flash_tree_attention_d128`.
 - **기본 엄격 무손실 (`relax=0.0`)**: 자동 도메인 라우터(`--reasoning-effort auto`), 옵트인 가변 완화(`--relax 0.30 --relax-prose 0.10`), Byte-Trie JSON 스키마 문법.
-- **완전한 OpenAI / MCP 서빙**: 툴콜링(`tools`, `tool_choice`, `tool_calls`, `role: "tool"`, SSE 스트리밍), `0%` 누수 다중 세그먼트 추론 분리, 전체 샘플링 필터(`top_p`/`top_k`/`min_p`/페널티).
+- **완전한 OpenAI / MCP 서빙**: Muse-Glimmer (`<atem:function_calls>`) 및 범용 Dense 모델(Hermes/Qwen `<tool_call>`) 툴콜링(`tools`, `tool_choice`, `tool_calls`, `role: "tool"`, SSE 스트리밍), `0%` 누수 다중 세그먼트·`<think>...</think>` 추론 분리, 전체 샘플링 필터(`top_p`/`top_k`/`min_p`/페널티).
+
+### 4. 범용 Dense GGUF & DGX Spark (`sm_121a`) 지원 (`v0.2.0`)
+- **28종 표준 GGML 양자화 포맷 전면 지원**: `F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q8_1`, `Q1_0`, `Q2_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`, `TQ1_0`, `TQ2_0`를 Blackwell GPU 네이티브 커널(`k_ggml_gemv_sm120` 디코드 + cuBLAS FP16 스트립 텐서 코어 프리필) 및 CPU 레퍼런스로 직접 실행합니다. 텐서별 혼합 양자화(`Q4_K_M`, `Q5_K_M`, `Q3_K_M` 등)를 지원하며 기존 특화 `NVFP4`/`VTQ`/`MXFP` 고속 경로에는 일절 영향이 없습니다.
+- **범용 Dense 트랜스포머 모델**: `Muse-Glimmer`, `Gemma 2/3/4`, `Llama 3/3.1/3.2/3.3/4`, `Qwen 2/2.5/3`, `Mistral`/`Ministral`/`Devstral`/`Codestral`, `Phi-3/4`(융합 `attn_qkv`·`ffn_up` 지원), `DeepSeek-R1-Distill`, `EXAONE`, `Cohere`/`Command-R` 등을 바로 실행할 수 있으며 `Linear`/`Llama-3`/`YaRN` RoPE 스케일링 및 임의의 `head_dim <= 512`를 지원합니다. *(Dense 전용 엔진으로 MoE 및 순환형/SSM 아키텍처는 지원 대상에서 제외됩니다.)*
+- **NVIDIA DGX Spark (`GB10`, `sm_121a` ARM64)**: Linux `aarch64` 네이티브 빌드 및 릴리즈 바이너리(`bxd-linux-aarch64-sm121a`), 통합 메모리 플래너(`dgx-spark-128g`, 페이지 캐시 회수 반영 및 2 GiB OS 여유 확보), 256원소 K/I-quant 정렬을 지원합니다.
 
 ---
 

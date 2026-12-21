@@ -52,6 +52,12 @@ RawDenseWeights make_synthetic_muse_glimmer_fitq(int n_layer, int n_embd, int n_
                                                  uint32_t fitq_type, int swa_window = 8, bool use_gpu_encoder = true,
                                                  uint32_t ffn_type_override = 0);
 
+// Synthetic heterogeneous standard-GGUF Dense model (mixed Q4_K / Q6_K / Q8_0 / BF16 / F16 per-tensor quants,
+// configurable head_dim, n_ff, and RoPE scaling mode) for universal Dense parity verification.
+RawDenseWeights make_synthetic_heterogeneous_dense(
+    int n_layer, int n_embd, int n_ff, int n_vocab, int head_dim = 128,
+    model::RopeScalingType rope_scaling = model::RopeScalingType::None);
+
 // Golden single-token FP32 CPU reference runner with exact KV cache (supports Muse Glimmer & Gemma 4).
 class GoldenCpuReference {
  public:

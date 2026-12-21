@@ -1627,6 +1627,147 @@ int run_gpu_kcheck(int device) {
     }
   }
 
+  // ---- Suite 6: Standard GGML 28-Format Blackwell GPU Kernels (M=1 Warp GEMV + M=32 cuBLAS Strip) & Heterogeneous Dense ----
+  {
+    const uint32_t ggml_types[] = {
+        static_cast<uint32_t>(vx::GgmlType::F16),
+        static_cast<uint32_t>(vx::GgmlType::BF16),
+        static_cast<uint32_t>(vx::GgmlType::Q4_0),
+        static_cast<uint32_t>(vx::GgmlType::Q4_1),
+        static_cast<uint32_t>(vx::GgmlType::Q5_0),
+        static_cast<uint32_t>(vx::GgmlType::Q5_1),
+        static_cast<uint32_t>(vx::GgmlType::Q8_0),
+        static_cast<uint32_t>(vx::GgmlType::Q8_1),
+        static_cast<uint32_t>(vx::GgmlType::Q2_K),
+        static_cast<uint32_t>(vx::GgmlType::Q3_K),
+        static_cast<uint32_t>(vx::GgmlType::Q4_K),
+        static_cast<uint32_t>(vx::GgmlType::Q5_K),
+        static_cast<uint32_t>(vx::GgmlType::Q6_K),
+        static_cast<uint32_t>(vx::GgmlType::IQ4_NL),
+        static_cast<uint32_t>(vx::GgmlType::IQ4_XS),
+        static_cast<uint32_t>(vx::GgmlType::IQ3_S),
+        static_cast<uint32_t>(vx::GgmlType::IQ2_XS),
+        static_cast<uint32_t>(vx::GgmlType::IQ1_S),
+        static_cast<uint32_t>(vx::GgmlType::TQ1_0),
+        static_cast<uint32_t>(vx::GgmlType::TQ2_0),
+    };
+    const int N_g = 64;   // Aligned multiple of 8 so M=32 exercises k_unpack_ggml_strip_f16 + cuBLAS Tensor Core
+    const int K_g = 512;
+    const int M_g = 32;
+    std::vector<float> xg_h(static_cast<size_t>(M_g) * K_g);
+    for (float& v : xg_h) v = nd(rng) * 3.0f;
+    std::vector<__half> xg_f16(xg_h.size());
+    for (size_t i = 0; i < xg_h.size(); ++i) xg_f16[i] = __float2half_rn(xg_h[i]);
+
+    float *dg_x = nullptr, *dg_y1 = nullptr, *dg_y32 = nullptr;
+    __half* dg_x16 = nullptr;
+    void* dg_scr = nullptr;
+    const size_t scr_bytes = static_cast<size_t>(K_g) * sizeof(__half) * 64;
+    (void)cudaMalloc(&dg_x, xg_h.size() * sizeof(float));
+    (void)cudaMalloc(&dg_x16, xg_f16.size() * sizeof(__half));
+    (void)cudaMalloc(&dg_y1, static_cast<size_t>(N_g) * sizeof(float));
+    (void)cudaMalloc(&dg_y32, static_cast<size_t>(M_g) * N_g * sizeof(float));
+    (void)cudaMalloc(&dg_scr, scr_bytes);
+    (void)cudaMemcpy(dg_x, xg_h.data(), xg_h.size() * sizeof(float), cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(dg_x16, xg_f16.data(), xg_f16.size() * sizeof(__half), cudaMemcpyHostToDevice);
+
+    int ggml_pass_cnt = 0;
+    int ggml_total_cnt = 0;
+    for (uint32_t tp : ggml_types) {
+      ++ggml_total_cnt;
+      const size_t rb = vx::quant::row_bytes(tp, K_g);
+      std::vector<uint8_t> w_raw(static_cast<size_t>(N_g) * rb);
+      for (size_t i = 0; i < w_raw.size(); ++i) {
+        // Fill with finite, varied bytes avoiding FP16/BF16 Inf/NaN exponents (0x7C..0x7F / 0xFC..0xFF):
+        uint8_t b = static_cast<uint8_t>(rng() & 0xFFu);
+        if ((b & 0x7Cu) == 0x7Cu) b &= 0x3Fu;
+        w_raw[i] = b;
+      }
+      // Guarantee non-zero well-scaled FP16 headers for K/I/Q blocks
+      std::vector<float> y_ref32(static_cast<size_t>(M_g) * N_g, 0.0f);
+      std::vector<float> row_dq(static_cast<size_t>(K_g));
+      for (int r = 0; r < N_g; ++r) {
+        vx::quant::dequant_row(tp, w_raw.data() + static_cast<size_t>(r) * rb, K_g, row_dq.data());
+        for (int m = 0; m < M_g; ++m) {
+          double acc = 0.0;
+          for (int k = 0; k < K_g; ++k) acc += static_cast<double>(row_dq[k]) * xg_h[static_cast<size_t>(m) * K_g + k];
+          y_ref32[static_cast<size_t>(m) * N_g + r] = static_cast<float>(acc);
+        }
+      }
+      uint8_t* dg_w = nullptr;
+      (void)cudaMalloc(&dg_w, w_raw.size() + 64);
+      (void)cudaMemset(dg_w + w_raw.size(), 0, 64);
+      (void)cudaMemcpy(dg_w, w_raw.data(), w_raw.size(), cudaMemcpyHostToDevice);
+
+      kern::gpu::launch_dense_linear_cuda(nullptr, tp, dg_w, rb, N_g, K_g, dg_x, K_g, nullptr, nullptr, nullptr,
+                                          1, dg_y1, N_g, false, /*exact_fp32=*/true, /*allow_tc=*/true,
+                                          dg_x16, /*force_wmma_fp16=*/true, dg_scr, scr_bytes, false);
+      kern::gpu::launch_dense_linear_cuda(nullptr, tp, dg_w, rb, N_g, K_g, dg_x, K_g, nullptr, nullptr, nullptr,
+                                          M_g, dg_y32, N_g, false, /*exact_fp32=*/false, /*allow_tc=*/true,
+                                          dg_x16, /*force_wmma_fp16=*/true, dg_scr, scr_bytes, false);
+      (void)cudaDeviceSynchronize();
+
+      std::vector<float> h_y1(N_g), h_y32(static_cast<size_t>(M_g) * N_g);
+      (void)cudaMemcpy(h_y1.data(), dg_y1, h_y1.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      (void)cudaMemcpy(h_y32.data(), dg_y32, h_y32.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      (void)cudaFree(dg_w);
+
+      std::vector<float> y_ref1(y_ref32.begin(), y_ref32.begin() + N_g);
+      const double c1 = cosine_similarity(y_ref1, h_y1);
+      const double c32 = cosine_similarity(y_ref32, h_y32);
+      const bool ok_t = (c1 > 0.99999) && (c32 > 0.9999);
+      if (ok_t) {
+        ++ggml_pass_cnt;
+      } else {
+        ++failures;
+        std::printf(" [FAIL] Standard GGML %-8s (N=%d, K=%d): M=1 cos=%.7f | M=32 cos=%.7f\n",
+                    std::string(vx::ggml_type_name(tp)).c_str(), N_g, K_g, c1, c32);
+      }
+    }
+    (void)cudaFree(dg_x); (void)cudaFree(dg_x16); (void)cudaFree(dg_y1); (void)cudaFree(dg_y32); (void)cudaFree(dg_scr);
+    std::printf(" [%s] Standard GGML GPU Kernels (M=1 Warp GEMV + M=32 cuBLAS Strip): %d/%d formats passed\n",
+                (ggml_pass_cnt == ggml_total_cnt) ? "PASS" : "FAIL", ggml_pass_cnt, ggml_total_cnt);
+
+    // End-to-End Heterogeneous Mixed-Quant Dense Model (Q4_K/Q6_K/IQ4_XS/Q8_0/BF16, head_dim=80 Linear & head_dim=128 YaRN)
+    for (int mode = 0; mode < 2; ++mode) {
+      const int hd = (mode == 0) ? 80 : 128;
+      const auto rscale = (mode == 0) ? model::RopeScalingType::Linear : model::RopeScalingType::Yarn;
+      const auto syn_het = ref::make_synthetic_heterogeneous_dense(2, 256, 512, 64, hd, rscale);
+      plan::SplitPlan hp{};
+      hp.attn_layers_in_vram = syn_het.spec.n_layer;
+      hp.pinned_head_vram_bytes = syn_het.spec.bytes_head + syn_het.spec.bytes_norms;
+      hp.layers.resize(2);
+      for (int l = 0; l < 2; ++l) {
+        hp.layers[l].layer_idx = l;
+        hp.layers[l].attn_in_vram = true;
+        hp.layers[l].ffn_unit_neurons = 256;
+        hp.layers[l].total_ffn_blocks128 = 2;
+        hp.layers[l].vram_ffn_blocks128 = 2;
+      }
+      ref::GoldenCpuReference het_gold(syn_het, 64, /*kv_int8=*/true);
+      engine::EngineConfig hcfg;
+      hcfg.device = device;
+      hcfg.max_context = 64;
+      engine::HybridDenseEngine het_eng(syn_het, hp, hcfg);
+
+      const std::vector<int32_t> htoks = {2, 9, 17, 25, 33, 41, 17, 25, 55, 11};
+      std::vector<float> rl(64), gl(64), pl(64);
+      double max_kl_h = 0.0;
+      for (int32_t tk : htoks) {
+        het_gold.forward_token(tk, rl.data());
+        (void)het_eng.decode_one(tk, gl.data());
+        max_kl_h = std::max(max_kl_h, kl_divergence_logits(rl.data(), gl.data(), 64));
+      }
+      het_eng.reset_kv();
+      (void)het_eng.prefill(htoks, pl.data());
+      const double pf_kl_h = kl_divergence_logits(rl.data(), pl.data(), 64);
+      const bool ok_het = (max_kl_h < 2e-3) && (pf_kl_h < 2e-3);
+      if (!ok_het) ++failures;
+      std::printf(" [%s] Heterogeneous Mixed-GGUF Dense (head_dim=%d, %s RoPE): decode_KL=%.2e, prefill_KL=%.2e\n",
+                  ok_het ? "PASS" : "FAIL", hd, (mode == 0) ? "Linear" : "YaRN", max_kl_h, pf_kl_h);
+    }
+  }
+
   std::printf("================================================================================\n");
   std::printf(" kcheck summary: %d failure(s)\n", failures);
   std::printf("================================================================================\n");

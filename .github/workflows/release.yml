@@ -1,10 +1,10 @@
-name: Release Binaries (Blackwell sm_120a)
+name: Release Binaries (Blackwell sm_120a & DGX Spark sm_121a)
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build & attach assets (e.g. v0.1.1)"
+        description: "Release tag to build & attach assets (e.g. v0.2.0)"
         required: true
         type: string
   push:
@@ -61,6 +61,53 @@ jobs:
         with:
           name: bxd-linux-x86_64-sm120a
           path: dist/bxd-linux-x86_64-sm120a
+
+  build-linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Install CUDA 13.0 SBSA Compiler & Runtime Dev (sm_121a)
+        run: |
+          set -euo pipefail
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build cuda-nvcc-13-0 cuda-cudart-dev-13-0 cuda-cccl-13-0 cuda-crt-13-0
+          echo "/usr/local/cuda-13.0/bin" >> "$GITHUB_PATH"
+          echo "CUDA_PATH=/usr/local/cuda-13.0" >> "$GITHUB_ENV"
+          echo "CUDAToolkit_ROOT=/usr/local/cuda-13.0" >> "$GITHUB_ENV"
+
+      - name: Configure & Build DGX Spark sm_121a ARM64 (-Werror)
+        run: |
+          set -euo pipefail
+          nvcc --version
+          g++ --version | head -n 1
+          cmake -S . -B build-cuda -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBXD_CUDA=ON \
+            -DBXD_CUDA_ARCH=121a-real \
+            -DBXD_WERROR=ON
+          cmake --build build-cuda --target bxd bxd-host-tests -j
+
+      - name: Run Unit Tests
+        run: ./build-cuda/bxd-host-tests
+
+      - name: Stage Linux ARM64 Binary
+        run: |
+          mkdir -p dist
+          cp build-cuda/bxd dist/bxd-linux-aarch64-sm121a
+          chmod +x dist/bxd-linux-aarch64-sm121a
+          ls -lh dist/bxd-linux-aarch64-sm121a
+
+      - name: Upload Linux ARM64 Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bxd-linux-aarch64-sm121a
+          path: dist/bxd-linux-aarch64-sm121a
 
   build-windows:
     runs-on: windows-2022
@@ -121,7 +168,7 @@ jobs:
           path: dist/bxd-win64-sm120a.exe
 
   publish-assets:
-    needs: [build-linux, build-windows]
+    needs: [build-linux, build-linux-arm64, build-windows]
     runs-on: ubuntu-24.04
     steps:
       - name: Download Artifacts
@@ -137,10 +184,10 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          chmod +x bxd-linux-x86_64-sm120a
-          sha256sum bxd-linux-x86_64-sm120a bxd-win64-sm120a.exe > SHA256SUMS.txt
+          chmod +x bxd-linux-x86_64-sm120a bxd-linux-aarch64-sm121a
+          sha256sum bxd-linux-x86_64-sm120a bxd-linux-aarch64-sm121a bxd-win64-sm120a.exe > SHA256SUMS.txt
           cat SHA256SUMS.txt
           if ! gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release create "$TAG_NAME" --repo "$GITHUB_REPOSITORY" --title "BlackwellXceed-Dense $TAG_NAME" --generate-notes
           fi
-          gh release upload "$TAG_NAME" --repo "$GITHUB_REPOSITORY" bxd-linux-x86_64-sm120a bxd-win64-sm120a.exe SHA256SUMS.txt --clobber
+          gh release upload "$TAG_NAME" --repo "$GITHUB_REPOSITORY" bxd-linux-x86_64-sm120a bxd-linux-aarch64-sm121a bxd-win64-sm120a.exe SHA256SUMS.txt --clobber

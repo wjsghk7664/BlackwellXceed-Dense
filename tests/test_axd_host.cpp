@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "core/ggml_types.h"
+#include "gguf/gguf.h"
 #include "kern/cpu_fitq_avx2.h"
 #include "model/dense_model.h"
 #include "plan/dense_planner.h"
@@ -1433,7 +1434,15 @@ void test_v011_quant_and_ref_regression() {
       for (int r = 0; r < H; ++r) {
         vx::quant::encode_fitq128_host_test(tp, fd.data() + r * N_CPU, N_CPU, qd.data() + r * rb_dn);
       }
-      axd::kern::cpu::CpuFfnSlice sl{tp, H, N_CPU, rb_gu, rb_dn, qg.data(), qu.data(), qd.data()};
+      axd::kern::cpu::CpuFfnSlice sl{};
+      sl.type = tp;
+      sl.n_embd = H;
+      sl.n_cpu = N_CPU;
+      sl.rb_gu = rb_gu;
+      sl.rb_down = rb_dn;
+      sl.gate = qg.data();
+      sl.up = qu.data();
+      sl.down = qd.data();
       std::vector<float> y_fast(H, 0.0f), y_fp32(H, 0.0f);
       axd::kern::cpu::CpuFfnPool pool_fast(2, {}, false);
       axd::kern::cpu::CpuFfnPool pool_fp32(2, {}, true);
@@ -1713,6 +1722,458 @@ void test_v011_platform_utf8_and_mapped_file() {
   std::printf(" [PASS] v0.1.1 Platform UTF-8 Paths, MappedFile tiny-file advise_willneed & env_utf8\n");
 }
 
+void test_dense_multimodel_rope_and_presets() {
+  const auto g12 = axd::model::make_preset_spec("gemma4-12b");
+  AXD_EXPECT(g12.ctx_train == 262144, "gemma4-12b preset ctx_train == 262144");
+  AXD_EXPECT(g12.layers.size() == 48 && g12.layers[0].n_head_kv == 8 && g12.layers[5].n_head_kv == 1,
+             "gemma4-12b preset uses 8 SWA KV heads and 1 Global KV head");
+
+  const auto l70 = axd::model::make_preset_spec("llama3-70b");
+  AXD_EXPECT(l70.layers.size() == 80 && std::fabs(l70.layers[0].rope_llama3_factor - 8.0f) < 1e-6f &&
+                 l70.layers[0].rope_llama3_orig_ctx == 8192,
+             "llama3-70b preset configures Llama-3 smoothstep RoPE scaling");
+
+  auto syn_unscaled = axd::ref::make_synthetic_gemma4_fitq(
+      2, 128, 256, 64, static_cast<uint32_t>(vx::GgmlType::FITQ_T4), 4, /*use_gpu_encoder=*/false);
+  for (auto& ls : syn_unscaled.spec.layers) {
+    ls.rope_base = 500000.0f;
+    ls.rope_proportional = false;
+    ls.rope_dim = ls.head_dim;
+    ls.rope_llama3_factor = 1.0f;
+  }
+  auto syn_scaled = syn_unscaled;
+  for (auto& ls : syn_scaled.spec.layers) {
+    ls.rope_llama3_factor = 8.0f;
+    ls.rope_llama3_low_freq = 1.0f;
+    ls.rope_llama3_high_freq = 4.0f;
+    ls.rope_llama3_orig_ctx = 8192;
+  }
+  axd::ref::GoldenCpuReference ref_unscaled(syn_unscaled, 32, false);
+  axd::ref::GoldenCpuReference ref_scaled(syn_scaled, 32, false);
+  std::vector<float> lg_u(64, 0.0f), lg_s(64, 0.0f);
+  for (int32_t tok : {1, 7, 13, 21}) {
+    ref_unscaled.forward_token(tok, lg_u.data());
+    ref_scaled.forward_token(tok, lg_s.data());
+  }
+  float max_diff = 0.0f;
+  for (int i = 0; i < 64; ++i) {
+    AXD_EXPECT(std::isfinite(lg_s[static_cast<size_t>(i)]), "Llama-3 RoPE scaled logits are finite");
+    max_diff = std::max(max_diff, std::fabs(lg_u[static_cast<size_t>(i)] - lg_s[static_cast<size_t>(i)]));
+  }
+  AXD_EXPECT(max_diff > 1e-4f, "Llama-3 smoothstep RoPE scaling alters attention logits vs unscaled RoPE");
+
+  axd::server::ChatMessage um;
+  um.role = "user";
+  um.content = "Hello";
+  const std::string q_nothink = axd::server::format_chat_messages(axd::model::Family::Qwen, {um}, false);
+  const std::string q_think = axd::server::format_chat_messages(axd::model::Family::Qwen, {um}, true);
+  AXD_EXPECT(q_nothink.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"),
+             "Qwen3 non-thinking template emits empty <think> block");
+  AXD_EXPECT(q_think.ends_with("<|im_start|>assistant\n"),
+             "Qwen3 thinking template ends with <|im_start|>assistant\\n");
+  const std::string l_fmt = axd::server::format_chat_messages(axd::model::Family::Llama, {um}, false);
+  AXD_EXPECT(l_fmt.find("<|start_header_id|>user<|end_header_id|>\n\nHello<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n") != std::string::npos,
+             "Llama-3.3 chat template matches official header/eot_id format");
+
+  std::printf(" [PASS] Multi-Model Dense Presets (Gemma4-12B, Llama-3.3-70B), Llama-3 RoPE Scaling & Qwen3/Llama3 Chat Templates\n");
+}
+
+void write_u32_le(std::ofstream& f, uint32_t v) { f.write(reinterpret_cast<const char*>(&v), 4); }
+void write_u64_le(std::ofstream& f, uint64_t v) { f.write(reinterpret_cast<const char*>(&v), 8); }
+void write_f32_le(std::ofstream& f, float v) { f.write(reinterpret_cast<const char*>(&v), 4); }
+void write_gguf_str(std::ofstream& f, std::string_view s) {
+  write_u64_le(f, static_cast<uint64_t>(s.size()));
+  f.write(s.data(), static_cast<std::streamsize>(s.size()));
+}
+void write_kv_str(std::ofstream& f, std::string_view k, std::string_view v) {
+  write_gguf_str(f, k);
+  write_u32_le(f, 8u);  // GGUF_TYPE_STRING
+  write_gguf_str(f, v);
+}
+void write_kv_u32(std::ofstream& f, std::string_view k, uint32_t v) {
+  write_gguf_str(f, k);
+  write_u32_le(f, 4u);  // GGUF_TYPE_UINT32
+  write_u32_le(f, v);
+}
+void write_kv_f32(std::ofstream& f, std::string_view k, float v) {
+  write_gguf_str(f, k);
+  write_u32_le(f, 6u);  // GGUF_TYPE_FLOAT32
+  write_f32_le(f, v);
+}
+
+void test_v020_ggml_all_formats_spark_dense_and_tags() {
+  // 1) Exhaustive CPU dequant_row / row_bytes / can_dequant_type across ALL 28 standard GGML formats
+  {
+    const uint32_t all_std_types[] = {
+        static_cast<uint32_t>(vx::GgmlType::F32),
+        static_cast<uint32_t>(vx::GgmlType::F16),
+        static_cast<uint32_t>(vx::GgmlType::BF16),
+        static_cast<uint32_t>(vx::GgmlType::Q4_0),
+        static_cast<uint32_t>(vx::GgmlType::Q4_1),
+        static_cast<uint32_t>(vx::GgmlType::Q5_0),
+        static_cast<uint32_t>(vx::GgmlType::Q5_1),
+        static_cast<uint32_t>(vx::GgmlType::Q8_0),
+        static_cast<uint32_t>(vx::GgmlType::Q8_1),
+        static_cast<uint32_t>(vx::GgmlType::Q1_0),
+        static_cast<uint32_t>(vx::GgmlType::Q2_0),
+        static_cast<uint32_t>(vx::GgmlType::Q2_K),
+        static_cast<uint32_t>(vx::GgmlType::Q3_K),
+        static_cast<uint32_t>(vx::GgmlType::Q4_K),
+        static_cast<uint32_t>(vx::GgmlType::Q5_K),
+        static_cast<uint32_t>(vx::GgmlType::Q6_K),
+        static_cast<uint32_t>(vx::GgmlType::Q8_K),
+        static_cast<uint32_t>(vx::GgmlType::IQ1_S),
+        static_cast<uint32_t>(vx::GgmlType::IQ1_M),
+        static_cast<uint32_t>(vx::GgmlType::IQ2_XXS),
+        static_cast<uint32_t>(vx::GgmlType::IQ2_XS),
+        static_cast<uint32_t>(vx::GgmlType::IQ2_S),
+        static_cast<uint32_t>(vx::GgmlType::IQ3_XXS),
+        static_cast<uint32_t>(vx::GgmlType::IQ3_S),
+        static_cast<uint32_t>(vx::GgmlType::IQ4_NL),
+        static_cast<uint32_t>(vx::GgmlType::IQ4_XS),
+        static_cast<uint32_t>(vx::GgmlType::TQ1_0),
+        static_cast<uint32_t>(vx::GgmlType::TQ2_0),
+    };
+    const int K = 256;
+    std::vector<float> out(K);
+    for (uint32_t tp : all_std_types) {
+      AXD_EXPECT(vx::quant::can_dequant_type(tp), "can_dequant_type returns true for all 28 standard GGML types");
+      const size_t rb = vx::quant::row_bytes(tp, K);
+      AXD_EXPECT(rb > 0, "row_bytes(tp, 256) > 0 for all 28 standard GGML types");
+      // Fill with 0x38 repeating pattern (valid finite FP16/BF16/FP32 values & safe non-NaN scales)
+      std::vector<uint8_t> raw(rb, 0x38u);
+      vx::quant::dequant_row(tp, raw.data(), K, out.data());
+      bool all_fin = true;
+      for (float v : out) {
+        if (!std::isfinite(v)) all_fin = false;
+      }
+      AXD_EXPECT(all_fin, "dequant_row produces 100% finite outputs across all 28 standard GGML types");
+    }
+
+    // Analytical block spot-checks (BF16, Q4_1, Q5_0, Q5_1, Q8_1, Q4_K, Q6_K, IQ4_NL, TQ2_0):
+    {
+      uint16_t bf[2] = {0x3F80u, 0xC000u};
+      float bf_out[2]{};
+      vx::quant::dequant_row(static_cast<uint32_t>(vx::GgmlType::BF16),
+                             reinterpret_cast<const uint8_t*>(bf), 2, bf_out);
+      AXD_EXPECT(std::fabs(bf_out[0] - 1.0f) < 1e-6f && std::fabs(bf_out[1] - (-2.0f)) < 1e-6f, "BF16 exact dequant");
+
+      uint8_t q41[20]{};
+      q41[0] = 0x00u; q41[1] = 0x38u;  // d = 0.5
+      q41[2] = 0x00u; q41[3] = 0x3Cu;  // m = 1.0
+      q41[4] = 0x21u;                  // lo=1 -> 1.5, hi=2 -> 2.0
+      float o32[32]{};
+      vx::quant::dequant_row(static_cast<uint32_t>(vx::GgmlType::Q4_1), q41, 32, o32);
+      AXD_EXPECT(std::fabs(o32[0] - 1.5f) < 1e-6f && std::fabs(o32[16] - 2.0f) < 1e-6f, "Q4_1 exact dequant");
+
+      uint8_t q50[22]{};
+      q50[0] = 0x00u; q50[1] = 0x38u;  // d = 0.5
+      q50[2] = 0x01u; q50[4] = 0x01u;  // qh = 0x00010001 (bit 0 and bit 16 set)
+      q50[6] = 0x21u;                  // lo=1|16=17->+1 (+0.5), hi=2|16=18->+2 (+1.0)
+      vx::quant::dequant_row(static_cast<uint32_t>(vx::GgmlType::Q5_0), q50, 32, o32);
+      AXD_EXPECT(std::fabs(o32[0] - 0.5f) < 1e-6f && std::fabs(o32[16] - 1.0f) < 1e-6f, "Q5_0 exact dequant");
+
+      uint8_t q51[24]{};
+      q51[0] = 0x00u; q51[1] = 0x38u;  // d = 0.5
+      q51[2] = 0x00u; q51[3] = 0x3Cu;  // m = 1.0
+      q51[4] = 0x01u; q51[6] = 0x01u;  // qh = 0x00010001
+      q51[8] = 0x21u;                  // lo=17->9.5, hi=18->10.0
+      vx::quant::dequant_row(static_cast<uint32_t>(vx::GgmlType::Q5_1), q51, 32, o32);
+      AXD_EXPECT(std::fabs(o32[0] - 9.5f) < 1e-6f && std::fabs(o32[16] - 10.0f) < 1e-6f, "Q5_1 exact dequant");
+
+      uint8_t q81[36]{};
+      q81[0] = 0x00u; q81[1] = 0x34u;  // d = 0.25
+      q81[4] = static_cast<uint8_t>(int8_t{4});
+      q81[5] = static_cast<uint8_t>(int8_t{-8});
+      vx::quant::dequant_row(static_cast<uint32_t>(vx::GgmlType::Q8_1), q81, 32, o32);
+      AXD_EXPECT(std::fabs(o32[0] - 1.0f) < 1e-6f && std::fabs(o32[1] - (-2.0f)) < 1e-6f, "Q8_1 exact dequant");
+
+      uint8_t q4k[144]{};
+      q4k[0] = 0x00u; q4k[1] = 0x38u;  // d = 0.5
+      q4k[2] = 0x00u; q4k[3] = 0x34u;  // dmin = 0.25
+      q4k[4] = 1u;                     // sc0 = 1
+      q4k[8] = 2u;                     // m0 = 2
+      q4k[16] = 0x32u;                 // lo=2 -> 0.5*1*2 - 0.25*2 = 0.5
+      float o256[256]{};
+      vx::quant::dequant_row(static_cast<uint32_t>(vx::GgmlType::Q4_K), q4k, 256, o256);
+      AXD_EXPECT(std::fabs(o256[0] - 0.5f) < 1e-6f, "Q4_K exact dequant");
+
+      uint8_t q6k[210]{};
+      q6k[0] = 0x01u;                  // ql[0] lo = 1
+      q6k[192] = 2u;                   // scales[0] = 2
+      q6k[208] = 0x00u; q6k[209] = 0x38u;  // d = 0.5
+      vx::quant::dequant_row(static_cast<uint32_t>(vx::GgmlType::Q6_K), q6k, 256, o256);
+      AXD_EXPECT(std::fabs(o256[0] - (-31.0f)) < 1e-6f, "Q6_K exact dequant");
+
+      uint8_t iq4nl[18]{};
+      iq4nl[0] = 0x00u; iq4nl[1] = 0x38u;  // d = 0.5
+      iq4nl[2] = 0x87u;                    // lo=7 (kvalues_iq4nl[7]=-10 -> -5.0), hi=8 (kvalues_iq4nl[8]=+1 -> +0.5)
+      vx::quant::dequant_row(static_cast<uint32_t>(vx::GgmlType::IQ4_NL), iq4nl, 32, o32);
+      AXD_EXPECT(std::fabs(o32[0] - (-5.0f)) < 1e-6f && std::fabs(o32[16] - 0.5f) < 1e-6f, "IQ4_NL exact dequant");
+
+      uint8_t tq2[66]{};
+      tq2[0] = 0x24u;  // bits: 00 (-1), 01 (0), 10 (+1), 00 (-1) -> indices 0, 32, 64, 96
+      tq2[64] = 0x00u; tq2[65] = 0x38u;  // d = 0.5
+      vx::quant::dequant_row(static_cast<uint32_t>(vx::GgmlType::TQ2_0), tq2, 256, o256);
+      AXD_EXPECT(std::fabs(o256[0] - (-0.5f)) < 1e-6f && std::fabs(o256[32] - 0.0f) < 1e-6f &&
+                     std::fabs(o256[64] - 0.5f) < 1e-6f,
+                 "TQ2_0 exact dequant");
+    }
+  }
+
+  // 2) DGX Spark (`sm_121a` GB10 128 GB Unified Memory) preset & planner verification
+  {
+    const auto spark = axd::plan::make_preset_card("dgx-spark-128g");
+    const auto spark_alias = axd::plan::make_preset_card("gb10");
+    AXD_EXPECT(spark.cc_major == 12 && spark.cc_minor == 1 && spark.is_unified &&
+                   spark.vram_total_bytes == 128ull * 1024 * 1024 * 1024 &&
+                   spark_alias.is_unified,
+               "DGX Spark GB10 sm_121a unified-memory preset configured correctly");
+
+    const auto l70_q4k = axd::model::make_preset_spec(
+        "llama3-70b",
+        static_cast<uint32_t>(vx::GgmlType::Q4_K),
+        static_cast<uint32_t>(vx::GgmlType::Q4_K),
+        static_cast<uint32_t>(vx::GgmlType::Q6_K));
+    axd::plan::PlanOptions po;
+    po.max_context = 32768;
+    po.spec_window_m = 1;
+    po.drafter_vram_bytes = 0;
+    const auto sp_spark = axd::plan::build_split_plan(l70_q4k, spark, po);
+    AXD_EXPECT(sp_spark.usable_vram_budget == spark.vram_free_bytes - (2048ull * 1024 * 1024),
+               "DGX Spark unified memory reserves 2 GiB OS headroom");
+    AXD_EXPECT(sp_spark.host_pinned_dma_bytes == 0 && sp_spark.host_avx2_ram_bytes == 0 &&
+                   sp_spark.layers[0].ffn_unit_neurons == 256,
+               "Llama-3.3-70B Q4_K + 32K KV fits 100% resident on DGX Spark 128GB with 256-elem K-quant alignment");
+
+    // Non-128-multiple n_ff (e.g. 2752 = 43*64) on Q8_0 (block_elems=32) succeeds with unit=64!
+    auto q8_non128 = axd::model::make_preset_spec(
+        "qwen3-32b",
+        static_cast<uint32_t>(vx::GgmlType::Q8_0),
+        static_cast<uint32_t>(vx::GgmlType::Q8_0),
+        static_cast<uint32_t>(vx::GgmlType::Q8_0));
+    for (auto& ls : q8_non128.layers) ls.n_ff = 2752;
+    const auto sp_non128 = axd::plan::build_split_plan(q8_non128, spark, po);
+    AXD_EXPECT(sp_non128.layers[0].ffn_unit_neurons == 64 &&
+                   sp_non128.layers[0].vram_neurons() == 2752,
+               "Planner handles non-128-multiple n_ff (2752) cleanly with 64-neuron slicing");
+  }
+
+  // 3) Heterogeneous mixed-quant (`Q4_K`/`Q6_K`/`IQ4_XS`/`Q8_0`/`BF16`) + non-32 head_dim=80 + Linear & YaRN RoPE
+  {
+    const auto syn_none = axd::ref::make_synthetic_heterogeneous_dense(
+        2, 256, 512, 64, 80, axd::model::RopeScalingType::None);
+    const auto syn_lin = axd::ref::make_synthetic_heterogeneous_dense(
+        2, 256, 512, 64, 80, axd::model::RopeScalingType::Linear);
+    const auto syn_yarn = axd::ref::make_synthetic_heterogeneous_dense(
+        2, 256, 512, 64, 80, axd::model::RopeScalingType::Yarn);
+    AXD_EXPECT(syn_none.spec.layers[0].wq_type != syn_none.spec.layers[0].wv_type &&
+                   syn_none.spec.layers[0].head_dim == 80,
+               "Synthetic heterogeneous model exercises mixed per-tensor GGML types & head_dim=80");
+    axd::ref::GoldenCpuReference r_none(syn_none, 32, false);
+    axd::ref::GoldenCpuReference r_lin(syn_lin, 32, false);
+    axd::ref::GoldenCpuReference r_yarn(syn_yarn, 32, false);
+    std::vector<float> ln(64), ll(64), ly(64);
+    for (int32_t tk : {1, 5, 19, 31}) {
+      r_none.forward_token(tk, ln.data());
+      r_lin.forward_token(tk, ll.data());
+      r_yarn.forward_token(tk, ly.data());
+    }
+    float d_lin = 0.0f, d_yarn = 0.0f;
+    bool all_fin = true;
+    for (int i = 0; i < 64; ++i) {
+      if (!std::isfinite(ln[i]) || !std::isfinite(ll[i]) || !std::isfinite(ly[i])) all_fin = false;
+      d_lin = std::max(d_lin, std::fabs(ln[i] - ll[i]));
+      d_yarn = std::max(d_yarn, std::fabs(ln[i] - ly[i]));
+    }
+    AXD_EXPECT(all_fin && d_lin > 1e-4f && d_yarn > 1e-4f,
+               "Heterogeneous GoldenCpuReference produces finite logits and distinct Linear/YaRN RoPE outputs");
+  }
+
+  // 4) Phi-3 / Phi-4 fused `attn_qkv.weight` + fused `ffn_up.weight` real GGUF binding & zero-copy slicing
+  {
+    namespace fs = std::filesystem;
+    const fs::path gpath = fs::temp_directory_path() /
+                           vx::platform::utf8_path("bxd_phi3_fused_" + std::to_string(vx::platform::now_ns()) + ".gguf");
+    const uint32_t H = 64, FF = 128, V = 32;
+    struct TDef { std::string name; std::vector<uint64_t> dims; uint32_t type; std::vector<uint8_t> data; uint64_t off = 0; };
+    std::mt19937 rng(404);
+    std::normal_distribution<float> nd(0.0f, 0.05f);
+    auto make_f32_tensor = [&](std::string name, std::vector<uint64_t> dims, float fill = 0.0f, bool is_norm = false) {
+      TDef td;
+      td.name = std::move(name);
+      td.dims = std::move(dims);
+      td.type = static_cast<uint32_t>(vx::GgmlType::F32);
+      size_t ne = 1;
+      for (uint64_t d : td.dims) ne *= static_cast<size_t>(d);
+      td.data.resize(ne * 4);
+      auto* fp = reinterpret_cast<float*>(td.data.data());
+      for (size_t i = 0; i < ne; ++i) fp[i] = is_norm ? fill : nd(rng);
+      return td;
+    };
+    std::vector<TDef> tensors;
+    tensors.push_back(make_f32_tensor("token_embd.weight", {H, V}));
+    tensors.push_back(make_f32_tensor("output_norm.weight", {H}, 1.0f, true));
+    tensors.push_back(make_f32_tensor("output.weight", {H, V}));
+    tensors.push_back(make_f32_tensor("blk.0.attn_norm.weight", {H}, 1.0f, true));
+    tensors.push_back(make_f32_tensor("blk.0.attn_qkv.weight", {H, 3 * H}));
+    tensors.push_back(make_f32_tensor("blk.0.attn_output.weight", {H, H}));
+    tensors.push_back(make_f32_tensor("blk.0.ffn_norm.weight", {H}, 1.0f, true));
+    tensors.push_back(make_f32_tensor("blk.0.ffn_up.weight", {H, 2 * FF}));
+    tensors.push_back(make_f32_tensor("blk.0.ffn_down.weight", {FF, H}));
+    uint64_t cur_off = 0;
+    for (auto& td : tensors) {
+      cur_off = (cur_off + 31ull) & ~31ull;
+      td.off = cur_off;
+      cur_off += td.data.size();
+    }
+    {
+      std::ofstream ofs(gpath, std::ios::binary | std::ios::trunc);
+      ofs.write("GGUF", 4);
+      write_u32_le(ofs, 3u);
+      write_u64_le(ofs, static_cast<uint64_t>(tensors.size()));
+      write_u64_le(ofs, 8u);
+      write_kv_str(ofs, "general.architecture", "phi3");
+      write_kv_u32(ofs, "phi3.block_count", 1u);
+      write_kv_u32(ofs, "phi3.embedding_length", H);
+      write_kv_u32(ofs, "phi3.feed_forward_length", FF);
+      write_kv_u32(ofs, "phi3.attention.head_count", 2u);
+      write_kv_u32(ofs, "phi3.attention.head_count_kv", 2u);
+      write_kv_u32(ofs, "phi3.context_length", 4096u);
+      write_kv_f32(ofs, "phi3.attention.layer_norm_rms_epsilon", 1e-5f);
+      for (const auto& td : tensors) {
+        write_gguf_str(ofs, td.name);
+        write_u32_le(ofs, static_cast<uint32_t>(td.dims.size()));
+        for (uint64_t d : td.dims) write_u64_le(ofs, d);
+        write_u32_le(ofs, td.type);
+        write_u64_le(ofs, td.off);
+      }
+      const auto pos = static_cast<uint64_t>(ofs.tellp());
+      const uint64_t pad = ((pos + 31ull) & ~31ull) - pos;
+      for (uint64_t p = 0; p < pad; ++p) ofs.put('\0');
+      uint64_t written = 0;
+      for (const auto& td : tensors) {
+        while (written < td.off) { ofs.put('\0'); ++written; }
+        ofs.write(reinterpret_cast<const char*>(td.data.data()), static_cast<std::streamsize>(td.data.size()));
+        written += td.data.size();
+      }
+    }
+    {
+      const auto mf = vx::gguf::ModelFiles::open(vx::platform::path_to_utf8(gpath));
+      const auto bm = axd::model::bind_dense_gguf(mf);
+      const auto& spec = bm.spec;
+      AXD_EXPECT(spec.family == axd::model::Family::Phi && spec.n_layer == 1 &&
+                     bm.layers[0].wqkv != nullptr && bm.layers[0].fused_ffn_gate_up,
+                 "Phi-3/4 GGUF binds fused attn_qkv.weight and fused ffn_up.weight");
+      const auto raw = axd::ref::load_raw_weights_from_gguf(mf, bm);
+      AXD_EXPECT(raw.layers[0].wq.nrows == static_cast<int>(H) &&
+                     raw.layers[0].wk.nrows == static_cast<int>(H) &&
+                     raw.layers[0].wv.nrows == static_cast<int>(H) &&
+                     raw.layers[0].ffn_gate.nrows == static_cast<int>(FF) &&
+                     raw.layers[0].ffn_up.nrows == static_cast<int>(FF),
+                 "Zero-copy slicing splits Phi-3/4 fused QKV and fused Gate/Up rows accurately");
+      axd::ref::GoldenCpuReference phi_ref(raw, 16, false);
+      std::vector<float> logits(V);
+      phi_ref.forward_token(1, logits.data());
+      bool ok_fin = true;
+      for (float v : logits) if (!std::isfinite(v)) ok_fin = false;
+      AXD_EXPECT(ok_fin, "Phi-3/4 fused-weight GoldenCpuReference forward pass produces finite logits");
+    }
+    std::error_code ec;
+    fs::remove(gpath, ec);
+  }
+
+  // 5) Mistral/Phi/Qwen-tools chat templates & 1-char-split TagOutputStreamParser (`<think>`, `<thought>`, `<tool_call>`)
+  {
+    auto mk = [](std::string r, std::string c) {
+      axd::server::ChatMessage m;
+      m.role = std::move(r);
+      m.content = std::move(c);
+      return m;
+    };
+    const std::string mis1 = axd::server::format_chat_messages(axd::model::Family::Mistral, {mk("user", "Hi")}, false);
+    const std::string mis2 = axd::server::format_chat_messages(
+        axd::model::Family::Mistral, {mk("user", "Hi"), mk("assistant", "Hello!"), mk("user", "Next")}, false);
+    AXD_EXPECT(mis1 == "[INST] Hi [/INST]" && mis2.starts_with(mis1 + "Hello!</s>"),
+               "Mistral [INST] template preserves exact multi-turn KV prefix");
+
+    const std::string phi1 = axd::server::format_chat_messages(axd::model::Family::Phi, {mk("user", "Hi")}, false);
+    const std::string phi2 = axd::server::format_chat_messages(
+        axd::model::Family::Phi, {mk("user", "Hi"), mk("assistant", "Hello!"), mk("user", "Next")}, false);
+    AXD_EXPECT(phi1 == "<|user|>\nHi<|end|>\n<|assistant|>\n" && phi2.starts_with(phi1 + "Hello!<|end|>\n"),
+               "Phi-3/4 template preserves exact multi-turn KV prefix");
+
+    axd::server::ToolDef wt;
+    wt.name = "get_weather";
+    wt.description = "Get weather";
+    wt.parameters = axd::server::JsonValue::parse(R"({"type":"object","properties":{"city":{"type":"string"}}})");
+    axd::server::ToolDef tt;
+    tt.name = "get_time";
+    tt.description = "Get time";
+    tt.parameters = axd::server::JsonValue::parse(R"({"type":"object","properties":{"tz":{"type":"string"}}})");
+
+    axd::server::ChatFormatOptions topts;
+    topts.tools = {wt, tt};
+    topts.tool_choice = axd::server::ToolChoiceMode::Auto;
+    const std::string q_tool_p = axd::server::format_chat_messages(axd::model::Family::Qwen, {mk("user", "Weather?")}, topts);
+    AXD_EXPECT(q_tool_p.find("<tools>") != std::string::npos && q_tool_p.find("get_weather") != std::string::npos &&
+                   q_tool_p.find("<tool_call>") != std::string::npos,
+               "Qwen/Hermes tool prompt injects <tools> and <tool_call> declarations");
+
+    // Stream 1 byte at a time through TagOutputStreamParser (`<think>` + 2 `<tool_call>`s + zero leaks!)
+    const std::string stream_in =
+        "<think>\nPlan: check Seoul weather and time.\n</think>\n\n"
+        "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Seoul\"}}\n</tool_call>\n"
+        "<tool_call>\n{\"name\": \"get_time\", \"arguments\": \"{\\\"tz\\\": \\\"Asia/Seoul\\\"}\"}\n</tool_call>\n";
+    axd::server::TagOutputStreamParser tp(true, false, {wt, tt}, true, axd::server::ToolChoiceMode::Auto, "", true);
+    std::string r_acc, c_acc;
+    std::vector<axd::server::ToolCall> tc_acc;
+    for (size_t i = 0; i < stream_in.size(); ++i) {
+      axd::server::MuseParsedChunk ch;
+      tp.push_text(std::string_view(stream_in).substr(i, 1), ch);
+      r_acc += ch.reasoning_delta;
+      c_acc += ch.content_delta;
+      tc_acc.insert(tc_acc.end(), ch.tool_calls.begin(), ch.tool_calls.end());
+    }
+    axd::server::MuseParsedChunk fin;
+    tp.finish(fin);
+    r_acc += fin.reasoning_delta;
+    c_acc += fin.content_delta;
+    tc_acc.insert(tc_acc.end(), fin.tool_calls.begin(), fin.tool_calls.end());
+    AXD_EXPECT(r_acc.find("Plan: check Seoul weather") != std::string::npos &&
+                   c_acc.empty() &&
+                   tc_acc.size() == 2 && tc_acc[0].name == "get_weather" && tc_acc[1].name == "get_time",
+               "1-byte-chunked TagOutputStreamParser separates <think> and parses parallel <tool_call>s with 0% leak");
+
+    // Named tool_choice + parallel=false + <thought> + truncated <tool_call> discard
+    axd::server::TagOutputStreamParser tp_named(
+        true, false, {wt, tt}, true, axd::server::ToolChoiceMode::Named, "get_weather", false);
+    std::string rn, cn;
+    std::vector<axd::server::ToolCall> tcn;
+    const std::string s2 =
+        "<thought>Private</thought>\nAnswer"
+        "<tool_call>{\"name\":\"get_time\",\"arguments\":{}}</tool_call>"
+        "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Busan\"}}</tool_call>"
+        "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Trunc";
+    for (size_t i = 0; i < s2.size(); i += 3) {
+      axd::server::MuseParsedChunk ch;
+      tp_named.push_text(std::string_view(s2).substr(i, std::min<size_t>(3, s2.size() - i)), ch);
+      rn += ch.reasoning_delta;
+      cn += ch.content_delta;
+      tcn.insert(tcn.end(), ch.tool_calls.begin(), ch.tool_calls.end());
+    }
+    axd::server::MuseParsedChunk fin2;
+    tp_named.finish(fin2);
+    rn += fin2.reasoning_delta;
+    cn += fin2.content_delta;
+    tcn.insert(tcn.end(), fin2.tool_calls.begin(), fin2.tool_calls.end());
+    AXD_EXPECT(rn == "Private" && cn == "Answer" && tcn.size() == 1 && tcn[0].name == "get_weather",
+               "TagOutputStreamParser enforces Named tool_choice, <thought>, and discards truncated <tool_call>");
+  }
+
+  std::printf(" [PASS] v0.2.0 All-28 GGML Codecs, DGX Spark sm_121a, Heterogeneous Dense, Phi Fused GGUF & TagOutputStreamParser\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1733,6 +2194,8 @@ int main() {
     test_v011_quant_and_ref_regression();
     test_v011_tokenizer_and_json_schema_regression();
     test_v011_platform_utf8_and_mapped_file();
+    test_dense_multimodel_rope_and_presets();
+    test_v020_ggml_all_formats_spark_dense_and_tags();
 #if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();

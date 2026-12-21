@@ -18,7 +18,8 @@
 //       * Compiles `response_format.json_schema.schema` (or `json_object`) into `axd::spec::JsonSchemaGrammar`
 //         for 100% lossless speculative Byte-Trie constrained decoding.
 //   - Multi-family Chat Templates (Muse-Glimmer 1.5 with official `<atem:function_calls>` tools & multi-segment
-//     `to=self`/`to=commentary`/`to=<tool>`/`to=user`, Gemma 4, Gemma 2/3, Qwen ChatML, Llama 3).
+//     `to=self`/`to=commentary`/`to=<tool>`/`to=user`, Gemma 4, Gemma 2/3, Qwen ChatML, Llama 3, Mistral, Phi-3/4,
+//     plus universal `<think>...</think>` reasoning & Hermes/Qwen `<tool_call>` tool-calling parser).
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -211,6 +212,54 @@ class MuseOutputStreamParser {
   bool content_seg_started_ = false;
 };
 
+// Parses Hermes / Qwen / Llama / Mistral / Phi JSON `<tool_call>` payloads (`{"name": ..., "arguments": ...}`
+// or array of tool calls) into OpenAI-compatible `ToolCall` structs.
+std::vector<ToolCall> parse_json_tool_calls(std::string_view text);
+
+// Universal streaming output parser for non-Muse Dense models (Qwen 2.5/3, DeepSeek-R1-Distill, Llama 3/4,
+// Mistral/Devstral/Codestral, Phi-3/4, Gemma 2/3/4, GenericDense):
+//   - Separates `<think>...</think>` and `<thought>...</thought>` into `reasoning_delta` with exact partial-tag
+//     prefix holdback (zero raw tag leaks across arbitrary token/byte chunk boundaries).
+//   - Parses `<tool_call>...</tool_call>` blocks into OpenAI `tool_calls` with `tool_choice` and
+//     `parallel_tool_calls` enforcement (discarding incomplete/truncated calls on max_tokens).
+class TagOutputStreamParser {
+ public:
+  TagOutputStreamParser(bool parse_think_tags = true,
+                        bool initial_in_think = false,
+                        std::vector<ToolDef> tools = {},
+                        bool tools_enabled = false,
+                        ToolChoiceMode tool_choice = ToolChoiceMode::Auto,
+                        std::string forced_tool_name = "",
+                        bool parallel_tool_calls = true);
+
+  void push_text(std::string_view text, MuseParsedChunk& out);
+  void finish(MuseParsedChunk& out);
+
+ private:
+  enum class State : uint8_t { Content, Think, ToolCall };
+
+  void process(MuseParsedChunk& out, bool final_flush);
+  void emit_content(std::string_view s, MuseParsedChunk& out);
+  void emit_reasoning(std::string_view s, MuseParsedChunk& out);
+  void emit_parsed_tool_calls(std::vector<ToolCall>& parsed, MuseParsedChunk& out);
+
+  bool parse_think_tags_ = true;
+  std::vector<ToolDef> tools_;
+  bool tools_enabled_ = false;
+  ToolChoiceMode tool_choice_ = ToolChoiceMode::Auto;
+  std::string forced_tool_name_;
+  bool parallel_tool_calls_ = true;
+  size_t emitted_tool_calls_ = 0;
+
+  State state_ = State::Content;
+  std::string think_close_tag_ = "</think>";
+  std::string buf_;
+  bool trim_leading_content_nl_ = false;
+  bool has_emitted_content_ = false;
+  bool has_emitted_reasoning_ = false;
+  bool reasoning_seg_started_ = false;
+};
+
 // Streaming string stop-sequence holdback filter:
 // Buffers only the shortest trailing suffix that is a proper prefix of any configured `stop` string,
 // flushing safe bytes immediately and returning `true` the instant any stop sequence matches.
@@ -294,6 +343,12 @@ class OpenAIServer {
   int32_t start_tok_id_ = -1;          // `<|start|>` on Muse Glimmer
   int32_t thought_end_tok_id_ = -1;    // `<channel|>` (Gemma 4) or `<|eom|>` (Muse Glimmer)
   int32_t content_start_tok_id_ = -1;  // `<|message|>` on Muse Glimmer
+  int32_t think_open_tok_id_ = -1;     // `<think>` special token (Qwen3 / DeepSeek-R1 / Phi-4-reasoning)
+  int32_t think_close_tok_id_ = -1;    // `</think>` special token
+  int32_t thought_open_tok_id_ = -1;   // `<thought>` special token
+  int32_t thought_close_tok_id_ = -1;  // `</thought>` special token
+  int32_t tool_call_open_tok_id_ = -1;   // `<tool_call>` special token (Qwen2.5 / Qwen3 / Hermes)
+  int32_t tool_call_close_tok_id_ = -1;  // `</tool_call>` special token
   std::shared_ptr<const spec::VocabByteTrie> vocab_trie_;
 
   std::mutex engine_mu_;

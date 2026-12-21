@@ -115,16 +115,51 @@ void ref_rmsnorm(const float* x, const std::vector<float>& w, int D, float eps, 
   }
 }
 
-void ref_rope_inplace(float* vec, int head_dim, int rope_dim, int pos, float base, bool neox, bool proportional) {
+void ref_rope_inplace(float* vec, int head_dim, int rope_dim, int pos, float base, bool neox, bool proportional,
+                      model::RopeScalingType scaling_type = model::RopeScalingType::None,
+                      float scale_factor = 1.0f, float p0 = 1.0f, float p1 = 4.0f,
+                      int orig_ctx = 8192, float yarn_mscale = 1.0f) {
   if (rope_dim <= 0) return;
   const int half = rope_dim / 2;
   const float denom = static_cast<float>(proportional ? head_dim : rope_dim);
   const int neox_stride = proportional ? (head_dim / 2) : half;
+  constexpr float kTwoPi = 6.28318530717958647692f;
+  float yarn_low = 0.0f, yarn_high = 0.0f;
+  const bool do_yarn = (scaling_type == model::RopeScalingType::Yarn && scale_factor > 1.0f &&
+                        orig_ctx > 0 && base > 1.0f);
+  if (do_yarn) {
+    auto corr_dim = [&](float nrot) -> float {
+      return (denom * std::log(static_cast<float>(orig_ctx) / (nrot * kTwoPi))) / (2.0f * std::log(base));
+    };
+    yarn_low = std::max(0.0f, std::floor(corr_dim(p0)));
+    yarn_high = std::min(static_cast<float>(half - 1), std::ceil(corr_dim(p1)));
+  }
+  const bool do_llama3 = (scaling_type == model::RopeScalingType::Llama3 ||
+                          (scaling_type == model::RopeScalingType::None && scale_factor > 1.0f));
   for (int p = 0; p < half; ++p) {
-    const float freq = std::pow(base, -static_cast<float>(2 * p) / denom);
+    float freq = std::pow(base, -static_cast<float>(2 * p) / denom);
+    if (scaling_type == model::RopeScalingType::Linear && scale_factor > 1.0f) {
+      freq /= scale_factor;
+    } else if (do_yarn) {
+      const float span = std::max(0.001f, yarn_high - yarn_low);
+      const float ramp = std::clamp((static_cast<float>(p) - yarn_low) / span, 0.0f, 1.0f);
+      freq = freq * ((1.0f - ramp) + ramp / scale_factor);
+    } else if (do_llama3 && scale_factor > 1.0f && orig_ctx > 0 && p1 > p0 && freq > 0.0f) {
+      const float f_orig = static_cast<float>(orig_ctx);
+      const float wavelen = kTwoPi / freq;
+      const float low_wl = f_orig / p0;
+      const float high_wl = f_orig / p1;
+      if (wavelen > low_wl) {
+        freq /= scale_factor;
+      } else if (wavelen >= high_wl) {
+        const float smooth = (f_orig / wavelen - p0) / (p1 - p0);
+        freq = (1.0f - smooth) * (freq / scale_factor) + smooth * freq;
+      }
+    }
     const float ang = static_cast<float>(pos) * freq;
-    const float c = std::cos(ang);
-    const float s = std::sin(ang);
+    const float ms = (scaling_type == model::RopeScalingType::Yarn) ? yarn_mscale : 1.0f;
+    const float c = std::cos(ang) * ms;
+    const float s = std::sin(ang) * ms;
     const int i0 = neox ? p : (2 * p);
     const int i1 = neox ? (p + neox_stride) : (2 * p + 1);
     const float x0 = vec[i0], x1 = vec[i1];
@@ -159,14 +194,33 @@ RawDenseWeights load_raw_weights_from_gguf(const vx::gguf::ModelFiles& mf, const
     const auto& ls = bm.spec.layers[l];
     auto& dst = rw.layers[l];
     dst.attn_norm = read_norm_fp32(mf, lt.attn_norm);
-    dst.wq = bind_raw_tensor(mf, lt.wq);
-    dst.wk = bind_raw_tensor(mf, lt.wk);
-    if (lt.wv) dst.wv = bind_raw_tensor(mf, lt.wv);
+    if (lt.wqkv) {
+      const RawTensor fused = bind_raw_tensor(mf, lt.wqkv);
+      const size_t rb = fused.row_bytes();
+      dst.wq = {fused.type, ls.q_dim(), rw.spec.n_embd, fused.scale2, fused.input_scale, fused.ptr(), {}};
+      dst.wk = {fused.type, ls.kv_dim(), rw.spec.n_embd, fused.scale2, fused.input_scale,
+                fused.ptr() + static_cast<size_t>(ls.q_dim()) * rb, {}};
+      dst.wv = {fused.type, ls.kv_dim(), rw.spec.n_embd, fused.scale2, fused.input_scale,
+                fused.ptr() + static_cast<size_t>(ls.q_dim() + ls.kv_dim()) * rb, {}};
+    } else {
+      dst.wq = bind_raw_tensor(mf, lt.wq);
+      dst.wk = bind_raw_tensor(mf, lt.wk);
+      if (lt.wv) dst.wv = bind_raw_tensor(mf, lt.wv);
+    }
     if (lt.wgate) dst.wgate = bind_raw_tensor(mf, lt.wgate);
     dst.wo = bind_raw_tensor(mf, lt.wo);
-    dst.bq = read_norm_fp32(mf, lt.bq);
-    dst.bk = read_norm_fp32(mf, lt.bk);
-    dst.bv = read_norm_fp32(mf, lt.bv);
+    if (lt.bqkv) {
+      const auto bqkv = read_norm_fp32(mf, lt.bqkv);
+      if (static_cast<int>(bqkv.size()) >= ls.q_dim() + 2 * ls.kv_dim()) {
+        dst.bq.assign(bqkv.begin(), bqkv.begin() + ls.q_dim());
+        dst.bk.assign(bqkv.begin() + ls.q_dim(), bqkv.begin() + ls.q_dim() + ls.kv_dim());
+        dst.bv.assign(bqkv.begin() + ls.q_dim() + ls.kv_dim(), bqkv.begin() + ls.q_dim() + 2 * ls.kv_dim());
+      }
+    } else {
+      dst.bq = read_norm_fp32(mf, lt.bq);
+      dst.bk = read_norm_fp32(mf, lt.bk);
+      dst.bv = read_norm_fp32(mf, lt.bv);
+    }
     dst.q_norm = read_norm_fp32(mf, lt.q_norm);
     dst.k_norm = read_norm_fp32(mf, lt.k_norm);
     if (ls.has_qk_norm && dst.q_norm.empty()) {
@@ -177,8 +231,16 @@ RawDenseWeights load_raw_weights_from_gguf(const vx::gguf::ModelFiles& mf, const
     }
     dst.post_attn_norm = read_norm_fp32(mf, lt.post_attn_norm);
     dst.ffn_norm = read_norm_fp32(mf, lt.ffn_norm);
-    dst.ffn_gate = bind_raw_tensor(mf, lt.ffn_gate);
-    dst.ffn_up = bind_raw_tensor(mf, lt.ffn_up);
+    if (lt.fused_ffn_gate_up) {
+      const RawTensor fused = bind_raw_tensor(mf, lt.ffn_up);
+      const size_t rb = fused.row_bytes();
+      dst.ffn_gate = {fused.type, ls.n_ff, rw.spec.n_embd, fused.scale2, fused.input_scale, fused.ptr(), {}};
+      dst.ffn_up = {fused.type, ls.n_ff, rw.spec.n_embd, fused.scale2, fused.input_scale,
+                    fused.ptr() + static_cast<size_t>(ls.n_ff) * rb, {}};
+    } else {
+      dst.ffn_gate = bind_raw_tensor(mf, lt.ffn_gate);
+      dst.ffn_up = bind_raw_tensor(mf, lt.ffn_up);
+    }
     dst.ffn_down = bind_raw_tensor(mf, lt.ffn_down);
     dst.post_ffn_norm = read_norm_fp32(mf, lt.post_ffn_norm);
     if (lt.layer_scalar) {
@@ -436,6 +498,188 @@ RawDenseWeights make_synthetic_muse_glimmer_fitq(int n_layer, int n_embd, int n_
   return rw;
 }
 
+RawDenseWeights make_synthetic_heterogeneous_dense(
+    int n_layer, int n_embd, int n_ff, int n_vocab, int head_dim,
+    model::RopeScalingType rope_scaling) {
+  if ((n_embd % 256) != 0 || (n_ff % 256) != 0) {
+    vx::fail("make_synthetic_heterogeneous_dense: n_embd={} and n_ff={} must be multiples of 256", n_embd, n_ff);
+  }
+  if (head_dim <= 0 || head_dim > 512 || (head_dim & 1) != 0) {
+    vx::fail("make_synthetic_heterogeneous_dense: invalid head_dim={}", head_dim);
+  }
+  RawDenseWeights rw;
+  auto& s = rw.spec;
+  s.name = "synthetic-heterogeneous-q4km-dense";
+  s.arch_str = "qwen3";
+  s.family = model::Family::Qwen;
+  s.act = model::ActKind::SwiGLU;
+  s.n_layer = n_layer;
+  s.n_embd = n_embd;
+  s.n_vocab = n_vocab;
+  s.ctx_train = 8192;
+  s.rms_eps = 1e-6f;
+  s.rope_neox = true;
+  s.embd_scale = 1.0f;
+  s.output_multiplier = 1.0f;
+  s.final_logit_softcap = 0.0f;
+  s.tied_lm_head = false;
+  s.embd_type = static_cast<uint32_t>(vx::GgmlType::Q8_0);
+  s.head_type = static_cast<uint32_t>(vx::GgmlType::Q6_K);
+  s.attn_type = static_cast<uint32_t>(vx::GgmlType::Q4_K);
+  s.ffn_type = static_cast<uint32_t>(vx::GgmlType::Q4_K);
+  s.global_ffn_type = static_cast<uint32_t>(vx::GgmlType::Q6_K);
+
+  std::mt19937 rng(20261221);
+  auto rand_vec = [&](size_t n, float scale) {
+    std::normal_distribution<float> dist(0.0f, scale);
+    std::vector<float> v(n);
+    for (float& x : v) x = dist(rng);
+    return v;
+  };
+  auto rand_norm = [&](size_t n) {
+    std::uniform_real_distribution<float> dist(0.85f, 1.15f);
+    std::vector<float> v(n);
+    for (float& x : v) x = dist(rng);
+    return v;
+  };
+  auto fill_synth_quant = [&](uint32_t qtype, int nrows, int ncols, float scale_hint, RawTensor& out) {
+    out.type = qtype;
+    out.nrows = nrows;
+    out.ncols = ncols;
+    out.scale2 = 1.0f;
+    const size_t rb = vx::quant::row_bytes(qtype, ncols);
+    out.owned.resize(static_cast<size_t>(nrows) * rb, 0);
+    if (qtype == static_cast<uint32_t>(vx::GgmlType::Q8_0)) {
+      const auto f = rand_vec(static_cast<size_t>(nrows) * ncols, scale_hint);
+      for (int r = 0; r < nrows; ++r) {
+        vx::quant::quantize_row_q8_0(f.data() + static_cast<size_t>(r) * ncols, ncols,
+                                     out.owned.data() + static_cast<size_t>(r) * rb);
+      }
+      return;
+    }
+    if (qtype == static_cast<uint32_t>(vx::GgmlType::BF16)) {
+      const auto f = rand_vec(static_cast<size_t>(nrows) * ncols, scale_hint);
+      for (size_t i = 0; i < f.size(); ++i) {
+        const uint16_t b = vx::quant::fp32_to_bf16(f[i]);
+        out.owned[2 * i + 0] = static_cast<uint8_t>(b & 0xFFu);
+        out.owned[2 * i + 1] = static_cast<uint8_t>(b >> 8);
+      }
+      return;
+    }
+    if (qtype == static_cast<uint32_t>(vx::GgmlType::F16)) {
+      const auto f = rand_vec(static_cast<size_t>(nrows) * ncols, scale_hint);
+      for (size_t i = 0; i < f.size(); ++i) {
+        const uint16_t h = vx::quant::fp32_to_fp16(f[i]);
+        out.owned[2 * i + 0] = static_cast<uint8_t>(h & 0xFFu);
+        out.owned[2 * i + 1] = static_cast<uint8_t>(h >> 8);
+      }
+      return;
+    }
+    const auto ti = vx::ggml_type_info(qtype);
+    const size_t bb = ti->block_bytes;
+    const size_t nb = rb / bb;
+    const uint16_t d_h = vx::quant::fp32_to_fp16(scale_hint * 0.04f);
+    const uint16_t m_h = vx::quant::fp32_to_fp16(scale_hint * 0.02f);
+    std::uniform_int_distribution<int> u8dist(0, 255);
+    for (int r = 0; r < nrows; ++r) {
+      for (size_t b = 0; b < nb; ++b) {
+        uint8_t* blk = out.owned.data() + static_cast<size_t>(r) * rb + b * bb;
+        for (size_t i = 0; i < bb; ++i) blk[i] = static_cast<uint8_t>(u8dist(rng));
+        if (qtype == static_cast<uint32_t>(vx::GgmlType::Q4_K) || qtype == static_cast<uint32_t>(vx::GgmlType::Q5_K)) {
+          blk[0] = static_cast<uint8_t>(d_h & 0xFFu); blk[1] = static_cast<uint8_t>(d_h >> 8);
+          blk[2] = static_cast<uint8_t>(m_h & 0xFFu); blk[3] = static_cast<uint8_t>(m_h >> 8);
+        } else if (qtype == static_cast<uint32_t>(vx::GgmlType::Q6_K)) {
+          blk[208] = static_cast<uint8_t>(d_h & 0xFFu); blk[209] = static_cast<uint8_t>(d_h >> 8);
+        } else {
+          blk[0] = static_cast<uint8_t>(d_h & 0xFFu); blk[1] = static_cast<uint8_t>(d_h >> 8);
+        }
+      }
+    }
+  };
+
+  const float emb_std = 1.0f / std::sqrt(static_cast<float>(n_embd));
+  fill_synth_quant(s.embd_type, n_vocab, n_embd, emb_std, rw.token_embd);
+  fill_synth_quant(s.head_type, n_vocab, n_embd, 0.06f, rw.output_head);
+  rw.output_norm = rand_norm(static_cast<size_t>(n_embd));
+
+  s.bytes_embd = rw.token_embd.owned.size();
+  s.bytes_head = rw.output_head.owned.size();
+  s.bytes_norms = static_cast<uint64_t>(n_embd) * sizeof(float);
+  s.layers.resize(n_layer);
+  s.layer_attn_bytes.resize(n_layer, 0);
+  s.layer_ffn_bytes.resize(n_layer, 0);
+  rw.layers.resize(n_layer);
+
+  for (int l = 0; l < n_layer; ++l) {
+    auto& ls = s.layers[l];
+    ls.layer_idx = l;
+    ls.is_sliding = false;
+    ls.sliding_window = 0;
+    ls.k_eq_v = false;
+    ls.has_v_norm = false;
+    ls.has_attn_gate = false;
+    ls.head_dim = head_dim;
+    ls.n_head = ((n_embd % head_dim) == 0) ? (n_embd / head_dim) : 4;
+    ls.n_head_kv = std::max(1, ls.n_head / 2);
+    ls.rope_dim = head_dim;
+    ls.rope_proportional = false;
+    ls.rope_base = 1000000.0f;
+    ls.rope_scaling_type = rope_scaling;
+    if (rope_scaling == model::RopeScalingType::Linear) {
+      ls.rope_llama3_factor = 4.0f;
+    } else if (rope_scaling == model::RopeScalingType::Llama3) {
+      ls.rope_llama3_factor = 8.0f;
+      ls.rope_llama3_low_freq = 1.0f;
+      ls.rope_llama3_high_freq = 4.0f;
+      ls.rope_llama3_orig_ctx = 8192;
+    } else if (rope_scaling == model::RopeScalingType::Yarn) {
+      ls.rope_llama3_factor = 4.0f;
+      ls.rope_llama3_orig_ctx = 4096;
+      ls.rope_yarn_beta_fast = 32.0f;
+      ls.rope_yarn_beta_slow = 1.0f;
+      ls.rope_yarn_mscale = 0.1f * std::log(4.0f) + 1.0f;
+    }
+    ls.attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    ls.n_ff = n_ff;
+    ls.wq_type = static_cast<uint32_t>(vx::GgmlType::Q4_K);
+    ls.wk_type = static_cast<uint32_t>(vx::GgmlType::Q4_K);
+    ls.wv_type = static_cast<uint32_t>(vx::GgmlType::Q6_K);
+    ls.wo_type = ((ls.q_dim() % 256) == 0)
+                     ? static_cast<uint32_t>(vx::GgmlType::IQ4_XS)
+                     : (((ls.q_dim() % 32) == 0) ? static_cast<uint32_t>(vx::GgmlType::Q8_0)
+                                                 : static_cast<uint32_t>(vx::GgmlType::BF16));
+    ls.ffn_gate_type = static_cast<uint32_t>(vx::GgmlType::Q4_K);
+    ls.ffn_up_type = static_cast<uint32_t>(vx::GgmlType::BF16);
+    ls.ffn_down_type = static_cast<uint32_t>(vx::GgmlType::Q6_K);
+    ls.layer_attn_type = ls.wq_type;
+    ls.layer_ffn_type = ls.ffn_gate_type;
+    ls.has_qk_norm = true;
+
+    auto& lw = rw.layers[l];
+    lw.attn_norm = rand_norm(static_cast<size_t>(n_embd));
+    lw.ffn_norm = rand_norm(static_cast<size_t>(n_embd));
+    lw.q_norm = rand_norm(static_cast<size_t>(head_dim));
+    lw.k_norm = rand_norm(static_cast<size_t>(head_dim));
+
+    fill_synth_quant(ls.wq_type, ls.q_dim(), n_embd, emb_std, lw.wq);
+    fill_synth_quant(ls.wk_type, ls.kv_dim(), n_embd, emb_std, lw.wk);
+    fill_synth_quant(ls.wv_type, ls.kv_dim(), n_embd, emb_std, lw.wv);
+    fill_synth_quant(ls.wo_type, n_embd, ls.q_dim(), 1.0f / std::sqrt(static_cast<float>(ls.q_dim())), lw.wo);
+    fill_synth_quant(ls.ffn_gate_type, n_ff, n_embd, emb_std, lw.ffn_gate);
+    fill_synth_quant(ls.ffn_up_type, n_ff, n_embd, emb_std, lw.ffn_up);
+    fill_synth_quant(ls.ffn_down_type, n_embd, n_ff, 1.0f / std::sqrt(static_cast<float>(n_ff)), lw.ffn_down);
+
+    const uint64_t ab = lw.wq.owned.size() + lw.wk.owned.size() + lw.wv.owned.size() + lw.wo.owned.size();
+    const uint64_t fb = lw.ffn_gate.owned.size() + lw.ffn_up.owned.size() + lw.ffn_down.owned.size();
+    s.layer_attn_bytes[l] = ab;
+    s.layer_ffn_bytes[l] = fb;
+    s.bytes_attn_total += ab;
+    s.bytes_ffn_total += fb;
+    s.bytes_norms += (2ull * n_embd + 2ull * head_dim) * sizeof(float);
+  }
+  return rw;
+}
+
 GoldenCpuReference::GoldenCpuReference(const RawDenseWeights& weights, int max_seq, bool kv_int8)
     : w_(weights), max_seq_(max_seq), kv_int8_(kv_int8) {
   k_hist_.resize(w_.spec.n_layer);
@@ -496,7 +740,15 @@ void GoldenCpuReference::forward_token(int32_t token_id, float* logits_out) {
       if (!lw.q_norm.empty()) {
         ref_rmsnorm(qh, lw.q_norm, ls.head_dim, s.rms_eps, s.norm_add_unit_offset, qh);
       }
-      ref_rope_inplace(qh, ls.head_dim, ls.rope_dim, pos, ls.rope_base, s.rope_neox, ls.rope_proportional);
+      const float rope_p0 = (ls.rope_scaling_type == model::RopeScalingType::Yarn)
+                                ? ls.rope_yarn_beta_fast
+                                : ls.rope_llama3_low_freq;
+      const float rope_p1 = (ls.rope_scaling_type == model::RopeScalingType::Yarn)
+                                ? ls.rope_yarn_beta_slow
+                                : ls.rope_llama3_high_freq;
+      ref_rope_inplace(qh, ls.head_dim, ls.rope_dim, pos, ls.rope_base, s.rope_neox, ls.rope_proportional,
+                       ls.rope_scaling_type, ls.rope_llama3_factor, rope_p0, rope_p1,
+                       ls.rope_llama3_orig_ctx, ls.rope_yarn_mscale);
     }
 
     float* k_dst = k_hist_[l].data() + static_cast<size_t>(pos) * ls.kv_dim();
@@ -517,7 +769,15 @@ void GoldenCpuReference::forward_token(int32_t token_id, float* logits_out) {
       } else {
         std::memcpy(kh_out, kh_in, static_cast<size_t>(ls.head_dim) * sizeof(float));
       }
-      ref_rope_inplace(kh_out, ls.head_dim, ls.rope_dim, pos, ls.rope_base, s.rope_neox, ls.rope_proportional);
+      const float rope_p0 = (ls.rope_scaling_type == model::RopeScalingType::Yarn)
+                                ? ls.rope_yarn_beta_fast
+                                : ls.rope_llama3_low_freq;
+      const float rope_p1 = (ls.rope_scaling_type == model::RopeScalingType::Yarn)
+                                ? ls.rope_yarn_beta_slow
+                                : ls.rope_llama3_high_freq;
+      ref_rope_inplace(kh_out, ls.head_dim, ls.rope_dim, pos, ls.rope_base, s.rope_neox, ls.rope_proportional,
+                       ls.rope_scaling_type, ls.rope_llama3_factor, rope_p0, rope_p1,
+                       ls.rope_llama3_orig_ctx, ls.rope_yarn_mscale);
       if (kv_int8_) {
         auto quant_deq_head = [&](float* vec) {
           float amax = 0.0f;

@@ -24,6 +24,7 @@ struct HardwareEnvelope {
   int cc_major = 8;
   int cc_minor = 6;
   bool is_wddm = true;
+  bool is_unified = false;  // Unified-memory Blackwell (e.g. DGX Spark GB10 sm_121a, 128 GB LPDDR5X)
   uint64_t vram_total_bytes = 12ull * 1024 * 1024 * 1024;
   uint64_t vram_free_bytes = 11500ull * 1024 * 1024;
   uint64_t host_ram_avail_bytes = 46ull * 1024 * 1024 * 1024;
@@ -52,14 +53,15 @@ struct LayerSlicePlan {
   int layer_idx = 0;
   bool attn_in_vram = true;
   bool cpu_gate_in_vram = false;  // When true, GPU computes `GELU(W_gate_cpu * x)` and sends active channel indices to CPU!
-  int total_ffn_blocks128 = 0;
+  int ffn_unit_neurons = 128;     // Split granularity (256 for K/I-quants, 128 for NVFP4/VTQ/FITQ, or <=64 for non-128 n_ff)
+  int total_ffn_blocks128 = 0;    // Number of `ffn_unit_neurons` units in this layer
   int vram_ffn_blocks128 = 0;
   int dma_ffn_blocks128 = 0;
   int cpu_ffn_blocks128 = 0;
 
-  int vram_neurons() const { return vram_ffn_blocks128 * 128; }
-  int dma_neurons() const { return dma_ffn_blocks128 * 128; }
-  int cpu_neurons() const { return cpu_ffn_blocks128 * 128; }
+  int vram_neurons() const { return vram_ffn_blocks128 * ffn_unit_neurons; }
+  int dma_neurons() const { return dma_ffn_blocks128 * ffn_unit_neurons; }
+  int cpu_neurons() const { return cpu_ffn_blocks128 * ffn_unit_neurons; }
 };
 
 struct SplitPlan {

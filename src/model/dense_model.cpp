@@ -21,7 +21,11 @@ Family detect_family(std::string_view arch) {
   if (arch == "gemma2" || arch == "gemma") return Family::Gemma2;
   if (arch == "llama" || arch == "llama4") return Family::Llama;
   if (arch.starts_with("qwen")) return Family::Qwen;
-  if (arch.starts_with("mistral") || arch.starts_with("ministral")) return Family::Mistral;
+  if (arch.starts_with("mistral") || arch.starts_with("ministral") ||
+      arch.starts_with("devstral") || arch.starts_with("codestral")) {
+    return Family::Mistral;
+  }
+  if (arch.starts_with("phi")) return Family::Phi;
   return Family::GenericDense;
 }
 
@@ -101,17 +105,19 @@ void populate_spec_bytes(DenseModelSpec& s) {
     const uint64_t v_el = ls.k_eq_v ? 0ull : (static_cast<uint64_t>(ls.kv_dim()) * s.n_embd);
     const uint64_t g_el = ls.has_attn_gate ? (static_cast<uint64_t>(ls.q_dim()) * s.n_embd) : 0ull;
     const uint64_t o_el = static_cast<uint64_t>(s.n_embd) * ls.q_dim();
-    uint64_t ab = tensor_bytes_exact(ls.layer_attn_type, q_el) +
-                  tensor_bytes_exact(ls.layer_attn_type, k_el) +
-                  (v_el ? tensor_bytes_exact(ls.layer_attn_type, v_el) : 0ull) +
-                  (g_el ? tensor_bytes_exact(ls.layer_attn_type, g_el) : 0ull) +
-                  tensor_bytes_exact(ls.layer_attn_type, o_el);
+    uint64_t ab = tensor_bytes_exact(ls.eff_wq_type(), q_el) +
+                  tensor_bytes_exact(ls.eff_wk_type(), k_el) +
+                  (v_el ? tensor_bytes_exact(ls.eff_wv_type(), v_el) : 0ull) +
+                  (g_el ? tensor_bytes_exact(ls.eff_wgate_type(), g_el) : 0ull) +
+                  tensor_bytes_exact(ls.eff_wo_type(), o_el);
     if (ls.has_qkv_bias) {
       ab += static_cast<uint64_t>(ls.q_dim() + ls.kv_dim() + (ls.k_eq_v ? 0 : ls.kv_dim())) * sizeof(float);
     }
 
     const uint64_t ffn_mat_el = static_cast<uint64_t>(ls.n_ff) * s.n_embd;
-    const uint64_t fb = 3ull * tensor_bytes_exact(ls.layer_ffn_type, ffn_mat_el);
+    const uint64_t fb = tensor_bytes_exact(ls.eff_ffn_gate_type(), ffn_mat_el) +
+                        tensor_bytes_exact(ls.eff_ffn_up_type(), ffn_mat_el) +
+                        tensor_bytes_exact(ls.eff_ffn_down_type(), ffn_mat_el);
 
     s.layer_attn_bytes[l] = ab;
     s.layer_ffn_bytes[l] = fb;
@@ -131,6 +137,7 @@ const char* family_name(Family f) {
     case Family::Llama: return "Llama";
     case Family::Qwen: return "Qwen";
     case Family::Mistral: return "Mistral";
+    case Family::Phi: return "Phi";
     default: return "GenericDense";
   }
 }
@@ -177,10 +184,14 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
   if (!arch_kv) vx::fail("bind_dense_gguf: missing general.architecture in GGUF");
   s.arch_str = arch_kv->as_string();
   if (s.arch_str == "qwen4exp") {
-    vx::fail("bind_dense_gguf: '{}' is an MoE model; use VoltaXceed for MoE or a Dense GGUF for VoltaXceed-Dense", s.arch_str);
+    vx::fail("bind_dense_gguf: '{}' is an MoE model; BlackwellXceed-Dense targets Dense Transformer GGUFs", s.arch_str);
   }
   if (const auto* n_exp = find_arch_kv(mf, s.arch_str, "expert_count"); n_exp && n_exp->is_int() && n_exp->as_int() > 1) {
-    vx::fail("bind_dense_gguf: GGUF declares expert_count={} (MoE); VoltaXceed-Dense targets Dense transformers", n_exp->as_int());
+    vx::fail("bind_dense_gguf: GGUF declares expert_count={} (MoE); BlackwellXceed-Dense targets Dense Transformer models", n_exp->as_int());
+  }
+  if (s.arch_str.starts_with("mamba") || s.arch_str.starts_with("rwkv") ||
+      find_arch_kv(mf, s.arch_str, "ssm.state_size") != nullptr) {
+    vx::fail("bind_dense_gguf: '{}' uses recurrent/SSM layers; BlackwellXceed-Dense targets Dense Transformer models", s.arch_str);
   }
 
   s.family = detect_family(s.arch_str);
@@ -209,9 +220,15 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
   if (const auto* es = find_arch_kv(mf, s.arch_str, "embedding_scale")) {
     s.embd_scale = static_cast<float>(es->as_float());
   }
-  s.rope_neox = (s.family != Family::Llama && s.family != Family::Mistral);
+  const bool is_non_neox_arch = (s.family == Family::Llama || s.family == Family::Mistral ||
+                                 s.arch_str.starts_with("command") || s.arch_str.starts_with("cohere") ||
+                                 s.arch_str == "falcon" || s.arch_str == "internlm2");
+  s.rope_neox = !is_non_neox_arch;
   if (const auto* rn = find_arch_kv(mf, s.arch_str, "rope.is_neox")) {
     s.rope_neox = (rn->as_int() != 0);
+  }
+  if (const auto* nau = find_arch_kv(mf, s.arch_str, "norm_add_unit_offset")) {
+    s.norm_add_unit_offset = (nau->as_int() != 0);
   }
 
   bm.token_embd = mf.tensor("token_embd.weight");
@@ -247,6 +264,14 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
   }
   s.embd_type = bm.token_embd->type;
   s.head_type = bm.output_head->type;
+  if (!vx::quant::can_dequant_type(s.embd_type)) {
+    vx::fail("bind_dense_gguf: unsupported token_embd quantization type {} ({})",
+             vx::ggml_type_name(s.embd_type), s.embd_type);
+  }
+  if (!vx::quant::can_dequant_type(s.head_type)) {
+    vx::fail("bind_dense_gguf: unsupported output head quantization type {} ({})",
+             vx::ggml_type_name(s.head_type), s.head_type);
+  }
   if (bm.ple_table) {
     s.bytes_ple_ram = bm.ple_table->nbytes;
     if (s.n_layer > 0 && s.n_vocab > 0) {
@@ -268,6 +293,46 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
   const double local_rope_base = kv_float_or(mf, s.arch_str, "rope.freq_base_swa", default_rope_base);
   const float default_attn_softcap = static_cast<float>(kv_float_or(mf, s.arch_str, "attn_logit_softcapping", 0.0));
   const float default_qk_scale = static_cast<float>(kv_float_or(mf, s.arch_str, "attention.qk_scale_factor", is_muse ? 3.87 : 1.0));
+  std::string rope_scaling_type_str;
+  if (const auto* rst = find_arch_kv(mf, s.arch_str, "rope.scaling.type")) {
+    rope_scaling_type_str = rst->as_string();
+  }
+  RopeScalingType rope_sc_kind = RopeScalingType::None;
+  float rope_sc_factor = 1.0f;
+  float rope_sc_low = 1.0f;
+  float rope_sc_high = 4.0f;
+  int rope_sc_orig_ctx = s.ctx_train;
+  float rope_yarn_beta_fast = 32.0f;
+  float rope_yarn_beta_slow = 1.0f;
+  float rope_yarn_mscale = 1.0f;
+  if (rope_scaling_type_str == "llama3") {
+    rope_sc_kind = RopeScalingType::Llama3;
+    rope_sc_factor = static_cast<float>(kv_float_or(mf, s.arch_str, "rope.scaling.factor", 8.0));
+    rope_sc_low = static_cast<float>(kv_float_or(mf, s.arch_str, "rope.scaling.low_freq_factor", 1.0));
+    rope_sc_high = static_cast<float>(kv_float_or(mf, s.arch_str, "rope.scaling.high_freq_factor", 4.0));
+    rope_sc_orig_ctx = static_cast<int>(kv_int_or(mf, s.arch_str, "rope.scaling.original_context_length", 8192));
+  } else if (rope_scaling_type_str == "yarn") {
+    rope_sc_kind = RopeScalingType::Yarn;
+    rope_sc_factor = static_cast<float>(kv_float_or(mf, s.arch_str, "rope.scaling.factor", 1.0));
+    rope_sc_orig_ctx = static_cast<int>(kv_int_or(mf, s.arch_str, "rope.scaling.original_context_length", s.ctx_train));
+    rope_yarn_beta_fast = static_cast<float>(kv_float_or(
+        mf, s.arch_str, "rope.scaling.yarn_beta_fast",
+        kv_float_or(mf, s.arch_str, "rope.scaling.beta_fast", 32.0)));
+    rope_yarn_beta_slow = static_cast<float>(kv_float_or(
+        mf, s.arch_str, "rope.scaling.yarn_beta_slow",
+        kv_float_or(mf, s.arch_str, "rope.scaling.beta_slow", 1.0)));
+    const float attn_f = static_cast<float>(kv_float_or(mf, s.arch_str, "rope.scaling.attn_factor", 1.0));
+    const float log_mul = static_cast<float>(kv_float_or(mf, s.arch_str, "rope.scaling.yarn_log_multiplier", 0.1));
+    rope_yarn_mscale = (rope_sc_factor > 1.0f) ? (attn_f * (log_mul * std::log(rope_sc_factor) + 1.0f)) : attn_f;
+  } else if (rope_scaling_type_str == "linear") {
+    rope_sc_kind = RopeScalingType::Linear;
+    rope_sc_factor = static_cast<float>(kv_float_or(
+        mf, s.arch_str, "rope.scaling.factor",
+        kv_float_or(mf, s.arch_str, "rope.scale_linear", 1.0)));
+  } else if (const auto* lin = find_arch_kv(mf, s.arch_str, "rope.scale_linear"); lin && lin->as_float() > 1.0) {
+    rope_sc_kind = RopeScalingType::Linear;
+    rope_sc_factor = static_cast<float>(lin->as_float());
+  }
 
   for (int l = 0; l < s.n_layer; ++l) {
     LayerTensors& lt = bm.layers[l];
@@ -278,11 +343,17 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
     lt.wq = find_layer_tensor(mf, l, {"attn_q.weight"});
     lt.wk = find_layer_tensor(mf, l, {"attn_k.weight"});
     lt.wv = find_layer_tensor(mf, l, {"attn_v.weight"});
+    if (!lt.wq && !lt.wk) {
+      lt.wqkv = find_layer_tensor(mf, l, {"attn_qkv.weight"});
+    }
     lt.wgate = find_layer_tensor(mf, l, {"attn_gate.weight", "attn_q_gate.weight"});
     lt.wo = find_layer_tensor(mf, l, {"attn_output.weight"});
     lt.bq = find_layer_tensor(mf, l, {"attn_q.bias"});
     lt.bk = find_layer_tensor(mf, l, {"attn_k.bias"});
     lt.bv = find_layer_tensor(mf, l, {"attn_v.bias"});
+    if (!lt.bq && !lt.bk && !lt.bv) {
+      lt.bqkv = find_layer_tensor(mf, l, {"attn_qkv.bias"});
+    }
     lt.q_norm = find_layer_tensor(mf, l, {"attn_q_norm.weight"});
     lt.k_norm = find_layer_tensor(mf, l, {"attn_k_norm.weight"});
     lt.post_attn_norm = find_layer_tensor(mf, l, {"post_attention_norm.weight", "attn_post_norm.weight"});
@@ -294,73 +365,124 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
     lt.layer_scalar = find_layer_tensor(mf, l, {"layer_output_scale.weight", "layer_scalar.weight", "layer_scalar"});
     lt.ple_proj = find_layer_tensor(mf, l, {"ple_proj.weight", "per_layer_proj.weight"});
 
-    if (!lt.attn_norm || !lt.wq || !lt.wk || !lt.wo || !lt.ffn_norm || !lt.ffn_gate || !lt.ffn_up || !lt.ffn_down) {
+    const bool has_split_qkv = (lt.wq != nullptr && lt.wk != nullptr);
+    const bool has_fused_qkv = (lt.wqkv != nullptr);
+    if (!lt.attn_norm || (!has_split_qkv && !has_fused_qkv) || !lt.wo || !lt.ffn_norm || !lt.ffn_up || !lt.ffn_down) {
       vx::fail("bind_dense_gguf: layer {} is missing required attention or FFN tensors", l);
     }
     auto check_2d = [&](const vx::gguf::TensorInfo* ti, const char* role) {
       if (ti->shape.size() != 2) {
         vx::fail("bind_dense_gguf: layer {} {} must be 2D (got {}D)", l, role, ti->shape.size());
       }
+      if (!vx::quant::can_dequant_type(ti->type)) {
+        vx::fail("bind_dense_gguf: layer {} {} uses unsupported quantization type {} ({})",
+                 l, role, vx::ggml_type_name(ti->type), ti->type);
+      }
     };
-    check_2d(lt.wq, "attn_q.weight");
-    check_2d(lt.wk, "attn_k.weight");
-    if (lt.wv) check_2d(lt.wv, "attn_v.weight");
+    if (has_fused_qkv) {
+      check_2d(lt.wqkv, "attn_qkv.weight");
+    } else {
+      check_2d(lt.wq, "attn_q.weight");
+      check_2d(lt.wk, "attn_k.weight");
+      if (lt.wv) check_2d(lt.wv, "attn_v.weight");
+    }
     if (lt.wgate) check_2d(lt.wgate, "attn_gate.weight");
     check_2d(lt.wo, "attn_output.weight");
-    check_2d(lt.ffn_gate, "ffn_gate.weight");
-    check_2d(lt.ffn_up, "ffn_up.weight");
-    check_2d(lt.ffn_down, "ffn_down.weight");
-
-    // Verify intra-group quantization homogeneity (fused QKV+Gate & Gate+Up slabs share one quant type).
-    if (lt.wk->type != lt.wq->type || (lt.wv && lt.wv->type != lt.wq->type) ||
-        (lt.wgate && lt.wgate->type != lt.wq->type) || lt.wo->type != lt.wq->type) {
-      vx::fail("bind_dense_gguf: layer {} attention projections have heterogeneous quant types (wq={})",
-               l, vx::ggml_type_name(lt.wq->type));
+    if (lt.ffn_gate) {
+      check_2d(lt.ffn_gate, "ffn_gate.weight");
+      check_2d(lt.ffn_up, "ffn_up.weight");
+      check_2d(lt.ffn_down, "ffn_down.weight");
+    } else {
+      check_2d(lt.ffn_up, "ffn_up.weight");
+      check_2d(lt.ffn_down, "ffn_down.weight");
+      if (static_cast<int>(lt.ffn_up->shape[1]) == 2 * static_cast<int>(lt.ffn_down->shape[0])) {
+        lt.fused_ffn_gate_up = true;
+      } else {
+        vx::fail("bind_dense_gguf: layer {} missing ffn_gate.weight and ffn_up.weight rows ({}) != 2 * ffn_down cols ({})",
+                 l, lt.ffn_up->shape[1], lt.ffn_down->shape[0]);
+      }
     }
-    if (lt.ffn_up->type != lt.ffn_gate->type || lt.ffn_down->type != lt.ffn_gate->type) {
-      vx::fail("bind_dense_gguf: layer {} FFN projections have heterogeneous quant types (gate={}, up={}, down={})",
-               l, vx::ggml_type_name(lt.ffn_gate->type), vx::ggml_type_name(lt.ffn_up->type),
-               vx::ggml_type_name(lt.ffn_down->type));
-    }
 
-    ls.layer_attn_type = lt.wq->type;
-    ls.layer_ffn_type = lt.ffn_gate->type;
+    if (has_fused_qkv) {
+      ls.wq_type = lt.wqkv->type;
+      ls.wk_type = lt.wqkv->type;
+      ls.wv_type = lt.wqkv->type;
+    } else {
+      ls.wq_type = lt.wq->type;
+      ls.wk_type = lt.wk->type;
+      ls.wv_type = lt.wv ? lt.wv->type : lt.wk->type;
+    }
+    ls.wgate_type = lt.wgate ? lt.wgate->type : ls.wq_type;
+    ls.wo_type = lt.wo->type;
+    ls.ffn_gate_type = lt.fused_ffn_gate_up ? lt.ffn_up->type : lt.ffn_gate->type;
+    ls.ffn_up_type = lt.ffn_up->type;
+    ls.ffn_down_type = lt.ffn_down->type;
+    ls.layer_attn_type = ls.wq_type;
+    ls.layer_ffn_type = ls.ffn_gate_type;
     if (l == 0) {
-      s.attn_type = lt.wq->type;
-      s.ffn_type = lt.ffn_gate->type;
-      s.global_ffn_type = lt.ffn_gate->type;
+      s.attn_type = ls.layer_attn_type;
+      s.ffn_type = ls.layer_ffn_type;
+      s.global_ffn_type = ls.layer_ffn_type;
     }
 
-    const int q_dim = static_cast<int>(lt.wq->shape[1]);
-    const int k_dim = static_cast<int>(lt.wk->shape[1]);
-    ls.k_eq_v = (lt.wv == nullptr);
+    int q_dim = 0, k_dim = 0;
+    ls.n_head = static_cast<int>(kv_int_or(mf, s.arch_str, "attention.head_count", 32, l));
+    if (has_fused_qkv) {
+      const int n_head_kv_meta = static_cast<int>(kv_int_or(mf, s.arch_str, "attention.head_count_kv", ls.n_head, l));
+      const int total_qkv_rows = static_cast<int>(lt.wqkv->shape[1]);
+      if (lt.q_norm && lt.q_norm->n_elems > 0) {
+        ls.head_dim = static_cast<int>(lt.q_norm->n_elems);
+      } else {
+        const int denom_h = std::max(1, ls.n_head + 2 * n_head_kv_meta);
+        ls.head_dim = static_cast<int>(kv_int_or(mf, s.arch_str, "attention.key_length", total_qkv_rows / denom_h, l));
+      }
+      q_dim = ls.n_head * ls.head_dim;
+      k_dim = n_head_kv_meta * ls.head_dim;
+      if (static_cast<int>(lt.wqkv->shape[0]) != s.n_embd || (q_dim + 2 * k_dim) != total_qkv_rows) {
+        vx::fail("bind_dense_gguf: layer {} fused attn_qkv.weight shape [{}, {}] != [{}, {} + 2*{}]",
+                 l, lt.wqkv->shape[0], lt.wqkv->shape[1], s.n_embd, q_dim, k_dim);
+      }
+      ls.k_eq_v = false;
+    } else {
+      q_dim = static_cast<int>(lt.wq->shape[1]);
+      k_dim = static_cast<int>(lt.wk->shape[1]);
+      ls.k_eq_v = (lt.wv == nullptr);
+      if (lt.q_norm && lt.q_norm->n_elems > 0) {
+        ls.head_dim = static_cast<int>(lt.q_norm->n_elems);
+      } else {
+        ls.head_dim = static_cast<int>(kv_int_or(mf, s.arch_str, "attention.key_length", q_dim / std::max(1, ls.n_head), l));
+      }
+    }
     ls.has_v_norm = (s.family == Family::Gemma4) || ls.k_eq_v;
     ls.has_attn_gate = (lt.wgate != nullptr);
     ls.qk_scale_factor = default_qk_scale;
-    ls.n_ff = static_cast<int>(lt.ffn_gate->shape[1]);
+    ls.n_ff = lt.fused_ffn_gate_up ? static_cast<int>(lt.ffn_down->shape[0]) : static_cast<int>(lt.ffn_gate->shape[1]);
 
-    if (static_cast<int>(lt.wq->shape[0]) != s.n_embd || static_cast<int>(lt.wk->shape[0]) != s.n_embd ||
-        (lt.wv && (static_cast<int>(lt.wv->shape[0]) != s.n_embd || static_cast<int>(lt.wv->shape[1]) != k_dim)) ||
-        (lt.wgate && (static_cast<int>(lt.wgate->shape[0]) != s.n_embd || static_cast<int>(lt.wgate->shape[1]) != q_dim)) ||
+    if (!has_fused_qkv) {
+      if (static_cast<int>(lt.wq->shape[0]) != s.n_embd || static_cast<int>(lt.wk->shape[0]) != s.n_embd ||
+          (lt.wv && (static_cast<int>(lt.wv->shape[0]) != s.n_embd || static_cast<int>(lt.wv->shape[1]) != k_dim))) {
+        vx::fail("bind_dense_gguf: layer {} attention projection shape mismatch (n_embd={}, q_dim={}, k_dim={})",
+                 l, s.n_embd, q_dim, k_dim);
+      }
+    }
+    if ((lt.wgate && (static_cast<int>(lt.wgate->shape[0]) != s.n_embd || static_cast<int>(lt.wgate->shape[1]) != q_dim)) ||
         static_cast<int>(lt.wo->shape[0]) != q_dim || static_cast<int>(lt.wo->shape[1]) != s.n_embd) {
-      vx::fail("bind_dense_gguf: layer {} attention projection shape mismatch (n_embd={}, q_dim={}, k_dim={})",
-               l, s.n_embd, q_dim, k_dim);
+      vx::fail("bind_dense_gguf: layer {} attention wo/gate projection shape mismatch (n_embd={}, q_dim={})",
+               l, s.n_embd, q_dim);
     }
     if (ls.n_ff <= 0 ||
-        static_cast<int>(lt.ffn_gate->shape[0]) != s.n_embd ||
-        static_cast<int>(lt.ffn_up->shape[0]) != s.n_embd || static_cast<int>(lt.ffn_up->shape[1]) != ls.n_ff ||
+        (!lt.fused_ffn_gate_up && (static_cast<int>(lt.ffn_gate->shape[0]) != s.n_embd ||
+                                   static_cast<int>(lt.ffn_up->shape[0]) != s.n_embd ||
+                                   static_cast<int>(lt.ffn_up->shape[1]) != ls.n_ff)) ||
+        (lt.fused_ffn_gate_up && (static_cast<int>(lt.ffn_up->shape[0]) != s.n_embd ||
+                                  static_cast<int>(lt.ffn_up->shape[1]) != 2 * ls.n_ff)) ||
         static_cast<int>(lt.ffn_down->shape[0]) != ls.n_ff || static_cast<int>(lt.ffn_down->shape[1]) != s.n_embd) {
       vx::fail("bind_dense_gguf: layer {} FFN projection shape mismatch (n_embd={}, n_ff={})", l, s.n_embd, ls.n_ff);
     }
 
-    ls.n_head = static_cast<int>(kv_int_or(mf, s.arch_str, "attention.head_count", 32, l));
-    if (lt.q_norm && lt.q_norm->n_elems > 0) {
-      ls.head_dim = static_cast<int>(lt.q_norm->n_elems);
-    } else {
-      ls.head_dim = static_cast<int>(kv_int_or(mf, s.arch_str, "attention.key_length", q_dim / std::max(1, ls.n_head), l));
-    }
-    if (ls.head_dim <= 0 || (q_dim % ls.head_dim) != 0 || (k_dim % ls.head_dim) != 0) {
-      vx::fail("bind_dense_gguf: layer {} invalid head_dim={} for q_dim={} k_dim={}", l, ls.head_dim, q_dim, k_dim);
+    if (ls.head_dim <= 0 || ls.head_dim > 512 || (q_dim % ls.head_dim) != 0 || (k_dim % ls.head_dim) != 0) {
+      vx::fail("bind_dense_gguf: layer {} invalid head_dim={} (supported <= 512) for q_dim={} k_dim={}",
+               l, ls.head_dim, q_dim, k_dim);
     }
     ls.n_head = q_dim / ls.head_dim;
     ls.n_head_kv = k_dim / ls.head_dim;
@@ -405,22 +527,36 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
       ls.rope_dim = std::clamp(meta_rope_dim, 0, ls.head_dim);
     }
     ls.rope_proportional = (s.family == Family::Gemma4) && (ls.rope_dim > 0 && ls.rope_dim < ls.head_dim);
+    ls.rope_scaling_type = rope_sc_kind;
+    ls.rope_llama3_factor = rope_sc_factor;
+    ls.rope_llama3_low_freq = rope_sc_low;
+    ls.rope_llama3_high_freq = rope_sc_high;
+    ls.rope_llama3_orig_ctx = rope_sc_orig_ctx;
+    ls.rope_yarn_beta_fast = rope_yarn_beta_fast;
+    ls.rope_yarn_beta_slow = rope_yarn_beta_slow;
+    ls.rope_yarn_mscale = rope_yarn_mscale;
 
-    const double default_scale = (s.family == Family::Gemma4) ? 1.0 : (1.0 / std::sqrt(static_cast<double>(ls.head_dim)));
+    double default_scale = (s.family == Family::Gemma4) ? 1.0 : (1.0 / std::sqrt(static_cast<double>(ls.head_dim)));
+    if (const auto* qpas = find_arch_kv(mf, s.arch_str, "attention.query_pre_attn_scalar"); qpas && qpas->as_float() > 0.0) {
+      default_scale = 1.0 / std::sqrt(qpas->as_float());
+    }
     ls.attn_scale = static_cast<float>(kv_float_or(mf, s.arch_str, "attention.scale", default_scale, l));
     ls.attn_softcap = default_attn_softcap;
-    ls.has_qkv_bias = (lt.bq != nullptr);
+    ls.has_qkv_bias = (lt.bq != nullptr || lt.bk != nullptr || lt.bv != nullptr || lt.bqkv != nullptr);
     ls.has_qk_norm = (lt.q_norm != nullptr && lt.k_norm != nullptr) || is_muse;
     ls.has_post_attn_norm = (lt.post_attn_norm != nullptr);
     ls.has_post_ffn_norm = (lt.post_ffn_norm != nullptr);
     ls.has_layer_scalar = (lt.layer_scalar != nullptr);
 
-    uint64_t ab = lt.wq->nbytes + lt.wk->nbytes + (lt.wv ? lt.wv->nbytes : 0) +
+    uint64_t ab = (has_fused_qkv ? lt.wqkv->nbytes
+                                 : (lt.wq->nbytes + lt.wk->nbytes + (lt.wv ? lt.wv->nbytes : 0))) +
                   (lt.wgate ? lt.wgate->nbytes : 0) + lt.wo->nbytes;
     if (lt.bq) ab += lt.bq->nbytes;
     if (lt.bk) ab += lt.bk->nbytes;
     if (lt.bv) ab += lt.bv->nbytes;
-    const uint64_t fb = lt.ffn_gate->nbytes + lt.ffn_up->nbytes + lt.ffn_down->nbytes;
+    if (lt.bqkv) ab += lt.bqkv->nbytes;
+    const uint64_t fb = (lt.fused_ffn_gate_up ? lt.ffn_up->nbytes : (lt.ffn_gate->nbytes + lt.ffn_up->nbytes)) +
+                        lt.ffn_down->nbytes;
 
     s.layer_attn_bytes[l] = ab;
     s.layer_ffn_bytes[l] = fb;
@@ -540,7 +676,7 @@ DenseModelSpec make_preset_spec(std::string_view preset_name,
     s.n_layer = 48;
     s.n_embd = 3840;
     s.n_vocab = 262144;
-    s.ctx_train = 131072;
+    s.ctx_train = 262144;
     s.rms_eps = 1e-6f;
     s.embd_scale = std::sqrt(3840.0f);
     s.final_logit_softcap = 30.0f;
@@ -555,7 +691,7 @@ DenseModelSpec make_preset_spec(std::string_view preset_name,
       ls.k_eq_v = global;
       ls.has_v_norm = true;
       ls.n_head = 16;
-      ls.n_head_kv = global ? 4 : 8;
+      ls.n_head_kv = global ? 1 : 8;
       ls.head_dim = global ? 512 : 256;
       ls.rope_dim = global ? 128 : 256;
       ls.rope_proportional = global;
@@ -654,6 +790,11 @@ DenseModelSpec make_preset_spec(std::string_view preset_name,
       ls.head_dim = 128;
       ls.rope_dim = 128;
       ls.rope_base = 500000.0f;
+      ls.rope_scaling_type = RopeScalingType::Llama3;
+      ls.rope_llama3_factor = 8.0f;
+      ls.rope_llama3_low_freq = 1.0f;
+      ls.rope_llama3_high_freq = 4.0f;
+      ls.rope_llama3_orig_ctx = 8192;
       ls.attn_scale = 1.0f / std::sqrt(128.0f);
       ls.n_ff = 28672;
       ls.layer_attn_type = attn_type;

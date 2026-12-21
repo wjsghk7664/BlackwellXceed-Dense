@@ -147,6 +147,42 @@ static __global__ void __launch_bounds__(256) k_rmsnorm_rows(
 
 // ---- 2. Fused Bias + QK-Norm + V-Norm + RoPE / p-RoPE + SWA Ring / Unified K==V Cache Write ----
 // Supports arbitrary head_dim <= 512 (1 warp per head!) and BOTH FP16 (`KV_INT8=false`) and
+// Unified RoPE frequency scaling: 0=None, 1=Linear, 2=Llama-3 smoothstep, 3=YaRN.
+// Zero-overhead fast return when `scaling_type == 0 && factor <= 1.0f`.
+static __device__ __forceinline__ float apply_rope_scaling(
+    float inv_freq, int pair, int half_rope, float rope_denom, float rope_base,
+    int scaling_type, float factor, float p0, float p1, int orig_ctx) {
+  if (factor <= 1.0f || inv_freq <= 0.0f) return inv_freq;
+  if (scaling_type == 1) {
+    return inv_freq / factor;
+  }
+  constexpr float kTwoPi = 6.28318530717958647692f;
+  if (scaling_type == 3) {
+    if (orig_ctx <= 0 || rope_base <= 1.0f) return inv_freq;
+    const float inv_2logb = 1.0f / (2.0f * logf(rope_base));
+    const float low = fmaxf(0.0f, floorf(rope_denom * logf(static_cast<float>(orig_ctx) / (p0 * kTwoPi)) * inv_2logb));
+    const float high = fminf(static_cast<float>(half_rope - 1),
+                             ceilf(rope_denom * logf(static_cast<float>(orig_ctx) / (p1 * kTwoPi)) * inv_2logb));
+    const float span = fmaxf(0.001f, high - low);
+    const float ramp = fminf(1.0f, fmaxf(0.0f, (static_cast<float>(pair) - low) / span));
+    return inv_freq * ((1.0f - ramp) + ramp / factor);
+  }
+  // Default / scaling_type == 2 (Llama-3 smoothstep)
+  if (orig_ctx <= 0 || p1 <= p0) return inv_freq;
+  const float f_orig = static_cast<float>(orig_ctx);
+  const float wavelen = kTwoPi / inv_freq;
+  const float low_freq_wavelen = f_orig / p0;
+  const float high_freq_wavelen = f_orig / p1;
+  if (wavelen > low_freq_wavelen) {
+    return inv_freq / factor;
+  }
+  if (wavelen >= high_freq_wavelen) {
+    const float smooth = (f_orig / wavelen - p0) / (p1 - p0);
+    return (1.0f - smooth) * (inv_freq / factor) + smooth * inv_freq;
+  }
+  return inv_freq;
+}
+
 // symmetric per-head INT8 + FP16 scale (`KV_INT8=true`, cutting KV VRAM & KV GDDR bandwidth by ~2x!).
 template <bool KV_INT8 = false>
 static __global__ void __launch_bounds__(256) k_qkv_prep_and_cache_write(
@@ -166,7 +202,13 @@ static __global__ void __launch_bounds__(256) k_qkv_prep_and_cache_write(
     void* __restrict__ k_cache_raw,         // `__half*` if !KV_INT8 else `int8_t*`
     void* __restrict__ v_cache_raw,         // `__half*` if !KV_INT8 else `int8_t*`
     __half* __restrict__ k_scale_cache = nullptr,  // [kv_cap_tokens, n_head_kv] when KV_INT8
-    __half* __restrict__ v_scale_cache = nullptr) {
+    __half* __restrict__ v_scale_cache = nullptr,
+    float rope_llama3_factor = 1.0f,
+    float rope_llama3_low_freq = 1.0f,
+    float rope_llama3_high_freq = 4.0f,
+    int rope_llama3_orig_ctx = 8192,
+    int rope_scaling_type = 0,
+    float rope_yarn_mscale = 1.0f) {
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -183,10 +225,8 @@ static __global__ void __launch_bounds__(256) k_qkv_prep_and_cache_write(
       const int h = h_all;
       float* qh = q + (static_cast<size_t>(m) * n_head + h) * head_dim;
       float vals[16];
-      const int n_per_lane = head_dim >> 5;
       float sq = 0.0f;
-      for (int u = 0; u < n_per_lane; ++u) {
-        const int d = u * 32 + lane;
+      for (int u = 0, d = lane; d < head_dim; ++u, d += 32) {
         float v = qh[d] + (bq ? bq[h * head_dim + d] : 0.0f);
         vals[u] = v;
         sq += v * v;
@@ -194,23 +234,28 @@ static __global__ void __launch_bounds__(256) k_qkv_prep_and_cache_write(
       if (q_norm_w) {
         sq = warp_reduce_sum(sq);
         const float inv = rsqrtf(sq / static_cast<float>(head_dim) + rms_eps);
-        for (int u = 0; u < n_per_lane; ++u) {
-          const int d = u * 32 + lane;
+        for (int u = 0, d = lane; d < head_dim; ++u, d += 32) {
           const float nw = norm_add_unit ? (1.0f + q_norm_w[d]) : q_norm_w[d];
           vals[u] *= inv * nw;
         }
       }
-      for (int u = 0; u < n_per_lane; ++u) qh[u * 32 + lane] = vals[u];
+      for (int u = 0, d = lane; d < head_dim; ++u, d += 32) qh[d] = vals[u];
       __syncwarp();
       const int half_rope = rope_dim >> 1;
       const float rope_denom = static_cast<float>(max(1, rope_proportional ? head_dim : rope_dim));
       const int neox_stride = rope_proportional ? (head_dim >> 1) : half_rope;
       const float neg_log2_base = (half_rope > 0 && rope_base > 0.0f) ? (-log2f(rope_base) / rope_denom) : 0.0f;
+      const float ms = (rope_scaling_type == 3) ? rope_yarn_mscale : 1.0f;
       for (int pair = lane; pair < half_rope; pair += 32) {
-        const float freq = exp2f(static_cast<float>(2 * pair) * neg_log2_base);
+        const float freq = apply_rope_scaling(
+            exp2f(static_cast<float>(2 * pair) * neg_log2_base),
+            pair, half_rope, rope_denom, rope_base,
+            rope_scaling_type, rope_llama3_factor, rope_llama3_low_freq, rope_llama3_high_freq, rope_llama3_orig_ctx);
         const float ang = static_cast<float>(pos) * freq;
         float s, c;
         __sincosf(ang, &s, &c);
+        c *= ms;
+        s *= ms;
         const int i0 = rope_neox ? pair : (2 * pair);
         const int i1 = rope_neox ? (pair + neox_stride) : (2 * pair + 1);
         const float x0 = qh[i0], x1 = qh[i1];
@@ -226,10 +271,8 @@ static __global__ void __launch_bounds__(256) k_qkv_prep_and_cache_write(
 
       float kvals[16];
       float vvals[16];
-      const int n_per_lane = head_dim >> 5;
       float sq = 0.0f;
-      for (int u = 0; u < n_per_lane; ++u) {
-        const int d = u * 32 + lane;
+      for (int u = 0, d = lane; d < head_dim; ++u, d += 32) {
         const float kv = kh_in[d] + (bk ? bk[hkv * head_dim + d] : 0.0f);
         kvals[u] = kv;
         sq += kv * kv;
@@ -239,11 +282,10 @@ static __global__ void __launch_bounds__(256) k_qkv_prep_and_cache_write(
 
       // Compute V (with weightless `v_norm` on ALL Gemma 4 layers or Global K==V!).
       if (k_eq_v) {
-        for (int u = 0; u < n_per_lane; ++u) vvals[u] = kvals[u] * inv_k_rms;
+        for (int u = 0, d = lane; d < head_dim; ++u, d += 32) vvals[u] = kvals[u] * inv_k_rms;
       } else if (vh_in) {
         float vsq = 0.0f;
-        for (int u = 0; u < n_per_lane; ++u) {
-          const int d = u * 32 + lane;
+        for (int u = 0, d = lane; d < head_dim; ++u, d += 32) {
           const float vv = vh_in[d] + (bv ? bv[hkv * head_dim + d] : 0.0f);
           vvals[u] = vv;
           vsq += vv * vv;
@@ -251,47 +293,52 @@ static __global__ void __launch_bounds__(256) k_qkv_prep_and_cache_write(
         if (has_v_norm) {
           vsq = warp_reduce_sum(vsq);
           const float inv_v_rms = rsqrtf(vsq / static_cast<float>(head_dim) + rms_eps);
-          for (int u = 0; u < n_per_lane; ++u) vvals[u] *= inv_v_rms;
+          for (int u = 0, d = lane; d < head_dim; ++u, d += 32) vvals[u] *= inv_v_rms;
         }
       } else {
-        for (int u = 0; u < n_per_lane; ++u) vvals[u] = 0.0f;
+        for (int u = 0, d = lane; d < head_dim; ++u, d += 32) vvals[u] = 0.0f;
       }
 
       if constexpr (KV_INT8) {
         int8_t* vh_dst = static_cast<int8_t*>(v_cache_raw) + elem_off;
         float vamax = 0.0f;
-        for (int u = 0; u < n_per_lane; ++u) vamax = fmaxf(vamax, fabsf(vvals[u]));
+        for (int u = 0, d = lane; d < head_dim; ++u, d += 32) vamax = fmaxf(vamax, fabsf(vvals[u]));
         vamax = warp_reduce_max(vamax);
         if (lane == 0) v_scale_cache[head_idx] = __float2half_rn(vamax / 127.0f);
         const float v_inv = (vamax > 1e-12f) ? (127.0f / vamax) : 0.0f;
-        for (int u = 0; u < n_per_lane; ++u) {
+        for (int u = 0, d = lane; d < head_dim; ++u, d += 32) {
           const int qv = __float2int_rn(fminf(127.0f, fmaxf(-127.0f, vvals[u] * v_inv)));
-          vh_dst[u * 32 + lane] = static_cast<int8_t>(qv);
+          vh_dst[d] = static_cast<int8_t>(qv);
         }
       } else {
         __half* vh_dst = static_cast<__half*>(v_cache_raw) + elem_off;
-        for (int u = 0; u < n_per_lane; ++u) vh_dst[u * 32 + lane] = __float2half_rn(vvals[u]);
+        for (int u = 0, d = lane; d < head_dim; ++u, d += 32) vh_dst[d] = __float2half_rn(vvals[u]);
       }
 
       if (k_norm_w) {
-        for (int u = 0; u < n_per_lane; ++u) {
-          const int d = u * 32 + lane;
+        for (int u = 0, d = lane; d < head_dim; ++u, d += 32) {
           const float nw = norm_add_unit ? (1.0f + k_norm_w[d]) : k_norm_w[d];
           kvals[u] *= inv_k_rms * nw;
         }
       }
       __shared__ float k_smem[8][512];
-      for (int u = 0; u < n_per_lane; ++u) k_smem[warp][u * 32 + lane] = kvals[u];
+      for (int u = 0, d = lane; d < head_dim; ++u, d += 32) k_smem[warp][d] = kvals[u];
       __syncwarp();
       const int half_rope = rope_dim >> 1;
       const float rope_denom = static_cast<float>(max(1, rope_proportional ? head_dim : rope_dim));
       const int neox_stride = rope_proportional ? (head_dim >> 1) : half_rope;
       const float neg_log2_base = (half_rope > 0 && rope_base > 0.0f) ? (-log2f(rope_base) / rope_denom) : 0.0f;
+      const float ms = (rope_scaling_type == 3) ? rope_yarn_mscale : 1.0f;
       for (int pair = lane; pair < half_rope; pair += 32) {
-        const float freq = exp2f(static_cast<float>(2 * pair) * neg_log2_base);
+        const float freq = apply_rope_scaling(
+            exp2f(static_cast<float>(2 * pair) * neg_log2_base),
+            pair, half_rope, rope_denom, rope_base,
+            rope_scaling_type, rope_llama3_factor, rope_llama3_low_freq, rope_llama3_high_freq, rope_llama3_orig_ctx);
         const float ang = static_cast<float>(pos) * freq;
         float s, c;
         __sincosf(ang, &s, &c);
+        c *= ms;
+        s *= ms;
         const int i0 = rope_neox ? pair : (2 * pair);
         const int i1 = rope_neox ? (pair + neox_stride) : (2 * pair + 1);
         const float x0 = k_smem[warp][i0], x1 = k_smem[warp][i1];
@@ -303,19 +350,17 @@ static __global__ void __launch_bounds__(256) k_qkv_prep_and_cache_write(
       if constexpr (KV_INT8) {
         int8_t* kh_dst = static_cast<int8_t*>(k_cache_raw) + elem_off;
         float kamax = 0.0f;
-        for (int u = 0; u < n_per_lane; ++u) kamax = fmaxf(kamax, fabsf(k_smem[warp][u * 32 + lane]));
+        for (int d = lane; d < head_dim; d += 32) kamax = fmaxf(kamax, fabsf(k_smem[warp][d]));
         kamax = warp_reduce_max(kamax);
         if (lane == 0) k_scale_cache[head_idx] = __float2half_rn(kamax / 127.0f);
         const float k_inv = (kamax > 1e-12f) ? (127.0f / kamax) : 0.0f;
-        for (int u = 0; u < n_per_lane; ++u) {
-          const int d = u * 32 + lane;
+        for (int d = lane; d < head_dim; d += 32) {
           const int qk = __float2int_rn(fminf(127.0f, fmaxf(-127.0f, k_smem[warp][d] * k_inv)));
           kh_dst[d] = static_cast<int8_t>(qk);
         }
       } else {
         __half* kh_dst = static_cast<__half*>(k_cache_raw) + elem_off;
-        for (int u = 0; u < n_per_lane; ++u) {
-          const int d = u * 32 + lane;
+        for (int d = lane; d < head_dim; d += 32) {
           kh_dst[d] = __float2half_rn(k_smem[warp][d]);
         }
       }
@@ -344,7 +389,14 @@ static __global__ void __launch_bounds__(256) k_qkv_prep_d128_fast(
     __half* __restrict__ k_scale_cache = nullptr,
     __half* __restrict__ v_scale_cache = nullptr,
     int ld_q_in = 0,
-    int ld_kv_in = 0) {
+    int ld_kv_in = 0,
+    float rope_llama3_factor = 1.0f,
+    float rope_llama3_low_freq = 1.0f,
+    float rope_llama3_high_freq = 4.0f,
+    int rope_llama3_orig_ctx = 8192,
+    int rope_scaling_type = 0,
+    float rope_base = 10000.0f,
+    float rope_yarn_mscale = 1.0f) {
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -352,9 +404,20 @@ static __global__ void __launch_bounds__(256) k_qkv_prep_d128_fast(
   const int work_items = M * total_heads;
   const size_t q_stride_in = (ld_q_in > 0) ? static_cast<size_t>(ld_q_in) : static_cast<size_t>(n_head) * 128;
   const size_t kv_stride_in = (ld_kv_in > 0) ? static_cast<size_t>(ld_kv_in) : static_cast<size_t>(n_head_kv) * 128;
+  const float ms = (rope_scaling_type == 3) ? rope_yarn_mscale : 1.0f;
 
-  const float f0 = (rope_dim > 0) ? exp2f(static_cast<float>(2 * lane) * neg_log2_base_over_denom) : 0.0f;
-  const float f1 = (rope_dim > 0) ? exp2f(static_cast<float>(2 * (lane + 32)) * neg_log2_base_over_denom) : 0.0f;
+  const float f0 = (rope_dim > 0)
+      ? apply_rope_scaling(
+            exp2f(static_cast<float>(2 * lane) * neg_log2_base_over_denom),
+            lane, 64, 128.0f, rope_base,
+            rope_scaling_type, rope_llama3_factor, rope_llama3_low_freq, rope_llama3_high_freq, rope_llama3_orig_ctx)
+      : 0.0f;
+  const float f1 = (rope_dim > 0)
+      ? apply_rope_scaling(
+            exp2f(static_cast<float>(2 * (lane + 32)) * neg_log2_base_over_denom),
+            lane + 32, 64, 128.0f, rope_base,
+            rope_scaling_type, rope_llama3_factor, rope_llama3_low_freq, rope_llama3_high_freq, rope_llama3_orig_ctx)
+      : 0.0f;
 
   for (int item = static_cast<int>(blockIdx.x) * 8 + warp; item < work_items; item += static_cast<int>(gridDim.x) * 8) {
     const int m = item / total_heads;
@@ -380,6 +443,7 @@ static __global__ void __launch_bounds__(256) k_qkv_prep_d128_fast(
         float s0, c0, s1, c1;
         __sincosf(static_cast<float>(pos) * f0, &s0, &c0);
         __sincosf(static_cast<float>(pos) * f1, &s1, &c1);
+        c0 *= ms; s0 *= ms; c1 *= ms; s1 *= ms;
         qh_out[lane]      = v0 * c0 - v2 * s0;
         qh_out[lane + 64] = v2 * c0 + v0 * s0;
         qh_out[lane + 32] = v1 * c1 - v3 * s1;
@@ -429,6 +493,7 @@ static __global__ void __launch_bounds__(256) k_qkv_prep_d128_fast(
         float s0, c0, s1, c1;
         __sincosf(static_cast<float>(pos) * f0, &s0, &c0);
         __sincosf(static_cast<float>(pos) * f1, &s1, &c1);
+        c0 *= ms; s0 *= ms; c1 *= ms; s1 *= ms;
         const float rk0 = k0 * c0 - k2 * s0, rk2 = k2 * c0 + k0 * s0;
         const float rk1 = k1 * c1 - k3 * s1, rk3 = k3 * c1 + k1 * s1;
         k0 = rk0; k1 = rk1; k2 = rk2; k3 = rk3;
@@ -466,7 +531,10 @@ inline void launch_qkv_prep_and_cache_write(
     const int32_t* positions, const int32_t* kv_slots,
     void* k_cache_raw, void* v_cache_raw,
     __half* k_scale_cache = nullptr, __half* v_scale_cache = nullptr,
-    const float* q_in_override = nullptr, int ld_q_in = 0, int ld_kv_in = 0) {
+    const float* q_in_override = nullptr, int ld_q_in = 0, int ld_kv_in = 0,
+    float rope_llama3_factor = 1.0f, float rope_llama3_low_freq = 1.0f,
+    float rope_llama3_high_freq = 4.0f, int rope_llama3_orig_ctx = 8192,
+    int rope_scaling_type = 0, float rope_yarn_mscale = 1.0f) {
   if (head_dim == 128 && (rope_dim == 0 || rope_dim == 128) && rope_neox && !rope_proportional &&
       !bq && !bk && !bv && !k_eq_v && !has_v_norm && v_raw != nullptr) {
     const float neg_log2 = (rope_dim > 0 && rope_base > 0.0f) ? (-std::log2(rope_base) / 128.0f) : 0.0f;
@@ -474,7 +542,8 @@ inline void launch_qkv_prep_and_cache_write(
         q_in_override ? q_in_override : q, q, k_raw, v_raw, q_norm_w, k_norm_w, M, n_head, n_head_kv, rope_dim,
         neg_log2, rms_eps, norm_add_unit, is_sliding, kv_cap_tokens,
         positions, kv_slots, k_cache_raw, v_cache_raw, k_scale_cache, v_scale_cache,
-        ld_q_in, ld_kv_in);
+        ld_q_in, ld_kv_in, rope_llama3_factor, rope_llama3_low_freq, rope_llama3_high_freq, rope_llama3_orig_ctx,
+        rope_scaling_type, rope_base, rope_yarn_mscale);
     return;
   }
   k_qkv_prep_and_cache_write<KV_INT8><<<prep_grid, 256, 0, stream>>>(
@@ -482,7 +551,9 @@ inline void launch_qkv_prep_and_cache_write(
       M, n_head, n_head_kv, head_dim, rope_dim,
       rope_base, rope_neox, rope_proportional, rms_eps, norm_add_unit,
       k_eq_v, has_v_norm, is_sliding, kv_cap_tokens,
-      positions, kv_slots, k_cache_raw, v_cache_raw, k_scale_cache, v_scale_cache);
+      positions, kv_slots, k_cache_raw, v_cache_raw, k_scale_cache, v_scale_cache,
+      rope_llama3_factor, rope_llama3_low_freq, rope_llama3_high_freq, rope_llama3_orig_ctx,
+      rope_scaling_type, rope_yarn_mscale);
 }
 
 // Fast Specialized `head_dim == 128` Zero-Pre-Barrier Online-Softmax Multi-Warp FlashDecoding (`4.1 KiB` SMEM,
@@ -796,8 +867,7 @@ static __global__ void __launch_bounds__(256) k_flash_tree_attention(
         }
         m_max = m_new;
       } else {
-        for (int u = 0; u < n_per_lane; ++u) {
-          const int d = u * 32 + lane;
+        for (int u = 0, d = lane; d < head_dim; ++u, d += 32) {
           dot += s_q[d] * static_cast<float>(kh[d]);
         }
         dot = warp_reduce_sum(dot) * (__half2float(k_scale_cache[head_idx]) * attn_scale);
@@ -808,8 +878,7 @@ static __global__ void __launch_bounds__(256) k_flash_tree_attention(
         const float beta = expf(dot - m_new);
         const float beta_vs = beta * __half2float(v_scale_cache[head_idx]);
         l_sum = l_sum * alpha + beta;
-        for (int u = 0; u < n_per_lane; ++u) {
-          const int d = u * 32 + lane;
+        for (int u = 0, d = lane; d < head_dim; ++u, d += 32) {
           o_acc[u] = o_acc[u] * alpha + beta_vs * static_cast<float>(vh[d]);
         }
         m_max = m_new;
@@ -817,8 +886,7 @@ static __global__ void __launch_bounds__(256) k_flash_tree_attention(
     } else {
       const __half* kh = static_cast<const __half*>(k_cache_raw) + elem_off;
       const __half* vh = static_cast<const __half*>(v_cache_raw) + elem_off;
-      for (int u = 0; u < n_per_lane; ++u) {
-        const int d = u * 32 + lane;
+      for (int u = 0, d = lane; d < head_dim; ++u, d += 32) {
         dot += s_q[d] * __half2float(kh[d]);
       }
       dot = warp_reduce_sum(dot) * attn_scale;
@@ -828,8 +896,7 @@ static __global__ void __launch_bounds__(256) k_flash_tree_attention(
       const float alpha = expf(m_max - m_new);
       const float beta = expf(dot - m_new);
       l_sum = l_sum * alpha + beta;
-      for (int u = 0; u < n_per_lane; ++u) {
-        const int d = u * 32 + lane;
+      for (int u = 0, d = lane; d < head_dim; ++u, d += 32) {
         o_acc[u] = o_acc[u] * alpha + beta * __half2float(vh[d]);
       }
       m_max = m_new;
@@ -865,13 +932,13 @@ static __global__ void __launch_bounds__(256) k_flash_tree_attention(
       s_out[warp][lane * n_per_lane + u] = o_acc[u];
     }
   } else {
-    for (int u = 0; u < n_per_lane; ++u) {
-      s_out[warp][u * 32 + lane] = o_acc[u];
+    for (int u = 0, d = lane; d < head_dim; ++u, d += 32) {
+      s_out[warp][d] = o_acc[u];
     }
   }
   __syncthreads();
 
-  // Merge 4 warps on Warp 0 via exact LogSumExp.
+  // Merge warps on Warp 0 via exact LogSumExp.
   if (warp == 0) {
     float g_max = -1e30f;
     for (int w = 0; w < kWarps; ++w) {
@@ -885,8 +952,7 @@ static __global__ void __launch_bounds__(256) k_flash_tree_attention(
     }
     const float inv_sum = (g_sum > 0.0f) ? (1.0f / g_sum) : 0.0f;
     float* dst = attn_out + (static_cast<size_t>(m) * n_head + h) * head_dim;
-    for (int u = 0; u < n_per_lane; ++u) {
-      const int d = u * 32 + lane;
+    for (int d = lane; d < head_dim; d += 32) {
       float val = 0.0f;
       for (int w = 0; w < kWarps; ++w) val += s_out[w][d] * w_scale[w];
       dst[d] = val * inv_sum;

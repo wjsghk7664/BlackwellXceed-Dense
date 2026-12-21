@@ -805,6 +805,119 @@ bool extract_attr_value(std::string_view tag_attrs, std::string_view attr_name, 
   return false;
 }
 
+std::string resolve_tool_name_from_history(const ChatMessage& m, const std::vector<ChatMessage>& messages) {
+  if (!m.name.empty()) return m.name;
+  if (!m.tool_call_id.empty()) {
+    for (const auto& prev : messages) {
+      for (const auto& tc : prev.tool_calls) {
+        if (tc.id == m.tool_call_id && !tc.name.empty()) return tc.name;
+      }
+    }
+    return m.tool_call_id;
+  }
+  return "tool";
+}
+
+std::string render_hermes_tool_defs(const std::vector<ToolDef>& tools,
+                                    ToolChoiceMode tool_choice,
+                                    std::string_view forced_tool_name,
+                                    bool parallel_tool_calls) {
+  std::string out;
+  out += "# Tools\n\n";
+  out += "You may call one or more functions to assist with the user query.\n\n";
+  out += "You are provided with function signatures within <tools></tools> XML tags:\n<tools>";
+  for (const auto& t : tools) {
+    const std::string full_name = t.namespace_name.empty() ? t.name : (t.namespace_name + "." + t.name);
+    std::string p_str;
+    if (t.parameters.is_object() && !t.parameters.obj.empty()) {
+      p_str = t.parameters.dump();
+    } else {
+      p_str = "{\"type\":\"object\",\"properties\":{}}";
+    }
+    out += "\n{\"type\":\"function\",\"function\":{\"name\":" + json_quote(full_name) +
+           ",\"description\":" + json_quote(t.description) +
+           ",\"parameters\":" + p_str + "}}";
+  }
+  out += "\n</tools>\n\n";
+  out += "For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n";
+  out += "<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>";
+  if (tool_choice == ToolChoiceMode::Required) {
+    out += "\n\nYou must call at least one of the available tools using <tool_call></tool_call>.";
+  } else if (tool_choice == ToolChoiceMode::Named && !forced_tool_name.empty()) {
+    out += "\n\nYou must invoke the function " + json_quote(forced_tool_name) + " using <tool_call></tool_call>.";
+  }
+  if (!parallel_tool_calls) {
+    out += "\nCall at most one function in this turn.";
+  }
+  return out;
+}
+
+std::string render_hermes_tool_call(const ToolCall& tc) {
+  std::string args_json = "{}";
+  if (!tc.arguments.empty()) {
+    try {
+      const JsonValue parsed = JsonValue::parse(tc.arguments);
+      if (parsed.is_object()) args_json = parsed.dump();
+    } catch (...) {}
+  }
+  return "<tool_call>\n{\"name\": " + json_quote(tc.name) + ", \"arguments\": " + args_json + "}\n</tool_call>";
+}
+
+std::string format_generic_assistant_body(const ChatMessage& m) {
+  std::string body;
+  if (!m.reasoning_content.empty()) {
+    body += "<think>\n" + m.reasoning_content + "\n</think>\n\n";
+  }
+  body += m.content;
+  for (const auto& tc : m.tool_calls) {
+    if (!body.empty() && body.back() != '\n') body.push_back('\n');
+    body += render_hermes_tool_call(tc);
+  }
+  return body;
+}
+
+std::string format_generic_tool_response(const ChatMessage& m, const std::vector<ChatMessage>& messages) {
+  const std::string tname = resolve_tool_name_from_history(m, messages);
+  (void)tname;
+  return "<tool_response>\n" + m.content + "\n</tool_response>";
+}
+
+bool extract_one_json_tool_call(const JsonValue& obj, ToolCall& out_tc) {
+  if (!obj.is_object()) return false;
+  const JsonValue* fn = obj.find("function");
+  const JsonValue* src = (fn && fn->is_object()) ? fn : &obj;
+  const JsonValue* name_v = src->find("name");
+  if (!name_v || !name_v->is_string() || name_v->str.empty()) return false;
+
+  std::string args_str = "{}";
+  const JsonValue* args_v = src->find("arguments");
+  if (!args_v) args_v = src->find("parameters");
+  if (args_v && !args_v->is_null()) {
+    if (args_v->is_object()) {
+      args_str = args_v->dump();
+    } else if (args_v->is_string()) {
+      const std::string_view tr = trim_sv(args_v->str);
+      if (tr.empty()) {
+        args_str = "{}";
+      } else {
+        try {
+          const JsonValue parsed = JsonValue::parse(tr);
+          if (parsed.is_object()) args_str = parsed.dump();
+          else return false;
+        } catch (...) {
+          return false;
+        }
+      }
+    } else {
+      return false;
+    }
+  }
+  out_tc = ToolCall{};
+  out_tc.name = name_v->str;
+  out_tc.arguments = std::move(args_str);
+  return true;
+}
+
 }  // namespace
 
 const JsonValue* JsonValue::find(std::string_view key) const {
@@ -1022,23 +1135,56 @@ std::string format_chat_messages(model::Family family,
 
   if (out_muse_channel) *out_muse_channel = MuseInitialChannel::User;
 
+  const std::string hermes_tools_block =
+      tools_active ? render_hermes_tool_defs(opts.tools, opts.tool_choice, opts.forced_tool_name, opts.parallel_tool_calls)
+                   : std::string{};
+
   if (family == model::Family::Gemma4) {
+    bool injected_tools = !tools_active;
     for (const auto& m : messages) {
       if (m.role == "system" || m.role == "developer") {
         out += "<|turn>system\n";
         out += m.content;
+        if (!injected_tools) {
+          if (!m.content.empty()) out += "\n\n";
+          out += hermes_tools_block;
+          injected_tools = true;
+        }
         out += "<turn|>\n";
       } else if (m.role == "assistant" || m.role == "model") {
+        if (!injected_tools) {
+          out += "<|turn>system\n" + hermes_tools_block + "<turn|>\n";
+          injected_tools = true;
+        }
         out += "<|turn>model\n<|channel>thought\n";
         out += m.reasoning_content;
         out += "<channel|>";
         out += m.content;
+        bool had_body = !m.content.empty();
+        for (const auto& tc : m.tool_calls) {
+          if (had_body) out.push_back('\n');
+          out += render_hermes_tool_call(tc);
+          had_body = true;
+        }
         out += "<turn|>\n";
+      } else if (m.role == "tool") {
+        if (!injected_tools) {
+          out += "<|turn>system\n" + hermes_tools_block + "<turn|>\n";
+          injected_tools = true;
+        }
+        out += "<|turn>user\n" + format_generic_tool_response(m, messages) + "<turn|>\n";
       } else {
+        if (!injected_tools) {
+          out += "<|turn>system\n" + hermes_tools_block + "<turn|>\n";
+          injected_tools = true;
+        }
         out += "<|turn>user\n";
         out += m.content;
         out += "<turn|>\n";
       }
+    }
+    if (!injected_tools) {
+      out += "<|turn>system\n" + hermes_tools_block + "<turn|>\n";
     }
     out += enable_thinking ? "<|turn>model\n<|channel>thought\n"
                            : "<|turn>model\n<|channel>thought\n<channel|>";
@@ -1047,15 +1193,33 @@ std::string format_chat_messages(model::Family family,
 
   if (family == model::Family::Gemma2 || family == model::Family::Gemma3) {
     std::string pending_sys;
+    bool injected_tools = !tools_active;
+    auto flush_tools_into_sys = [&]() {
+      if (!injected_tools) {
+        if (!pending_sys.empty()) pending_sys += "\n\n";
+        pending_sys += hermes_tools_block;
+        injected_tools = true;
+      }
+    };
     for (const auto& m : messages) {
       if (m.role == "system" || m.role == "developer") {
         if (!pending_sys.empty()) pending_sys += "\n\n";
         pending_sys += m.content;
       } else if (m.role == "assistant" || m.role == "model") {
         out += "<start_of_turn>model\n";
-        out += m.content;
+        out += format_generic_assistant_body(m);
+        out += "<end_of_turn>\n";
+      } else if (m.role == "tool") {
+        flush_tools_into_sys();
+        out += "<start_of_turn>user\n";
+        if (!pending_sys.empty()) {
+          out += pending_sys + "\n\n";
+          pending_sys.clear();
+        }
+        out += format_generic_tool_response(m, messages);
         out += "<end_of_turn>\n";
       } else {
+        flush_tools_into_sys();
         out += "<start_of_turn>user\n";
         if (!pending_sys.empty()) {
           out += pending_sys;
@@ -1066,6 +1230,7 @@ std::string format_chat_messages(model::Family family,
         out += "<end_of_turn>\n";
       }
     }
+    flush_tools_into_sys();
     if (!pending_sys.empty()) {
       out += "<start_of_turn>user\n" + pending_sys + "<end_of_turn>\n";
     }
@@ -1073,21 +1238,163 @@ std::string format_chat_messages(model::Family family,
     return out;
   }
 
-  if (family == model::Family::Llama) {
+  if (family == model::Family::Mistral) {
+    std::string pending_sys;
+    bool injected_tools = !tools_active;
+    auto flush_tools_into_sys = [&]() {
+      if (!injected_tools) {
+        if (!pending_sys.empty()) pending_sys += "\n\n";
+        pending_sys += hermes_tools_block;
+        injected_tools = true;
+      }
+    };
     for (const auto& m : messages) {
-      const std::string role = (m.role == "developer") ? "system" : m.role;
-      out += "<|start_header_id|>" + role + "<|end_header_id|>\n\n" + m.content + "<|eot_id|>";
+      if (m.role == "system" || m.role == "developer") {
+        if (!pending_sys.empty()) pending_sys += "\n\n";
+        pending_sys += m.content;
+      } else if (m.role == "assistant" || m.role == "model") {
+        out += format_generic_assistant_body(m);
+        out += "</s>";
+      } else if (m.role == "tool") {
+        flush_tools_into_sys();
+        out += "[INST] ";
+        if (!pending_sys.empty()) {
+          out += pending_sys + "\n\n";
+          pending_sys.clear();
+        }
+        out += format_generic_tool_response(m, messages);
+        out += " [/INST]";
+      } else {
+        flush_tools_into_sys();
+        out += "[INST] ";
+        if (!pending_sys.empty()) {
+          out += pending_sys + "\n\n";
+          pending_sys.clear();
+        }
+        out += m.content;
+        out += " [/INST]";
+      }
+    }
+    flush_tools_into_sys();
+    if (!pending_sys.empty()) {
+      out += "[INST] " + pending_sys + " [/INST]";
+    }
+    return out;
+  }
+
+  if (family == model::Family::Phi) {
+    bool injected_tools = !tools_active;
+    for (const auto& m : messages) {
+      if (m.role == "system" || m.role == "developer") {
+        out += "<|system|>\n" + m.content;
+        if (!injected_tools) {
+          if (!m.content.empty()) out += "\n\n";
+          out += hermes_tools_block;
+          injected_tools = true;
+        }
+        out += "<|end|>\n";
+      } else if (m.role == "assistant" || m.role == "model") {
+        if (!injected_tools) {
+          out += "<|system|>\n" + hermes_tools_block + "<|end|>\n";
+          injected_tools = true;
+        }
+        out += "<|assistant|>\n" + format_generic_assistant_body(m) + "<|end|>\n";
+      } else if (m.role == "tool") {
+        if (!injected_tools) {
+          out += "<|system|>\n" + hermes_tools_block + "<|end|>\n";
+          injected_tools = true;
+        }
+        out += "<|user|>\n" + format_generic_tool_response(m, messages) + "<|end|>\n";
+      } else {
+        if (!injected_tools) {
+          out += "<|system|>\n" + hermes_tools_block + "<|end|>\n";
+          injected_tools = true;
+        }
+        out += "<|user|>\n" + m.content + "<|end|>\n";
+      }
+    }
+    if (!injected_tools) {
+      out += "<|system|>\n" + hermes_tools_block + "<|end|>\n";
+    }
+    out += "<|assistant|>\n";
+    return out;
+  }
+
+  if (family == model::Family::Llama) {
+    bool injected_tools = !tools_active;
+    for (const auto& m : messages) {
+      if (m.role == "system" || m.role == "developer") {
+        out += "<|start_header_id|>system<|end_header_id|>\n\n" + m.content;
+        if (!injected_tools) {
+          if (!m.content.empty()) out += "\n\n";
+          out += hermes_tools_block;
+          injected_tools = true;
+        }
+        out += "<|eot_id|>";
+      } else if (m.role == "assistant" || m.role == "model") {
+        if (!injected_tools) {
+          out += "<|start_header_id|>system<|end_header_id|>\n\n" + hermes_tools_block + "<|eot_id|>";
+          injected_tools = true;
+        }
+        out += "<|start_header_id|>assistant<|end_header_id|>\n\n" + format_generic_assistant_body(m) + "<|eot_id|>";
+      } else if (m.role == "tool") {
+        if (!injected_tools) {
+          out += "<|start_header_id|>system<|end_header_id|>\n\n" + hermes_tools_block + "<|eot_id|>";
+          injected_tools = true;
+        }
+        out += "<|start_header_id|>ipython<|end_header_id|>\n\n" + format_generic_tool_response(m, messages) + "<|eot_id|>";
+      } else {
+        if (!injected_tools) {
+          out += "<|start_header_id|>system<|end_header_id|>\n\n" + hermes_tools_block + "<|eot_id|>";
+          injected_tools = true;
+        }
+        out += "<|start_header_id|>" + m.role + "<|end_header_id|>\n\n" + m.content + "<|eot_id|>";
+      }
+    }
+    if (!injected_tools) {
+      out += "<|start_header_id|>system<|end_header_id|>\n\n" + hermes_tools_block + "<|eot_id|>";
     }
     out += "<|start_header_id|>assistant<|end_header_id|>\n\n";
     return out;
   }
 
-  // Qwen / Mistral / Generic ChatML:
+  // Qwen / Generic ChatML:
+  bool injected_tools = !tools_active;
   for (const auto& m : messages) {
-    const std::string role = (m.role == "developer") ? "system" : m.role;
-    out += "<|im_start|>" + role + "\n" + m.content + "<|im_end|>\n";
+    if (m.role == "system" || m.role == "developer") {
+      out += "<|im_start|>system\n" + m.content;
+      if (!injected_tools) {
+        if (!m.content.empty()) out += "\n\n";
+        out += hermes_tools_block;
+        injected_tools = true;
+      }
+      out += "<|im_end|>\n";
+    } else if (m.role == "assistant" || m.role == "model") {
+      if (!injected_tools) {
+        out += "<|im_start|>system\n" + hermes_tools_block + "<|im_end|>\n";
+        injected_tools = true;
+      }
+      out += "<|im_start|>assistant\n" + format_generic_assistant_body(m) + "<|im_end|>\n";
+    } else if (m.role == "tool") {
+      if (!injected_tools) {
+        out += "<|im_start|>system\n" + hermes_tools_block + "<|im_end|>\n";
+        injected_tools = true;
+      }
+      out += "<|im_start|>user\n" + format_generic_tool_response(m, messages) + "<|im_end|>\n";
+    } else {
+      if (!injected_tools) {
+        out += "<|im_start|>system\n" + hermes_tools_block + "<|im_end|>\n";
+        injected_tools = true;
+      }
+      out += "<|im_start|>" + m.role + "\n" + m.content + "<|im_end|>\n";
+    }
   }
-  out += "<|im_start|>assistant\n";
+  if (!injected_tools) {
+    out += "<|im_start|>system\n" + hermes_tools_block + "<|im_end|>\n";
+  }
+  out += (family == model::Family::Qwen && !enable_thinking)
+             ? "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+             : "<|im_start|>assistant\n";
   return out;
 }
 
@@ -1449,6 +1756,220 @@ void MuseOutputStreamParser::finish(MuseParsedChunk& out) {
   out = MuseParsedChunk{};
   flush_segment_body(out);
   header_buf_.clear();
+}
+
+std::vector<ToolCall> parse_json_tool_calls(std::string_view text) {
+  std::vector<ToolCall> out;
+  std::string_view sv = trim_sv(text);
+  // Strip optional markdown fence inside `<tool_call>...</tool_call>`
+  if (sv.starts_with("```")) {
+    const size_t nl = sv.find('\n');
+    if (nl != std::string_view::npos) {
+      sv.remove_prefix(nl + 1);
+      sv = trim_sv(sv);
+      if (sv.ends_with("```")) {
+        sv.remove_suffix(3);
+        sv = trim_sv(sv);
+      }
+    }
+  }
+  if (sv.empty()) return out;
+  try {
+    const JsonValue root = JsonValue::parse(sv);
+    if (root.is_object()) {
+      ToolCall tc;
+      if (extract_one_json_tool_call(root, tc)) out.push_back(std::move(tc));
+    } else if (root.is_array()) {
+      for (const auto& elem : root.arr) {
+        ToolCall tc;
+        if (extract_one_json_tool_call(elem, tc)) out.push_back(std::move(tc));
+      }
+    }
+  } catch (...) {}
+  return out;
+}
+
+TagOutputStreamParser::TagOutputStreamParser(bool parse_think_tags,
+                                             bool initial_in_think,
+                                             std::vector<ToolDef> tools,
+                                             bool tools_enabled,
+                                             ToolChoiceMode tool_choice,
+                                             std::string forced_tool_name,
+                                             bool parallel_tool_calls)
+    : parse_think_tags_(parse_think_tags),
+      tools_(std::move(tools)),
+      tools_enabled_(tools_enabled && tool_choice != ToolChoiceMode::None),
+      tool_choice_(tool_choice),
+      forced_tool_name_(std::move(forced_tool_name)),
+      parallel_tool_calls_(parallel_tool_calls),
+      state_((parse_think_tags && initial_in_think) ? State::Think : State::Content) {}
+
+void TagOutputStreamParser::emit_content(std::string_view s, MuseParsedChunk& out) {
+  if (trim_leading_content_nl_) {
+    size_t skip = 0;
+    while (skip < s.size() && (s[skip] == '\r' || s[skip] == '\n')) ++skip;
+    s.remove_prefix(skip);
+    if (!s.empty()) trim_leading_content_nl_ = false;
+  }
+  if (s.empty()) return;
+  out.content_delta.append(s);
+  has_emitted_content_ = true;
+}
+
+void TagOutputStreamParser::emit_reasoning(std::string_view s, MuseParsedChunk& out) {
+  if (s.empty()) return;
+  if (!reasoning_seg_started_ && has_emitted_reasoning_) {
+    out.reasoning_delta += "\n\n";
+  }
+  out.reasoning_delta.append(s);
+  has_emitted_reasoning_ = true;
+  reasoning_seg_started_ = true;
+}
+
+void TagOutputStreamParser::emit_parsed_tool_calls(std::vector<ToolCall>& parsed, MuseParsedChunk& out) {
+  for (auto& tc : parsed) {
+    if (!parallel_tool_calls_ && emitted_tool_calls_ >= 1) break;
+    if (!is_tool_call_permitted(tc.name, tools_, tools_enabled_, tool_choice_, forced_tool_name_)) continue;
+    ++emitted_tool_calls_;
+    out.tool_calls.push_back(std::move(tc));
+  }
+}
+
+void TagOutputStreamParser::process(MuseParsedChunk& out, bool final_flush) {
+  static constexpr std::string_view kThinkOpen = "<think>";
+  static constexpr std::string_view kThoughtOpen = "<thought>";
+  static constexpr std::string_view kToolOpen = "<tool_call>";
+  static constexpr std::string_view kToolClose = "</tool_call>";
+  static constexpr size_t kMaxToolBodyBytes = 256u * 1024u;
+
+  while (!buf_.empty()) {
+    if (state_ == State::Think) {
+      const size_t cpos = buf_.find(think_close_tag_);
+      if (cpos != std::string::npos) {
+        if (cpos > 0) emit_reasoning(std::string_view(buf_).substr(0, cpos), out);
+        buf_.erase(0, cpos + think_close_tag_.size());
+        state_ = State::Content;
+        reasoning_seg_started_ = false;
+        trim_leading_content_nl_ = true;
+        continue;
+      }
+      if (final_flush) {
+        emit_reasoning(buf_, out);
+        buf_.clear();
+        return;
+      }
+      size_t hold = 0;
+      const size_t lim = std::min(buf_.size(), think_close_tag_.size() - 1);
+      for (size_t h = lim; h > 0; --h) {
+        if (std::memcmp(buf_.data() + (buf_.size() - h), think_close_tag_.data(), h) == 0) {
+          hold = h;
+          break;
+        }
+      }
+      const size_t safe = buf_.size() - hold;
+      if (safe > 0) {
+        emit_reasoning(std::string_view(buf_).substr(0, safe), out);
+        buf_.erase(0, safe);
+      }
+      return;
+    }
+
+    if (state_ == State::ToolCall) {
+      const size_t cpos = buf_.find(kToolClose);
+      if (cpos != std::string::npos) {
+        const std::string body = buf_.substr(0, cpos);
+        buf_.erase(0, cpos + kToolClose.size());
+        auto parsed = parse_json_tool_calls(body);
+        emit_parsed_tool_calls(parsed, out);
+        state_ = State::Content;
+        if (!has_emitted_content_) trim_leading_content_nl_ = true;
+        continue;
+      }
+      if (final_flush || buf_.size() > kMaxToolBodyBytes) {
+        // Incomplete/truncated `<tool_call>` (e.g. hit `max_tokens`): never fabricate a partial ToolCall!
+        buf_.clear();
+        state_ = State::Content;
+      }
+      return;
+    }
+
+    // State::Content: locate earliest active opening tag (`<think>`, `<thought>`, `<tool_call>`).
+    size_t best_pos = std::string::npos;
+    size_t best_len = 0;
+    State next_state = State::Content;
+    std::string next_close;
+
+    auto check_open = [&](std::string_view tag, State st, std::string_view close_tag) {
+      const size_t p = buf_.find(tag);
+      if (p != std::string::npos && (best_pos == std::string::npos || p < best_pos)) {
+        best_pos = p;
+        best_len = tag.size();
+        next_state = st;
+        next_close = std::string(close_tag);
+      }
+    };
+    if (parse_think_tags_) {
+      check_open(kThinkOpen, State::Think, "</think>");
+      check_open(kThoughtOpen, State::Think, "</thought>");
+    }
+    if (tools_enabled_) {
+      check_open(kToolOpen, State::ToolCall, kToolClose);
+    }
+
+    if (best_pos != std::string::npos) {
+      if (best_pos > 0) emit_content(std::string_view(buf_).substr(0, best_pos), out);
+      buf_.erase(0, best_pos + best_len);
+      state_ = next_state;
+      if (next_state == State::Think) {
+        think_close_tag_ = std::move(next_close);
+        reasoning_seg_started_ = false;
+      }
+      continue;
+    }
+
+    if (final_flush) {
+      emit_content(buf_, out);
+      buf_.clear();
+      return;
+    }
+
+    size_t hold = 0;
+    auto check_hold = [&](std::string_view tag) {
+      const size_t lim = std::min(buf_.size(), tag.size() - 1);
+      for (size_t h = lim; h > hold; --h) {
+        if (std::memcmp(buf_.data() + (buf_.size() - h), tag.data(), h) == 0) {
+          hold = h;
+          break;
+        }
+      }
+    };
+    if (parse_think_tags_) {
+      check_hold(kThinkOpen);
+      check_hold(kThoughtOpen);
+    }
+    if (tools_enabled_) {
+      check_hold(kToolOpen);
+    }
+
+    const size_t safe = buf_.size() - hold;
+    if (safe > 0) {
+      emit_content(std::string_view(buf_).substr(0, safe), out);
+      buf_.erase(0, safe);
+    }
+    return;
+  }
+}
+
+void TagOutputStreamParser::push_text(std::string_view text, MuseParsedChunk& out) {
+  out = MuseParsedChunk{};
+  if (text.empty()) return;
+  buf_.append(text);
+  process(out, /*final_flush=*/false);
+}
+
+void TagOutputStreamParser::finish(MuseParsedChunk& out) {
+  out = MuseParsedChunk{};
+  process(out, /*final_flush=*/true);
 }
 
 StopSequenceFilter::StopSequenceFilter(std::vector<std::string> stops) {
@@ -1861,7 +2382,7 @@ details textarea{width:100%;min-height:64px;font-family:ui-monospace,Consolas,mo
   <div class="brand">
     <span>BlackwellXceed-Dense</span>
     <span class="badge" id="modelBadge">connecting...</span>
-    <span class="badge ok">sm_120a NVFP4 / VTQ + DFlash-2</span>
+    <span class="badge ok">Blackwell sm_120a / sm_121a · NVFP4 / VTQ / GGUF</span>
   </div>
   <div class="controls">
     <label>Temp <input id="temp" type="number" step="0.1" min="0" max="2" value="0.0" style="width:58px"/></label>
@@ -2375,9 +2896,31 @@ OpenAIServer::OpenAIServer(engine::HybridDenseEngine& target,
     add_eos("<end_of_turn>");
   } else if (fam == model::Family::Qwen) {
     add_eos("<|im_end|>");
+    add_eos("<|endoftext|>");
   } else if (fam == model::Family::Llama) {
     add_eos("<|eot_id|>");
+    add_eos("<|eom_id|>");
+    add_eos("<|end_of_text|>");
+  } else if (fam == model::Family::Mistral) {
+    add_eos("</s>");
+  } else if (fam == model::Family::Phi) {
+    add_eos("<|end|>");
+    add_eos("<|endoftext|>");
+    add_eos("<|im_end|>");
+  } else {
+    add_eos("<|im_end|>");
+    add_eos("<|eot_id|>");
+    add_eos("<|end|>");
+    add_eos("</s>");
+    add_eos("<|endoftext|>");
   }
+
+  think_open_tok_id_ = resolve_control_token_id(tok_, "<think>");
+  think_close_tok_id_ = resolve_control_token_id(tok_, "</think>");
+  thought_open_tok_id_ = resolve_control_token_id(tok_, "<thought>");
+  thought_close_tok_id_ = resolve_control_token_id(tok_, "</thought>");
+  tool_call_open_tok_id_ = resolve_control_token_id(tok_, "<tool_call>");
+  tool_call_close_tok_id_ = resolve_control_token_id(tok_, "</tool_call>");
 
   all_end_toks_ = extra_eos_ids_;
   if (tok_.eos_id() >= 0 && std::find(all_end_toks_.begin(), all_end_toks_.end(), tok_.eos_id()) == all_end_toks_.end()) {
@@ -2898,12 +3441,6 @@ void OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
   }
 
   const bool tools_active = (!fmt_opts.tools.empty() && fmt_opts.tool_choice != ToolChoiceMode::None);
-  if (tools_active && !is_muse &&
-      (fmt_opts.tool_choice == ToolChoiceMode::Required || fmt_opts.tool_choice == ToolChoiceMode::Named)) {
-    send_json_error(csock, 400, "Bad Request",
-                    "Forced tool_choice ('required' or named function) is currently supported only for Muse-Glimmer models");
-    return;
-  }
   if (tools_active && !schema_json.empty()) {
     send_json_error(csock, 400, "Bad Request",
                     "Combining active 'tools' with 'response_format' JSON grammar is not supported; set tool_choice='none' or omit response_format");
@@ -3004,18 +3541,30 @@ void OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
   std::string acc_reasoning;
   std::vector<ToolCall> acc_tool_calls;
 
-  // Non-Muse fallback decoders (Gemma 4 `<channel|>` etc.)
+  // Non-Muse decoders (Gemma 4 `<channel|>` + universal `<think>`/`<tool_call>` TagOutputStreamParser)
+  const bool is_gemma4 = (target_.spec().family == model::Family::Gemma4);
+  const bool parse_think_tags = (!is_muse && !is_gemma4 && schema_json.empty());
   bool in_thinking = (!is_muse) && enable_thinking && (thought_end_tok_id_ >= 0);
   tok::StreamDecoder content_dec(tok_);
   tok::StreamDecoder reasoning_dec(tok_);
   StopSequenceFilter stop_filter(stop_seqs);
 
   std::unique_ptr<MuseOutputStreamParser> muse_parser;
+  std::unique_ptr<TagOutputStreamParser> tag_parser;
   if (is_muse) {
     muse_parser = std::make_unique<MuseOutputStreamParser>(
         tok_, start_tok_id_, thought_end_tok_id_, content_start_tok_id_,
         muse_init_chan,
         (muse_init_chan == MuseInitialChannel::Tool) ? fmt_opts.forced_tool_name : "",
+        fmt_opts.tools,
+        tools_active,
+        fmt_opts.tool_choice,
+        fmt_opts.forced_tool_name,
+        fmt_opts.parallel_tool_calls);
+  } else if (parse_think_tags || tools_active) {
+    tag_parser = std::make_unique<TagOutputStreamParser>(
+        parse_think_tags,
+        /*initial_in_think=*/false,
         fmt_opts.tools,
         tools_active,
         fmt_opts.tool_choice,
@@ -3139,6 +3688,40 @@ void OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
     return true;
   };
 
+  auto dispatch_parsed_chunk = [&](MuseParsedChunk& chunk) -> bool {
+    if (!chunk.reasoning_delta.empty()) {
+      acc_reasoning += chunk.reasoning_delta;
+      if (stream && !send_sse_delta("reasoning_content", chunk.reasoning_delta)) return false;
+    }
+    if (!chunk.content_delta.empty()) {
+      std::string emit_chunk;
+      const bool matched_stop = stop_filter.push(chunk.content_delta, emit_chunk);
+      if (!emit_chunk.empty()) {
+        acc_content += emit_chunk;
+        if (stream && !send_sse_delta("content", emit_chunk)) return false;
+      }
+      if (matched_stop) return false;
+    }
+    if (!chunk.tool_calls.empty()) {
+      if (!emit_tool_calls(chunk.tool_calls)) return false;
+      if (!fmt_opts.parallel_tool_calls && !acc_tool_calls.empty()) return false;
+    }
+    return true;
+  };
+
+  auto is_active_tag_token = [&](int32_t tid) -> bool {
+    if (tid < 0) return false;
+    if (parse_think_tags &&
+        (tid == think_open_tok_id_ || tid == think_close_tok_id_ ||
+         tid == thought_open_tok_id_ || tid == thought_close_tok_id_)) {
+      return true;
+    }
+    if (tools_active && (tid == tool_call_open_tok_id_ || tid == tool_call_close_tok_id_)) {
+      return true;
+    }
+    return false;
+  };
+
   scfg.window_size = cfg_.default_spec_window;
   scfg.relax_r = (scfg.temperature <= 0.0f && !grammar) ? cfg_.default_relax_r : 0.0f;
   scfg.relax_r_prose = (scfg.temperature <= 0.0f && !grammar) ? cfg_.default_relax_r_prose : 0.0f;
@@ -3153,24 +3736,7 @@ void OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
     if (muse_parser) {
       MuseParsedChunk chunk;
       muse_parser->push_token(tok_id, chunk);
-      if (!chunk.reasoning_delta.empty()) {
-        acc_reasoning += chunk.reasoning_delta;
-        if (stream && !send_sse_delta("reasoning_content", chunk.reasoning_delta)) return false;
-      }
-      if (!chunk.content_delta.empty()) {
-        std::string emit_chunk;
-        const bool matched_stop = stop_filter.push(chunk.content_delta, emit_chunk);
-        if (!emit_chunk.empty()) {
-          acc_content += emit_chunk;
-          if (stream && !send_sse_delta("content", emit_chunk)) return false;
-        }
-        if (matched_stop) return false;
-      }
-      if (!chunk.tool_calls.empty()) {
-        if (!emit_tool_calls(chunk.tool_calls)) return false;
-        if (!fmt_opts.parallel_tool_calls && !acc_tool_calls.empty()) return false;
-      }
-      return true;
+      return dispatch_parsed_chunk(chunk);
     }
 
     if (in_thinking) {
@@ -3191,8 +3757,15 @@ void OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
       return true;
     }
 
-    const std::string piece = content_dec.push(tok_id, /*skip_special=*/true);
+    const bool keep_special = is_active_tag_token(tok_id);
+    const std::string piece = content_dec.push(tok_id, /*skip_special=*/!keep_special);
     if (piece.empty()) return true;
+
+    if (tag_parser) {
+      MuseParsedChunk chunk;
+      tag_parser->push_text(piece, chunk);
+      return dispatch_parsed_chunk(chunk);
+    }
 
     std::string emit_chunk;
     const bool matched_stop = stop_filter.push(piece, emit_chunk);
@@ -3232,9 +3805,8 @@ void OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
   }
 
   // Flush any trailing partial UTF-8 bytes, tool calls, or held-back non-matching stop prefix:
-  if (muse_parser) {
-    MuseParsedChunk tail;
-    muse_parser->finish(tail);
+  auto flush_parsed_tail = [&](MuseParsedChunk& tail) {
+    if (stop_filter.hit_stop()) return;
     if (!tail.reasoning_delta.empty()) {
       acc_reasoning += tail.reasoning_delta;
       if (stream && !client_disconnected) (void)send_sse_delta("reasoning_content", tail.reasoning_delta);
@@ -3247,19 +3819,40 @@ void OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
         if (stream && !client_disconnected) (void)send_sse_delta("content", emit_tail);
       }
     }
+    if (!tail.tool_calls.empty() && !client_disconnected && !stop_filter.hit_stop()) {
+      (void)emit_tool_calls(tail.tool_calls);
+    }
+  };
+
+  if (muse_parser) {
+    MuseParsedChunk tail;
+    muse_parser->finish(tail);
+    flush_parsed_tail(tail);
     const std::string held_tail = stop_filter.flush();
     if (!held_tail.empty()) {
       acc_content += held_tail;
       if (stream && !client_disconnected) (void)send_sse_delta("content", held_tail);
-    }
-    if (!tail.tool_calls.empty() && !client_disconnected) {
-      (void)emit_tool_calls(tail.tool_calls);
     }
   } else if (in_thinking) {
     const std::string rtail = reasoning_dec.flush();
     if (!rtail.empty()) {
       acc_reasoning += rtail;
       if (stream && !client_disconnected) (void)send_sse_delta("reasoning_content", rtail);
+    }
+  } else if (tag_parser) {
+    const std::string ctail = content_dec.flush();
+    if (!ctail.empty() && !stop_filter.hit_stop()) {
+      MuseParsedChunk ch;
+      tag_parser->push_text(ctail, ch);
+      flush_parsed_tail(ch);
+    }
+    MuseParsedChunk fin;
+    tag_parser->finish(fin);
+    flush_parsed_tail(fin);
+    const std::string held_tail = stop_filter.flush();
+    if (!held_tail.empty()) {
+      acc_content += held_tail;
+      if (stream && !client_disconnected) (void)send_sse_delta("content", held_tail);
     }
   } else {
     const std::string ctail = content_dec.flush();

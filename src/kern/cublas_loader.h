@@ -132,7 +132,7 @@ struct DynamicCublas {
     for (const char* env_k : {"CUDA_HOME", "CUDA_PATH", "CUDAToolkit_ROOT"}) {
       const char* base = std::getenv(env_k);
       if (!base || !*base) continue;
-      for (const char* sub : {"/lib64", "/lib", "/targets/x86_64-linux/lib"}) {
+      for (const char* sub : {"/lib64", "/lib", "/targets/x86_64-linux/lib", "/targets/sbsa-linux/lib"}) {
         if (void* h = try_dir(std::string(base) + sub)) return h;
       }
     }
@@ -153,12 +153,18 @@ struct DynamicCublas {
     static constexpr const char* kFallbackDirs[] = {
         "/usr/local/cuda/lib64",
         "/usr/local/cuda/targets/x86_64-linux/lib",
+        "/usr/local/cuda/targets/sbsa-linux/lib",
+        "/usr/local/cuda-13.3/lib64",
+        "/usr/local/cuda-13.2/lib64",
+        "/usr/local/cuda-13.1/lib64",
+        "/usr/local/cuda-13.0/lib64",
         "/usr/local/cuda-13/lib64",
         "/usr/local/cuda-12.9/lib64",
         "/usr/local/cuda-12.8/lib64",
         "/usr/local/cuda-12.6/lib64",
         "/usr/local/cuda-12/lib64",
         "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
         "/usr/lib64",
     };
     for (const char* dir : kFallbackDirs) {
