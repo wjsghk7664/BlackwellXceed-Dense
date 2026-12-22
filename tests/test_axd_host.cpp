@@ -5051,9 +5051,12 @@ void test_v040_usability_hub_protocols_and_webui() {
                  "R10 P0-1: exact-case 'gemma4' still deletes ONLY 'gemma4.gguf'");
 
 #if !defined(_WIN32)
-      // R9 P0-3 + R10 P0-1/P0-2 (Linux case-sensitive FS): `m.GGUF` & `m.gguf` in BOTH root and `org__repo/`
-      // reserve full filenames and keep exact-only filename aliases so sequential `rm m.GGUF` then `rm m.gguf`
-      // NEVER deletes `org__repo/m.gguf`, and `Gemma4.GGUF`/`Gemma4.gguf` block CI `Gemma4`/`GEMMA4`!
+      // R9 P0-3 + R10 P0-1/P0-2 + R11 P0-1/P0-2 (Linux case-sensitive FS):
+      // 1) Subdir dup-ext singles (`org__repo/m.GGUF`, `org__repo/m.gguf`) ALWAYS get `<dir>/<filename>` from
+      //    the start so adding a new root `m.gguf` later NEVER redirects a listed ID to the new root file!
+      // 2) Full filenames are reserved and retained as exact-only aliases so sequential `rm m.GGUF` -> `rm m.gguf`
+      //    deletes ONLY the exact original targets across all 4 files.
+      // 3) Case-insensitive repo conflict protection covers `raw_filename` (`ORG__DEMO.GGUF` vs `org__demo.gguf/`).
       const fs::path ext_case_cache = reg_dir / "rm_r9_ext_case";
       const fs::path ext_sub = ext_case_cache / "org__repo";
       fs::create_directories(ext_sub, ec);
@@ -5064,14 +5067,36 @@ void test_v040_usability_hub_protocols_and_webui() {
       const fs::path g_up = ext_case_cache / "Gemma4.GGUF";
       const fs::path g_lo = ext_case_cache / "Gemma4.gguf";
       const fs::path g_sub = ext_sub / "gemma4.gguf";
-      write_meta_gguf(m_up, "llama", 32, 4096, true);
-      write_meta_gguf(m_lo, "llama", 32, 4096, true);
       write_meta_gguf(m_sub_up, "llama", 32, 4096, true);
       write_meta_gguf(m_sub_lo, "llama", 32, 4096, true);
-      write_meta_gguf(g_up, "gemma4", 32, 4096, true);
-      write_meta_gguf(g_lo, "gemma4", 32, 4096, true);
-      write_meta_gguf(g_sub, "gemma4", 32, 4096, true);
-      if (fs::exists(m_up, ec) && fs::exists(m_lo, ec) && !fs::equivalent(m_up, m_lo, ec)) {
+      if (fs::exists(m_sub_up, ec) && fs::exists(m_sub_lo, ec) && !fs::equivalent(m_sub_up, m_sub_lo, ec)) {
+        // R11 P0-1: List subdir-only dup-ext files BEFORE adding root `m.gguf`, then add root `m.gguf` and reuse listed ID!
+        const auto sub_only_list = axd::cli::list_cached_bundles(ext_case_cache);
+        AXD_EXPECT(sub_only_list.size() == 2 && sub_only_list[0].id == "org__repo/m.GGUF" &&
+                       sub_only_list[1].id == "org__repo/m.gguf",
+                   "R11 P0-1: subdir dup-ext singles immediately receive qualified '<dir>/<filename>' display IDs");
+        const std::string saved_sub_lo_id = sub_only_list[1].id;
+        write_meta_gguf(m_lo, "llama", 32, 4096, true);
+        AXD_EXPECT(axd::cli::remove_cached_bundle(saved_sub_lo_id, ext_case_cache) &&
+                       !fs::exists(m_sub_lo, ec) && fs::exists(m_lo, ec) && fs::exists(m_sub_up, ec),
+                   "R11 P0-1: adding root 'm.gguf' never redirects saved subdir ID to the new root file");
+
+        // Now populate full 4-file `m.*` + 3-file `Gemma4.*` matrix, verify `list_cached_bundles` IDs, and delete sequentially!
+        write_meta_gguf(m_sub_lo, "llama", 32, 4096, true);
+        write_meta_gguf(m_up, "llama", 32, 4096, true);
+        write_meta_gguf(g_up, "gemma4", 32, 4096, true);
+        write_meta_gguf(g_lo, "gemma4", 32, 4096, true);
+        write_meta_gguf(g_sub, "gemma4", 32, 4096, true);
+
+        const auto full_list = axd::cli::list_cached_bundles(ext_case_cache);
+        std::set<std::string> full_ids;
+        for (const auto& b : full_list) full_ids.insert(b.id);
+        AXD_EXPECT(full_ids.count("m.GGUF") == 1 && full_ids.count("m.gguf") == 1 &&
+                       full_ids.count("org__repo/m.GGUF") == 1 && full_ids.count("org__repo/m.gguf") == 1 &&
+                       full_ids.count("Gemma4.GGUF") == 1 && full_ids.count("Gemma4.gguf") == 1 &&
+                       full_ids.count("gemma4") == 1,
+                   "R11 P2: list_cached_bundles emits exact expected display IDs for root & subdir dup-ext files");
+
         // R10 P0-1: `Gemma4` and `GEMMA4` must reject ambiguity instead of deleting `org__repo/gemma4.gguf`!
         bool threw_g_cap = false, threw_g_all = false;
         try { (void)axd::cli::remove_cached_bundle("Gemma4", ext_case_cache); }
@@ -5081,7 +5106,7 @@ void test_v040_usability_hub_protocols_and_webui() {
         AXD_EXPECT(threw_g_cap && threw_g_all && fs::exists(g_sub, ec) && fs::exists(g_up, ec),
                    "R10 P0-1 (Linux): reserved stems of Gemma4.GGUF/Gemma4.gguf block CI deletion of org__repo/gemma4.gguf");
 
-        // R10 P0-2: Sequential `rm m.GGUF` -> `rm m.gguf` deletes ONLY root files, keeping `org__repo/m.*` intact!
+        // R10 P0-2: Sequential `rm m.GGUF` -> `rm m.gguf` -> `rm org__repo/m.GGUF` -> `rm org__repo/m.gguf`:
         AXD_EXPECT(axd::cli::remove_cached_bundle("m.GGUF", ext_case_cache) &&
                        !fs::exists(m_up, ec) && fs::exists(m_lo, ec) &&
                        fs::exists(m_sub_up, ec) && fs::exists(m_sub_lo, ec),
@@ -5095,6 +5120,26 @@ void test_v040_usability_hub_protocols_and_webui() {
         AXD_EXPECT(axd::cli::remove_cached_bundle("org__repo/m.gguf", ext_case_cache) &&
                        !fs::exists(m_sub_lo, ec),
                    "R10 P0-2: 'org__repo/m.gguf' deletes ONLY subdir 'm.gguf'");
+
+        // R11 P0-2: Case-insensitive full-filename conflict blocks silent `remove_all` of `org__demo.gguf/`!
+        const fs::path fn_repo_cache = reg_dir / "rm_r11_fn_repo_conflict";
+        const fs::path fn_repo_dir = fn_repo_cache / "org__demo.gguf";
+        const fs::path fn_sub_a = fn_repo_cache / "a";
+        fs::create_directories(fn_repo_dir, ec);
+        fs::create_directories(fn_sub_a, ec);
+        write_meta_gguf(fn_repo_cache / "Org__Demo.gguf", "llama", 32, 4096, true);
+        write_meta_gguf(fn_sub_a / "Org__Demo.GGUF", "llama", 32, 4096, true);
+        write_meta_gguf(fn_repo_dir / "Org__Demo.GGUF", "llama", 32, 4096, true);
+        write_meta_gguf(fn_repo_dir / "Org__Demo.gguf", "llama", 32, 4096, true);
+        const fs::path fn_repo_other = fn_repo_dir / "other.gguf";
+        write_meta_gguf(fn_repo_other, "llama", 32, 4096, true);
+        bool threw_fn_repo_ci = false;
+        try { (void)axd::cli::remove_cached_bundle("ORG__DEMO.GGUF", fn_repo_cache); }
+        catch (const std::exception&) { threw_fn_repo_ci = true; }
+        AXD_EXPECT(threw_fn_repo_ci && fs::exists(fn_repo_other, ec),
+                   "R11 P0-2: CI full-filename query 'ORG__DEMO.GGUF' refuses to wipe 'org__demo.gguf/' repo dir");
+        AXD_EXPECT(axd::cli::remove_cached_bundle("hf:org/demo.gguf", fn_repo_cache) && !fs::exists(fn_repo_dir, ec),
+                   "R11 P0-2: explicit 'hf:org/demo.gguf' still deletes repo dir cleanly");
       }
 #endif
     }

@@ -1067,21 +1067,23 @@ std::vector<DiscoveredBundle> discover_all_models_in_dirs(const std::vector<std:
   std::set<std::string> used_ids;
   std::error_code ec;
 
-  auto collect_dir = [&](const fs::path& raw_d) {
+  auto collect_dir = [&](const fs::path& raw_d, bool is_root_dir) {
     const fs::path d = strip_trailing_separators(raw_d);
     const auto entries = scan_gguf_entries_in_dir(d);
     // Every model's intrinsic ID is its own primary filename stem (`e.path.stem()`):
     // - single file `m.gguf` -> `m`
     // - split group `m-00001-of-00002.gguf` -> `m-00001-of-00002` (NEVER shifts to `m` when siblings are deleted!)
-    // On case-sensitive Linux filesystems where `m.GGUF` and `m.gguf` share the exact same stem in one dir,
-    // BOTH files receive their full `e.path.filename()` (`m.GGUF`, `m.gguf`) and reserve bare `m` in `used_ids`
-    // so neither order-dependent deletion reversal nor cross-directory ID theft can ever occur.
+    // On case-sensitive Linux filesystems where `m.GGUF` and `m.gguf` share the exact same stem in one dir:
+    // - in cache root: BOTH receive their full `e.path.filename()` (`m.GGUF`, `m.gguf`)
+    // - in child subdirs: BOTH receive `<dir>/<filename>` from the start (`org__repo/m.GGUF`, `org__repo/m.gguf`)
+    //   so adding a new file to root can NEVER steal a subdirectory model's existing ID!
     std::unordered_map<std::string, int> single_stem_counts;
     for (const auto& e : entries) {
       if (e.role == GgufRole::MainModel && !e.is_split) {
         single_stem_counts[vx::platform::path_to_utf8(e.path.stem())]++;
       }
     }
+    const std::string parent_name = dir_label_for_model_id(d);
     for (const auto& e : entries) {
       if (e.role != GgufRole::MainModel) continue;
       const fs::path canon = fs::weakly_canonical(e.path, ec);
@@ -1098,14 +1100,17 @@ std::vector<DiscoveredBundle> discover_all_models_in_dirs(const std::vector<std:
       b.display_name = e.base_name;
 
       const std::string raw_stem = vx::platform::path_to_utf8(e.path.stem());
+      const std::string raw_filename = vx::platform::path_to_utf8(e.path.filename());
       const bool dup_ext_single = (!e.is_split && single_stem_counts[raw_stem] > 1);
-      const std::string intrinsic_name = dup_ext_single ? vx::platform::path_to_utf8(e.path.filename()) : raw_stem;
+      std::string intrinsic_name = raw_stem;
+      if (dup_ext_single) {
+        intrinsic_name = (!is_root_dir && !parent_name.empty()) ? (parent_name + "/" + raw_filename) : raw_filename;
+      }
 
       std::string id = intrinsic_name;
       if (!used_ids.insert(id).second) {
-        const std::string parent_name = dir_label_for_model_id(d);
         int suffix = 2;
-        if (!parent_name.empty()) {
+        if (!parent_name.empty() && intrinsic_name.find('/') == std::string::npos) {
           id = parent_name + "/" + intrinsic_name;
         } else {
           id = intrinsic_name + "-" + std::to_string(suffix++);
@@ -1115,9 +1120,13 @@ std::vector<DiscoveredBundle> discover_all_models_in_dirs(const std::vector<std:
         }
       }
       if (!e.is_split) {
-        // Always reserve the single file's full filename (e.g. `m.gguf`) so that if a same-dir case-ext sibling
-        // (`m.GGUF`) is deleted and this file's display ID simplifies to `m`, NO later subdirectory can steal `m.gguf`!
-        used_ids.insert(vx::platform::path_to_utf8(e.path.filename()));
+        // Always reserve this single file's full filename (root: `m.gguf`, subdir: `<dir>/m.gguf`) so that
+        // deleting a same-dir case-ext sibling never lets another directory steal its prior ID!
+        if (is_root_dir) {
+          used_ids.insert(raw_filename);
+        } else if (!parent_name.empty()) {
+          used_ids.insert(parent_name + "/" + raw_filename);
+        }
         if (dup_ext_single) {
           used_ids.insert(raw_stem);
         }
@@ -1139,13 +1148,13 @@ std::vector<DiscoveredBundle> discover_all_models_in_dirs(const std::vector<std:
   for (const auto& root_raw : dirs) {
     const fs::path root = resolve_existing_dir_canonical(root_raw, /*fail_on_error=*/false, "bxd list");
     if (root.empty()) continue;
-    collect_dir(root);
+    collect_dir(root, /*is_root_dir=*/true);
     std::vector<fs::path> subdirs;
     for (const auto& ent : fs::directory_iterator(root, ec)) {
       if (ent.is_directory(ec)) subdirs.push_back(root / ent.path().filename());
     }
     std::sort(subdirs.begin(), subdirs.end());
-    for (const auto& sd : subdirs) collect_dir(sd);
+    for (const auto& sd : subdirs) collect_dir(sd, /*is_root_dir=*/false);
   }
   return result;
 }
@@ -2027,7 +2036,6 @@ bool remove_cached_bundle(std::string_view query, const std::filesystem::path& c
   std::vector<const DiscoveredBundle*> display_exact_matches;
   std::vector<const DiscoveredBundle*> alias_exact_matches;
   std::vector<const DiscoveredBundle*> combined_ci_matches;
-  std::set<std::string> first_single_filename_owners;
   bool has_repo_conflict_model = false;
 
   for (const auto& b : bundles) {
@@ -2066,11 +2074,9 @@ bool remove_cached_bundle(std::string_view query, const std::filesystem::path& c
       if (b.num_shards == 1) {
         add_exact_only_alias(dir_lbl + "/" + raw_filename);
       }
-    }
-    if (b.num_shards == 1 && first_single_filename_owners.insert(raw_filename).second) {
-      // The first single file in deterministic scan order (`root`, then sorted `subdirs`) owns bare `raw_filename`
-      // (matching `used_ids.insert(raw_filename)` in `discover_all_models_in_dirs`), preserving its full filename
-      // as an exact-only deletion alias even after a same-dir case-ext sibling is deleted and `b.id` simplifies!
+    } else if (b.num_shards == 1) {
+      // Cache-root single file preserves bare `raw_filename` (`m.gguf`) as an exact-only deletion alias after
+      // a same-dir case-ext sibling (`m.GGUF`) is deleted; subdir dup-ext singles always use `<dir>/<filename>`.
       add_exact_only_alias(raw_filename);
     }
     if (b.num_shards > 1) {
@@ -2107,9 +2113,13 @@ bool remove_cached_bundle(std::string_view query, const std::filesystem::path& c
         std::set<std::string> conflict_ids;
         conflict_ids.insert(b.id);
         conflict_ids.insert(b.display_name);
+        if (b.num_shards == 1) {
+          conflict_ids.insert(raw_filename);
+        }
         if (!dir_lbl.empty()) {
           conflict_ids.insert(dir_lbl + "/" + shard1_stem);
           conflict_ids.insert(dir_lbl + "/" + b.display_name);
+          if (b.num_shards == 1) conflict_ids.insert(dir_lbl + "/" + raw_filename);
           if (b.id.find('/') == std::string::npos) conflict_ids.insert(dir_lbl + "/" + b.id);
         }
         for (const auto& cid : conflict_ids) {
