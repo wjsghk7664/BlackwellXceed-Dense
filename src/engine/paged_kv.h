@@ -524,6 +524,7 @@ class PagedKvPool {
     if (start_pos < 0) {
       vx::fail("PagedKvPool::commit_tokens: negative start_pos {}", start_pos);
     }
+    if (tokens.empty()) return;
     const size_t s = static_cast<size_t>(slot_id);
     auto& stoks = slot_tokens_[s];
     int& first_unhashed = slot_first_unhashed_pos_[s];

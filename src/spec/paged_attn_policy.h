@@ -57,7 +57,7 @@ inline PagedAttnSplitKPlan plan_paged_attn_splitk(const axd::multi::ExecTopology
   return out;
 }
 
-// Validates that direct SWA ring verify (`M > 1`, both linear and tree modes, when
+// Validates that direct SWA ring decode/verify (`M >= 1`, both linear and tree modes, when
 // `d_cur_kv_slots == nullptr && d_block_table == nullptr`) has enough ring slack so writing the
 // `M` current tokens at `(prefix_len + j) % kv_ring_cap` NEVER overwrites live history tokens
 // within `[max(0, prefix_len - (sliding_window - 1)), prefix_len - 1]`.
@@ -68,9 +68,9 @@ inline bool paged_attn_swa_tree_ring_safe(bool is_tree,
                                           int sliding_window,
                                           int kv_ring_cap,
                                           int M,
-                                          int prefix_len = 0) noexcept {
+                                          int prefix_len) noexcept {
   (void)is_tree;
-  if (has_cur_kv_slots || has_block_table || !is_sliding || kv_ring_cap <= 0 || M <= 1) {
+  if (has_cur_kv_slots || has_block_table || !is_sliding || kv_ring_cap <= 0 || M <= 0) {
     return true;
   }
   const int clamped_prefix = std::max(0, prefix_len);

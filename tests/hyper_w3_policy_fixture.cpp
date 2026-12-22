@@ -488,6 +488,56 @@ void test_ple_host_worker() {
     }
     CHECK(worker.retained_completed_count() == 0u,
           "R4 Item 6: wait_all() drains all completed entries with zero unbounded map growth");
+
+    // R5 Item 4 (bxd R4 P1-1 / vxd R4 P2): `wait_all()` atomically snapshots both parity slots at entry
+    // so a concurrent job submitted to slot 1 while waiting on slot 0 is NEVER prematurely drained!
+    {
+      std::atomic<bool> a_running{false};
+      std::atomic<bool> release_a{false};
+      std::atomic<bool> waiter_entering{false};
+      HostRamPleWorker::Job slow_a;
+      slow_a.ids.push_back(3);
+      slow_a.dsts.push_back(dst0.data());
+      slow_a.ple_tab = table.data();
+      slow_a.ple_table_rows = kVocab;
+      slow_a.ple_row_bytes = kRowBytes;
+      slow_a.row_transform = [&](const uint8_t* src, uint8_t* dst, size_t) {
+        a_running.store(true, std::memory_order_release);
+        while (!release_a.load(std::memory_order_acquire)) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        std::memcpy(dst, src, kRowBytes);
+      };
+      (void)worker.submit(0, std::move(slow_a));
+      while (!a_running.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      std::thread waiter_th([&]() {
+        waiter_entering.store(true, std::memory_order_release);
+        worker.wait_all();
+      });
+      while (!waiter_entering.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+      HostRamPleWorker::Job late_b;
+      late_b.ids.push_back(999);  // forces exception that MUST NOT be lost!
+      late_b.dsts.push_back(dst1.data());
+      late_b.ple_tab = table.data();
+      late_b.ple_table_rows = kVocab;
+      late_b.ple_row_bytes = kRowBytes;
+      const uint64_t gen_b_late = worker.submit(1, std::move(late_b));
+
+      release_a.store(true, std::memory_order_release);
+      waiter_th.join();
+
+      const auto res_b_late = worker.wait_generation(1, gen_b_late);
+      CHECK(res_b_late.ran && res_b_late.err != nullptr,
+            "R5 Item 4: concurrent slot-1 submission during wait_all() preserves its result & exception");
+      CHECK(worker.retained_completed_count() == 0u,
+            "R5 Item 4: completed map clean after consuming late slot-1 generation");
+    }
   }
 
   worker.stop();
@@ -760,6 +810,24 @@ void test_paged_kv_diff_cow_collapse() {
     }
     CHECK(attached_zero_ok,
           "R4 Item 5B: explicit zero mm_tag after truncate_slot resets PhysBlock::mm_tag so text attach succeeds");
+
+    // R5 Item 3 (bxd R4 P0-2): Empty `commit_tokens(slot, pos, {}, {0})` MUST NEVER clobber `mm_tag`!
+    PagedKvPool mm_empty;
+    mm_empty.init(/*num_slots=*/2, /*max_context=*/64, /*total_blocks=*/6);
+    std::vector<int32_t> e_toks(16);
+    std::iota(e_toks.begin(), e_toks.end(), 1500);
+    mm_empty.prepare_write_range(0, 0, 15, mcows);
+    mm_empty.commit_tokens(0, 0, std::span<const int32_t>(e_toks).subspan(0, 15), self_tags);
+    mm_empty.commit_tokens(0, 15, std::span<const int32_t>{}, zero_tags);  // empty commit -> no-op!
+    mm_empty.prepare_write_range(0, 15, 1, mcows);
+    const std::vector<int32_t> e_last = {e_toks[15]};
+    mm_empty.commit_tokens(0, 15, e_last);  // omitted tags -> MUST preserve self_tags!
+    std::vector<int32_t> e_query(e_toks);
+    e_query.push_back(999);
+    CHECK(mm_empty.match_shared_prefix(e_query, {}, matched_text) == 0,
+          "R5 Item 3: empty commit with zero_tags NEVER clobbers existing multimodal mm_tag");
+    CHECK(mm_empty.match_shared_prefix(e_query, self_tags, matched_img) == 16,
+          "R5 Item 3: page seals with original multimodal mm_tag after empty commit no-op");
   }
 
   PagedKvPool tiny;
@@ -1204,6 +1272,54 @@ void test_batch_cohorts_and_scheduler_core() {
       CHECK(pl2.size() == 1 && pl2[0].verify_sizes[0] == 16,
             "4C(b): releasing retained page immediately restores decode progress");
     }
+
+    // R5 Item 2 (vxd R4 P1-2 / bxd R4 P0-1): Two-pass completed-slot release BEFORE budgeting works
+    // in BOTH slot orderings (finished slot 0 + CoW slot 1 AND CoW slot 0 + finished slot 1)!
+    {
+      // Ordering A (bxd R4 P0-1): slot 0 finished (16/16), slot 1 retained 15-tok needing CoW (2-block pool).
+      BatchSchedulerConfig ca{};
+      ca.max_slots = 2;
+      ca.max_context = 16;
+      ca.total_phys_blocks = 2;
+      ContinuousBatchSchedulerCore sa(ca);
+      BatchSlotRequest fa{}, cb{};
+      fa.prompt_tokens.assign(16, 111);
+      fa.max_new_tokens = 1;
+      cb.prompt_tokens.assign(15, 222);
+      cb.max_new_tokens = 1;
+      (void)sa.enqueue(fa);
+      (void)sa.enqueue(cb);
+      CHECK(sa.admit_pending() == 2, "R5 Item 2A: admitted finished slot 0 + 15-tok slot 1");
+      const auto p1a = sa.kv_pool().get_slot_pages(1);
+      sa.kv_pool().retain_pages(p1a);
+      const auto pla = sa.plan_decode_cohorts();
+      CHECK(pla.size() == 1 && pla[0].slot_ids.size() == 1 && pla[0].slot_ids[0] == 1 &&
+            pla[0].verify_sizes[0] == 1 && sa.stats().completed_total == 1,
+            "R5 Item 2A: slot 0 released BEFORE budgeting so slot 1 CoW succeeds without false exhaustion");
+      sa.kv_pool().release_pages(p1a);
+
+      // Ordering B (vxd R4 P1-2): slot 0 retained 15-tok needing CoW, slot 1 finished (32/32) on 3-block pool!
+      BatchSchedulerConfig cbb{};
+      cbb.max_slots = 2;
+      cbb.max_context = 32;
+      cbb.total_phys_blocks = 3;
+      ContinuousBatchSchedulerCore sb(cbb);
+      BatchSlotRequest ca0{}, fb1{};
+      ca0.prompt_tokens.assign(15, 333);
+      ca0.max_new_tokens = 1;
+      fb1.prompt_tokens.assign(32, 444);
+      fb1.max_new_tokens = 1;
+      (void)sb.enqueue(ca0);
+      (void)sb.enqueue(fb1);
+      CHECK(sb.admit_pending() == 2, "R5 Item 2B: admitted 15-tok slot 0 + finished 32-tok slot 1");
+      const auto p0b = sb.kv_pool().get_slot_pages(0);
+      sb.kv_pool().retain_pages(p0b);
+      const auto plb = sb.plan_decode_cohorts();
+      CHECK(plb.size() == 1 && plb[0].slot_ids.size() == 1 && plb[0].slot_ids[0] == 0 &&
+            plb[0].verify_sizes[0] == 1 && sb.stats().completed_total == 1,
+            "R5 Item 2B: slot 1 released BEFORE budgeting so slot 0 CoW succeeds regardless of slot order");
+      sb.kv_pool().release_pages(p0b);
+    }
   }
 }
 
@@ -1419,6 +1535,16 @@ void test_r1_numerical_invariants() {
     CHECK(axd::spec::paged_attn_swa_tree_ring_safe(
               false, false, false, true, 2048, 2049, 2, 2048),
           "R4 Item 1: linear verify M=2 with ring_cap=2049 (>= 2047+2) allowed");
+    // R5 Item 5 (bxd R4 P1-2): `M == 1` MUST also verify `kv_ring_cap >= live_hist + 1`!
+    CHECK(!axd::spec::paged_attn_swa_tree_ring_safe(
+              false, false, false, true, /*sliding_window=*/4, /*kv_ring_cap=*/3, /*M=*/1, /*prefix_len=*/3),
+          "R5 Item 5 (bxd R4 P1-2): M=1 with W=4, ring_cap=3, prefix=3 rejected (needs 3+1=4)");
+    CHECK(axd::spec::paged_attn_swa_tree_ring_safe(
+              false, false, false, true, 4, 4, 1, 3),
+          "R5 Item 5: M=1 with W=4, ring_cap=4, prefix=3 allowed");
+    CHECK(axd::spec::paged_attn_swa_tree_ring_safe(
+              false, false, false, true, 4, 3, 1, 2),
+          "R5 Item 5: M=1 with W=4, ring_cap=3, short prefix=2 (2+1=3) allowed");
   }
 
   // R3 Item 7 (axd P0-2 / bxd P0-1): Heterogeneous SM consensus CTA count preserves bit-identical RMSNorm sum!

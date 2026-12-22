@@ -5519,7 +5519,7 @@ inline void launch_flash_paged_splitk_d128(
           d_tree_mask != nullptr, d_cur_kv_slots != nullptr, d_block_table != nullptr,
           is_sliding, sliding_window, kv_ring_cap, M, prefix_len)) {
     throw std::invalid_argument(
-        "launch_flash_paged_splitk_d128: direct SWA ring verify (M>1) without d_cur_kv_slots requires "
+        "launch_flash_paged_splitk_d128: direct SWA ring decode/verify (M>=1) without d_cur_kv_slots requires "
         "kv_ring_cap >= min(prefix_len, sliding_window - 1) + M to avoid overwriting live history");
   }
   const int eff_ctx = is_sliding && sliding_window > 0 ? std::min(prefix_len, sliding_window) : prefix_len;

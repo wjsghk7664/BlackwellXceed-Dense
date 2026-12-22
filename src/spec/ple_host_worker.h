@@ -169,14 +169,14 @@ class HostRamPleWorker {
     return wait_generation(s, target);
   }
 
-  // Batch-barrier semantics: waits for all currently submitted jobs on both parity slots AND
-  // reclaims all completed generation entries `<= target` so repeated `submit()+submit()+wait_all()`
-  // loops never accumulate unbounded map nodes. Use `wait_generation(slot, gen)` instead when
-  // holding individual generation handles for delayed inspection.
+  // Batch-barrier semantics: atomically snapshots both parity slots' submitted generations at entry,
+  // waits until those generations finish, and reclaims ONLY completed records `<= targets[s]` so
+  // concurrent submissions arriving on slot 1 while waiting on slot 0 are NEVER prematurely drained!
   void wait_all() {
+    std::unique_lock<std::mutex> lk(mu_);
+    const uint64_t targets[2] = {submitted_gen_[0], submitted_gen_[1]};
     for (int s = 0; s < 2; ++s) {
-      std::unique_lock<std::mutex> lk(mu_);
-      const uint64_t target = submitted_gen_[s];
+      const uint64_t target = targets[s];
       if (target == 0) continue;
       if (th_.joinable()) {
         cv_done_.wait(lk, [&] {

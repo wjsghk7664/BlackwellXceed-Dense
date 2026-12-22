@@ -185,12 +185,9 @@ std::vector<BatchStepCohortPlan> ContinuousBatchSchedulerCore::plan_decode_cohor
   max_cohort_rows = std::max(1, max_cohort_rows);
   const int slot_row_cap = std::min(16, max_cohort_rows);
 
-  std::vector<SlotDraftBudget> budgets;
-  budgets.reserve(static_cast<size_t>(cfg_.max_slots));
-  std::vector<int> slot_eff_b(static_cast<size_t>(cfg_.max_slots), 0);
-  int avail_blocks_budget = kv_pool_.available_blocks();
-  bool has_blocked_active = false;
-
+  // Pass 1: release ALL slots that have already reached `max_new_tokens` or `max_context`
+  // BEFORE snapshotting `available_blocks()`, so pages freed by finished slots are immediately
+  // usable by remaining slots regardless of slot ordering!
   for (int sid = 0; sid < cfg_.max_slots; ++sid) {
     auto& st = slots_[static_cast<size_t>(sid)];
     if (!st.active) continue;
@@ -199,8 +196,21 @@ std::vector<BatchStepCohortPlan> ContinuousBatchSchedulerCore::plan_decode_cohor
     if (rem_gen_64 <= 0 || rem_ctx <= 0) {
       release_slot(sid);
       ++completed_total_;
-      continue;
     }
+  }
+
+  std::vector<SlotDraftBudget> budgets;
+  budgets.reserve(static_cast<size_t>(cfg_.max_slots));
+  std::vector<int> slot_eff_b(static_cast<size_t>(cfg_.max_slots), 0);
+  int avail_blocks_budget = kv_pool_.available_blocks();
+  bool has_blocked_active = false;
+
+  // Pass 2: compute per-slot write budgets against the post-release available block pool.
+  for (int sid = 0; sid < cfg_.max_slots; ++sid) {
+    auto& st = slots_[static_cast<size_t>(sid)];
+    if (!st.active) continue;
+    const int64_t rem_gen_64 = static_cast<int64_t>(st.req.max_new_tokens) - st.generated;
+    const int rem_ctx = cfg_.max_context - st.seq_len;
     const int rem_gen = static_cast<int>(std::min<int64_t>(rem_gen_64, rem_ctx));
     const int want_b = adaptive_k_.target_B(st.slot_id, st.req.prose_hint, st.req.has_grammar);
     int eff_b = std::clamp(std::min({want_b, std::max(1, st.req.window_size), rem_gen, rem_ctx}), 1, slot_row_cap);
