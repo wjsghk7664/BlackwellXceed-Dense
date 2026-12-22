@@ -768,6 +768,59 @@ struct HybridDenseEngine::Tp2Impl::State {
     if (rk.stream) { (void)cudaStreamDestroy(rk.stream); rk.stream = nullptr; }
   }
 
+  float split_r0 = 0.5f;
+
+  static float resolve_tp2_split_ratio(int d0,
+                                       int d1,
+                                       bool same_dev,
+                                       const model::DenseModelSpec& model_spec,
+                                       int max_ctx,
+                                       vx::KvMode kvm,
+                                       int slots,
+                                       bool force_paged_kv,
+                                       uint64_t gpu0_extra_reserve,
+                                       const std::vector<float>& user_split) {
+    if (same_dev) {
+      if (!user_split.empty()) {
+        return plan::resolve_tp2_asymmetric_split(
+                   model_spec, max_ctx, kvm, slots, 0, 0.0, 0, 0.0, user_split, gpu0_extra_reserve, 0, force_paged_kv)
+            .ratio0;
+      }
+      return 0.5f;
+    }
+
+    size_t free0 = 0, tot0 = 0, free1 = 0, tot1 = 0;
+    int clk0 = 0, bus0 = 0, clk1 = 0, bus1 = 0;
+    if (cudaSetDevice(d0) == cudaSuccess) {
+      (void)cudaMemGetInfo(&free0, &tot0);
+      (void)cudaDeviceGetAttribute(&clk0, cudaDevAttrMemoryClockRate, d0);
+      (void)cudaDeviceGetAttribute(&bus0, cudaDevAttrGlobalMemoryBusWidth, d0);
+    }
+    if (cudaSetDevice(d1) == cudaSuccess) {
+      (void)cudaMemGetInfo(&free1, &tot1);
+      (void)cudaDeviceGetAttribute(&clk1, cudaDevAttrMemoryClockRate, d1);
+      (void)cudaDeviceGetAttribute(&bus1, cudaDevAttrGlobalMemoryBusWidth, d1);
+    }
+    (void)cudaGetLastError();
+
+    // Approximate memory bandwidth in GB/s from CUDA attributes (same units on both GPUs; ratio is exact).
+    const double bw0 = (clk0 > 0 && bus0 > 0) ? (2.0 * static_cast<double>(clk0) * (static_cast<double>(bus0) / 8.0) / 1e6) : 0.0;
+    const double bw1 = (clk1 > 0 && bus1 > 0) ? (2.0 * static_cast<double>(clk1) * (static_cast<double>(bus1) / 8.0) / 1e6) : 0.0;
+    const auto dec = plan::resolve_tp2_asymmetric_split(
+        model_spec, max_ctx, kvm, slots, static_cast<uint64_t>(free0), bw0,
+        static_cast<uint64_t>(free1), bw1, user_split, gpu0_extra_reserve, 0, force_paged_kv);
+    if (!dec.fits_both_gpus) {
+      const double g = 1073741824.0;
+      vx::fail("TP2: model + KV (ctx={}, slots={}, kv={}, split={:.0f}:{:.0f}) exceeds per-GPU free VRAM "
+               "(GPU{}: est {:.2f} GiB / free {:.2f} GiB, GPU{}: est {:.2f} GiB / free {:.2f} GiB); "
+               "try --kv-nvfp4, smaller --ctx, --tensor-split auto, or --pp",
+               max_ctx, slots, vx::kv_mode_name(kvm), dec.ratio0 * 100.0f, (1.0f - dec.ratio0) * 100.0f,
+               d0, static_cast<double>(dec.est_gpu0_bytes) / g, static_cast<double>(free0) / g,
+               d1, static_cast<double>(dec.est_gpu1_bytes) / g, static_cast<double>(free1) / g);
+    }
+    return dec.ratio0;
+  }
+
   void init(const ref::RawDenseWeights& rw) {
     ranks[0].rank = 0; ranks[0].dev = dev0;
     ranks[1].rank = 1; ranks[1].dev = dev1;
@@ -802,11 +855,11 @@ struct HybridDenseEngine::Tp2Impl::State {
     }
     for (int l = 0; l < spec.n_layer; ++l) {
       const auto& ls = spec.layers[l];
-      if ((ls.n_head % 2) != 0) {
-        vx::fail("TP2: layer {} n_head={} must be divisible by 2", l, ls.n_head);
+      if (ls.n_head < 2) {
+        vx::fail("TP2: layer {} n_head={} must be >= 2", l, ls.n_head);
       }
-      if (ls.n_head_kv > 1 && (ls.n_head_kv % 2) != 0) {
-        vx::fail("TP2: layer {} n_head_kv={} must be 1 or divisible by 2", l, ls.n_head_kv);
+      if (ls.n_head_kv > 1 && (ls.n_head % ls.n_head_kv) != 0) {
+        vx::fail("TP2: layer {} n_head={} must be divisible by n_head_kv={}", l, ls.n_head, ls.n_head_kv);
       }
       const int hd = ls.head_dim;
       if (vx::is_nvfp4_kv(kv_mode) && (hd % 32) != 0) kv_mode = vx::KvMode::Int8;
@@ -816,6 +869,15 @@ struct HybridDenseEngine::Tp2Impl::State {
     num_slots = std::clamp(cfg.max_slots, 1, kMaxBatchedSlots);
     use_paged_kv = cfg.enable_paged_kv || (num_slots > 1);
     stats.max_batch = max_batch;
+
+    split_r0 = resolve_tp2_split_ratio(dev0, dev1, same_device, spec, cfg.max_context, kv_mode, num_slots,
+                                       use_paged_kv, cfg.reserved_vram_after_engine, cfg.tensor_split);
+    if (std::abs(split_r0 - 0.5f) > 0.005f || !cfg.tensor_split.empty()) {
+      std::printf("[TP2] Asymmetric heterogeneous split: GPU%d=%.1f%% / GPU%d=%.1f%% (%s)\n",
+                  dev0, static_cast<double>(split_r0) * 100.0,
+                  dev1, static_cast<double>(1.0f - split_r0) * 100.0,
+                  cfg.tensor_split.empty() ? "auto BW+VRAM" : "explicit/planned --tensor-split");
+    }
 
     // Host token embedding + optional PLE table + lazy full head copy
     embd_type = rw.token_embd.type;
@@ -847,21 +909,17 @@ struct HybridDenseEngine::Tp2Impl::State {
     }
     rope_freqs_len = static_cast<int>(rw.rope_freqs.size());
 
-    max_swa_win = 0;
-    for (int l = 0; l < spec.n_layer; ++l) {
-      const auto& ls = spec.layers[l];
-      if (ls.kv_shared_from_layer < 0 && ls.is_sliding && ls.sliding_window > 0 && ls.sliding_window < cfg.max_context) {
-        max_swa_win = std::max(max_swa_win, ls.sliding_window);
-      }
-    }
-    uniform_swa_ring_cap = (max_swa_win > 0) ? (max_swa_win + max_batch) : 0;
-    swa_snap_cap = (max_swa_win > 0) ? (max_swa_win + kKvSwaSnapLookbackMargin) : 0;
-    total_kv_pages = ((cfg.max_context + 63) / 64) + num_slots;
-    max_pages_per_slot = ((cfg.max_context + 63) / 64) + 2;
-    glob_scratch_base = total_kv_pages * 64;
-    num_swa_snaps = (use_paged_kv && num_slots > 1 && max_swa_win > 0) ? 4 : 0;
-    swa_snap_base = num_slots * uniform_swa_ring_cap;
-    swa_scratch_base = swa_snap_base + num_swa_snaps * swa_snap_cap;
+    const auto kv_ly = plan::compute_tp2_kv_layout(
+        spec, cfg.max_context, num_slots, cfg.enable_paged_kv, max_batch, kMaxSpecWindow + 8);
+    max_swa_win = kv_ly.max_swa_win;
+    uniform_swa_ring_cap = kv_ly.uniform_swa_ring_cap;
+    swa_snap_cap = kv_ly.swa_snap_cap;
+    total_kv_pages = kv_ly.total_kv_pages;
+    max_pages_per_slot = kv_ly.max_pages_per_slot;
+    glob_scratch_base = kv_ly.glob_scratch_base;
+    num_swa_snaps = kv_ly.num_swa_snaps;
+    swa_snap_base = kv_ly.swa_snap_base;
+    swa_scratch_base = kv_ly.swa_scratch_base;
 
     if (use_paged_kv) {
       kv_pool = std::make_unique<KvPagePool>(
@@ -907,9 +965,13 @@ struct HybridDenseEngine::Tp2Impl::State {
       if (kern::gpu::ggml_gpu::needs_iq_tables(t)) rk.any_iq_weights = true;
     };
 
-    const int v0 = (spec.n_vocab <= 1)
-                       ? spec.n_vocab
-                       : std::clamp(((spec.n_vocab / 2 + 7) / 8) * 8, 1, spec.n_vocab - 1);
+    int v0 = spec.n_vocab;
+    if (spec.n_vocab > 1) {
+      const int raw_v0 = static_cast<int>(std::lround(spec.n_vocab * static_cast<double>(split_r0)));
+      const int aligned_v0 = ((raw_v0 + 4) / 8) * 8;
+      v0 = (spec.n_vocab >= 16) ? std::clamp(aligned_v0, 8, spec.n_vocab - 8)
+                                : std::clamp(raw_v0, 1, spec.n_vocab - 1);
+    }
     rk.vocab_start = (r == 0) ? 0 : v0;
     rk.vocab_count = (r == 0) ? v0 : (spec.n_vocab - v0);
 
@@ -949,19 +1011,36 @@ struct HybridDenseEngine::Tp2Impl::State {
       const auto& lw = rw.layers[l];
       auto& ly = rk.layers[static_cast<size_t>(l)];
 
-      ly.n_head_local = ls.n_head / 2;
-      ly.n_head_kv_local = (ls.n_head_kv == 1) ? 1 : (ls.n_head_kv / 2);
+      if (ls.n_head_kv >= 2) {
+        const int gqa_group = ls.n_head / ls.n_head_kv;
+        const int kv0 = std::clamp(static_cast<int>(std::lround(ls.n_head_kv * static_cast<double>(split_r0))),
+                                   1, ls.n_head_kv - 1);
+        const int h0 = kv0 * gqa_group;
+        ly.n_head_local = (r == 0) ? h0 : (ls.n_head - h0);
+        ly.n_head_kv_local = (r == 0) ? kv0 : (ls.n_head_kv - kv0);
+        ly.q_off = (r == 0) ? 0 : (h0 * ls.head_dim);
+        ly.kv_off = (r == 0) ? 0 : (kv0 * ls.head_dim);
+      } else {
+        const int h0 = std::clamp(static_cast<int>(std::lround(ls.n_head * static_cast<double>(split_r0))),
+                                  1, ls.n_head - 1);
+        ly.n_head_local = (r == 0) ? h0 : (ls.n_head - h0);
+        ly.n_head_kv_local = 1;
+        ly.q_off = (r == 0) ? 0 : (h0 * ls.head_dim);
+        ly.kv_off = 0;
+      }
       ly.q_dim_local = ly.n_head_local * ls.head_dim;
       ly.kv_dim_local = ly.n_head_kv_local * ls.head_dim;
-      ly.q_off = r * ly.q_dim_local;
-      ly.kv_off = (ls.n_head_kv == 1) ? 0 : (r * ly.kv_dim_local);
 
       const int align_g = tp2_quant_block_cols(lw.ffn_gate.type);
       const int align_u = tp2_quant_block_cols(lw.ffn_up.type);
       const int align_d = tp2_quant_block_cols(lw.ffn_down.type);
       const int ffn_align = std::lcm(std::lcm(align_g, align_u), align_d);
-      int n_ff0 = ((ls.n_ff / 2) / ffn_align) * ffn_align;
-      if (n_ff0 <= 0 || n_ff0 >= ls.n_ff) n_ff0 = ls.n_ff / 2;
+      int n_ff0 = static_cast<int>(std::lround((ls.n_ff * static_cast<double>(split_r0)) / ffn_align)) * ffn_align;
+      if (ls.n_ff >= 2 * ffn_align) {
+        n_ff0 = std::clamp(n_ff0, ffn_align, ls.n_ff - ffn_align);
+      } else {
+        n_ff0 = std::clamp(static_cast<int>(std::lround(ls.n_ff * static_cast<double>(split_r0))), 1, ls.n_ff - 1);
+      }
       ly.n_ff_local = (r == 0) ? n_ff0 : (ls.n_ff - n_ff0);
       ly.ff_off = (r == 0) ? 0 : n_ff0;
 

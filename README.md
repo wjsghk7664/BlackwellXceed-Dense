@@ -5,39 +5,68 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/tag/v0.3.1"><img src="https://img.shields.io/badge/release-v0.3.1-2563EB.svg" alt="Release v0.3.1" /></a>
+  <a href="https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/tag/v0.4.0"><img src="https://img.shields.io/badge/release-v0.4.0-2563EB.svg" alt="Release v0.4.0" /></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/CUDA-Blackwell%20sm__120a%20%7C%20sm__121a-0D9488.svg" alt="CUDA Blackwell sm_120a / sm_121a" /></a>
+  <a href="#multi-protocol-serving-claude-code--codex-cli--ollama--router-mode"><img src="https://img.shields.io/badge/APIs-OpenAI%20%7C%20Anthropic%20%7C%20Ollama-7C3AED.svg" alt="OpenAI Anthropic Ollama APIs" /></a>
   <a href="#pre-quantized-models-on-huggingface"><img src="https://img.shields.io/badge/Formats-NVFP4%20%7C%20VTQ%20%7C%2028%20GGUF-F59E0B.svg" alt="Quant Formats" /></a>
-  <a href="#multimodal-vision-gemma-4-27l--muse-50l"><img src="https://img.shields.io/badge/Vision-Gemma%204%2027L%20%7C%20Muse%2050L-7C3AED.svg" alt="Vision" /></a>
   <a href="#multi-request-continuous-batching-benchmarks-v031--muse-glimmer-15-30b"><img src="https://img.shields.io/badge/Multi--Req%20DFlash--2-10,104.4%20tok%2Fs%20Lossless-059669.svg" alt="Multi-Req DFlash-2 Lossless" /></a>
 </p>
 
 **BlackwellXceed-Dense (`bxd`)** is a native C++20/CUDA inference engine engineered exclusively for **NVIDIA Blackwell** (`sm_120a` & `sm_121a`) GPUs.
 
-- **Target Hardware**:
-  - Consumer **12 GB / 16 GB Windows WDDM** (`RTX 5070`, `RTX 5060 Ti`, `RTX 5080`) and **32 GB+** flagships (`RTX 5090`, `RTX PRO 6000`).
-  - **NVIDIA DGX Spark** (`GB10`, `sm_121a` ARM64 `128 GB` Unified Memory).
+- **Target Hardware & Heterogeneous Multi-GPU (`v0.4.0`)**:
+  - Consumer **12 GB / 16 GB Windows WDDM** (`RTX 5070`, `RTX 5060 Ti`, `RTX 5080`), **32 GB+** flagships (`RTX 5090`, `RTX PRO 6000`), and **NVIDIA DGX Spark** (`GB10`, `sm_121a` ARM64 `128 GB` Unified Memory).
+  - **Heterogeneous Multi-GPU Asymmetric Split (`--devices 0,1 --tensor-split auto|75,25`)**: Pair mismatched GPUs (e.g., `RTX 5090 32GB + RTX 5060 Ti 16GB`) using bandwidth/VRAM-weighted **Asymmetric TP=2** or **VRAM-Proportional Pipeline Parallel (`--pp`)**.
+- **Zero-Friction Daily Usability & Multi-Protocol Serving (`v0.4.0`)**:
+  - One-line SHA-256-verified installers, built-in HuggingFace Hub (`bxd pull` / `bxd list` / `bxd rm`), auto-discovery of sibling `DFlash` drafters & `Vision` `mmproj`, `--ctx auto`, `.toml`/`.json` configs, and **Router Mode** (`--models-dir` on-demand VRAM hot-swap).
+  - Native simultaneous serving for **OpenAI** (`/v1/chat/completions`, `/v1/responses` for **Codex CLI**), **Anthropic** (`/v1/messages` for **Claude Code** zero-proxy), **Ollama** (`/api/*`), modern zero-CDN **KO/EN WebUI**, and an interactive CJK-safe **`bxd chat`** terminal REPL.
 - **Full-Stack Blackwell Acceleration**:
-  - **`v0.3.1` Continuous Batching + Paged Radix CoW `NVFP4+FWHT` KV (up to `c=128`)**, `NVFP4`, `VTQ`, `MXFP4`, `MXFP8`, lossless `DFlash`/`DFlash-2` speculative decoding, and native Vision & Tool Calling.
+  - Continuous Batching + Paged Radix CoW `NVFP4+FWHT` KV (up to `c=128`), `NVFP4`, `VTQ`, `MXFP4`, `MXFP8`, lossless `DFlash`/`DFlash-2` speculative decoding, and native Vision & Tool Calling.
   - First-class support for **`Meta Muse-Glimmer-1.5-30B`** (**`10,104.4 tok/s`** lossless @ `c=128` on RTX 5090 · **`2,483.8 tok/s`** on DGX Spark) and **`Google Gemma 4 31B Dense`**.
-- **Universal Dense GGUF Models**: `Gemma 2/3/4`, `Llama 3/3.1/3.2/3.3/4`, `Qwen 2/2.5/3`, `Mistral`/`Ministral`/`Devstral`/`Codestral`, `Phi-3/4`, `DeepSeek-R1-Distill`, and `EXAONE`.
-- **Formats & Zero-Dependency Portability**:
-  - **All 28 standard GGML quant formats** (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`, `IQ4_XS`, `BF16`, ...).
+- **Universal Dense GGUF Models & Zero-Dependency Portability**:
+  - `Gemma 2/3/4`, `Llama 3/3.1/3.2/3.3/4`, `Qwen 2/2.5/3`, `Mistral`/`Ministral`/`Devstral`/`Codestral`, `Phi-3/4`, `DeepSeek-R1-Distill`, and `EXAONE` across **all 28 standard GGML quant formats** (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`, `IQ4_XS`, `BF16`, ...).
   - Zero external driver-API/TMA dependencies on **Windows MSVC**, **Linux x86_64**, and **Linux ARM64 (`aarch64`)**.
 
-**Jump to:** [Quick Start](#quick-start) · [Pre-Quantized Models](#pre-quantized-models-on-huggingface) · [Key Architecture](#key-architecture-highlights) · [Multi-Request Benchmarks (`v0.3.1`)](#multi-request-continuous-batching-benchmarks-v031--muse-glimmer-15-30b) · [Gemma 4 31B Benchmarks (`v0.3.0`)](#gemma-4-31b-dense-benchmarks-v030) · [Muse-Glimmer & DGX Spark Benchmarks](#muse-glimmer-15-30b-vram-ledger--benchmarks) · [Multimodal Vision](#multimodal-vision-gemma-4-27l--muse-50l)
+**Jump to:** [Quick Start](#quick-start) · [Multi-Protocol Serving & Multi-GPU](#multi-protocol-serving-claude-code--codex-cli--ollama--router-mode) · [Pre-Quantized Models](#pre-quantized-models-on-huggingface) · [Key Architecture](#key-architecture-highlights) · [Multi-Request Benchmarks (`v0.3.1`)](#multi-request-continuous-batching-benchmarks-v031--muse-glimmer-15-30b) · [Gemma 4 31B Benchmarks (`v0.3.0`)](#gemma-4-31b-dense-benchmarks-v030) · [Muse-Glimmer & DGX Spark Benchmarks](#muse-glimmer-15-30b-vram-ledger--benchmarks) · [Multimodal Vision](#multimodal-vision-gemma-4-27l--muse-50l)
 
 ---
 
 ## Quick Start
 
-### 1. Download Prebuilt Binary (`v0.3.1`) or Build from Source
+### 1. One-Line Verified Install (`v0.4.0`), Direct Binary, or Build from Source
+
+#### One-Line Installer (Auto-detects `sm_120a` / DGX Spark `sm_121a` + Verifies `SHA256SUMS.txt`)
+
+```bash
+# Linux (x86_64 RTX 50xx/PRO 6000 & ARM64 DGX Spark GB10)
+curl -fsSL https://raw.githubusercontent.com/wjsghk7664/BlackwellXceed-Dense/main/scripts/install.sh | bash
+```
+
+```powershell
+# Windows x64 (PowerShell — installs to %LOCALAPPDATA%\BlackwellXceed and adds to User PATH)
+irm https://raw.githubusercontent.com/wjsghk7664/BlackwellXceed-Dense/main/scripts/install.ps1 | iex
+```
+
+#### Zero-Friction Pull, Chat & Serve (Auto-discovers DFlash + Vision + `--ctx auto`)
+
+```bash
+# Pull a pre-quantized Blackwell bundle directly from HuggingFace (with SHA-256 verification)
+bxd pull hf:karwin7664/BX-Gemma-4-31B-Win16G-DFlash-VTQ
+bxd list
+
+# Launch interactive terminal chat or multi-protocol server directly from the cached HF repo or any local folder
+# (automatically discovers sibling DFlash drafter + Vision mmproj and picks safe --ctx auto!)
+bxd chat hf:karwin7664/BX-Gemma-4-31B-Win16G-DFlash-VTQ
+bxd serve hf:karwin7664/BX-Gemma-4-31B-Win16G-DFlash-VTQ --port 8080
+```
+
+#### Manual Binary Download (`v0.4.0`) or Build from Source
 
 #### Linux (`x86_64`, RTX 50xx / PRO 6000 `sm_120a`, CUDA 12.8+, GCC 13)
 
 ```bash
 # Option A: Prebuilt Blackwell sm_120a binary
-curl -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.3.1/bxd-linux-x86_64-sm120a \
+curl -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.4.0/bxd-linux-x86_64-sm120a \
   -o bxd
 chmod +x bxd
 export BXD=./bxd
@@ -57,7 +86,7 @@ export BXD=./build-cuda/bxd
 
 ```bash
 # Option A: Prebuilt Blackwell sm_121a ARM64 binary
-curl -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.3.1/bxd-linux-aarch64-sm121a \
+curl -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.4.0/bxd-linux-aarch64-sm121a \
   -o bxd
 chmod +x bxd
 export BXD=./bxd
@@ -67,19 +96,15 @@ cmake -S . -B build-spark -DCMAKE_BUILD_TYPE=Release -DBXD_CUDA=ON -DBXD_WERROR=
 cmake --build build-spark -j
 export BXD=./build-spark/bxd
 
-# Multi-request continuous-batching OpenAI server (auto-sizes concurrency + Paged Radix CoW NVFP4+FWHT KV)
-"$BXD" serve \
-  --model ./out/muse_glimmer_1_5_30b_blackwell_nvfp4.gguf \
-  --drafter ./out/muse_glimmer_1_5_30b_dflash2_nvfp4.gguf \
-  --mmproj ./out/muse_glimmer_1_5_vision_qat_mxfp8_nvfp4.gguf \
-  --parallel auto --kv-nvfp4 --ctx 65536 --port 8080
+# Multi-request continuous-batching server (auto-sizes concurrency + Paged Radix CoW NVFP4+FWHT KV)
+"$BXD" serve ./out --parallel auto --kv-nvfp4 --ctx 65536 --port 8080
 ```
 
 #### Windows (`x64`, RTX 50xx `sm_120a`, MSVC + CUDA 12.8+, PowerShell)
 
 ```powershell
 # Option A: Prebuilt Windows x64 Blackwell sm_120a binary
-curl.exe -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.3.1/bxd-win64-sm120a.exe `
+curl.exe -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.4.0/bxd-win64-sm120a.exe `
   -o bxd.exe
 
 # Option B: Build from source
@@ -190,6 +215,33 @@ BXD_W4A4_MODE=2 "$BXD" run \
   --prompt "Implement binary search in Python."
 ```
 
+### 4. Multi-Protocol Serving (Claude Code · Codex CLI · Ollama · Router Mode) & Heterogeneous Multi-GPU
+
+One `bxd serve` process speaks **OpenAI**, **Anthropic**, and **Ollama** simultaneously on the same port—with a zero-CDN KO/EN WebUI at `http://127.0.0.1:8080/` and immediate `/health` readiness (`503 {"status":"loading"}` while loading → `200 {"status":"ok"}`):
+
+```bash
+# 1. Zero-proxy Claude Code (native Anthropic Messages API: /v1/messages & /v1/messages/count_tokens)
+bxd serve ./gemma4_win16g --alias gemma4-31b --port 8080
+ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_AUTH_TOKEN=bxd claude --model gemma4-31b
+
+# 2. Codex CLI & OpenAI Responses API (/v1/responses + previous_response_id state store)
+OPENAI_BASE_URL=http://127.0.0.1:8080/v1 OPENAI_API_KEY=bxd codex -m gemma4-31b
+
+# 3. Ollama clients (/api/tags, /api/ps, /api/show, /api/chat, /api/generate)
+OLLAMA_HOST=http://127.0.0.1:8080
+
+# 4. Router Mode: scan a folder of model bundles and hot-swap on demand (auto VRAM drain + reload)
+bxd serve --models-dir ./models --parallel auto --kv-nvfp4 --port 8080
+#   Manual control: POST /v1/models/load {"model":"<id>"} | POST /v1/models/unload
+
+# 5. Heterogeneous Multi-GPU Asymmetric Split (e.g., RTX 5090 32GB + RTX 5060 Ti 16GB)
+#    Asymmetric TP=2 (auto BW+VRAM-weighted GQA/FFN/vocab sharding, or explicit --tensor-split 75,25):
+bxd serve ./llama33_70b_nvfp4 --devices 0,1 --tensor-split auto --kv-nvfp4 --port 8080
+bxd serve ./llama33_70b_nvfp4 --devices 0,1 --tensor-split 75,25 --kv-nvfp4 --port 8080
+#    VRAM-Proportional Pipeline Parallel across 2..N mismatched GPUs:
+bxd serve ./llama33_70b_nvfp4 --devices 0,1 --pp --tensor-split auto --port 8080
+```
+
 ---
 
 ## Pre-Quantized Models on HuggingFace
@@ -232,7 +284,24 @@ BXD_W4A4_MODE=2 "$BXD" run \
 
 ## Key Architecture Highlights
 
-### 1. Continuous Batching, Paged Radix CoW KV & `NVFP4+FWHT` (`v0.3.1`)
+### 1. Zero-Friction Usability Suite, Multi-Protocol Serving & Heterogeneous Multi-GPU (`v0.4.0`)
+
+- **Built-In Model Hub & Bundle Auto-Discovery**:
+  - `bxd pull` / `bxd list` / `bxd rm` manage cached HuggingFace GGUF bundles with argv-safe `curl`, stdin `HF_TOKEN` auth (never exposed in process args), and pure C++20 FIPS 180-4 SHA-256 verification.
+  - Positional paths (`bxd serve ./dir`, `bxd chat hf:org/repo`) auto-discover sibling `DFlash` drafters and `Vision` `mmproj` (`--no-drafter` / `--no-vision` to suppress), default to VRAM-safe `--ctx auto`, support `.toml`/`.json` `--config` files + `BXD_*` env vars, offer Levenshtein typo suggestions on unknown flags, and fall back gracefully to the zero-VRAM suffix drafter if drafter VRAM is tight.
+- **Native Multi-Protocol Serving (Zero Proxy)**:
+  - **Anthropic Messages API**: `/v1/messages` (streaming SSE `message_start`/`content_block_*`/`message_delta`/`message_stop`, `thinking` blocks, `tool_use`/`tool_result`, Vision base64) + `/v1/messages/count_tokens` + `x-api-key` auth for zero-proxy **Claude Code**.
+  - **OpenAI Responses API**: `/v1/responses` + `GET/DELETE /v1/responses/{id}` with a bounded 256-entry `previous_response_id` state store, `reasoning: {effort}`, `function_call`/`function_call_output`, and streaming SSE for **Codex CLI**.
+  - **Ollama Compatibility API**: `/api/tags`, `/api/ps`, `/api/version`, `/api/show`, `/api/chat`, and `/api/generate` (NDJSON streaming).
+  - **Ops & Router Mode**: Early listening socket bind with `/health 503 {"status":"loading"}` → `200 {"status":"ok"}`, `/props`, configurable `--cors-origin`, `--models-dir` on-demand VRAM-draining model hot-swap (`/v1/models/load`, `/v1/models/unload`), dynamic `max_concurrent_clients = max(128, slots*2)`, and `<= 1s` graceful `Ctrl+C` shutdown.
+- **Modern Zero-CDN KO/EN WebUI & CJK-Safe `bxd chat` Terminal REPL**:
+  - Single-binary dark/light WebUI with KO/EN i18n, Korean/CJK IME Enter guard, multi-chat sidebar (`localStorage` + `.md`/`.json` export), Markdown + code Copy, collapsible Thinking timer, Stop/Regenerate/Edit, drag-and-drop & `Ctrl+V` Vision upload, and Router Mode model switcher.
+  - `bxd chat` adds Windows `ReadConsoleW` UTF-8 CJK input, per-turn `Ctrl+C` generation cancel without losing chat history, multiline `\` / `"""` input, rolling context trimming, and full `/temp` `/top-p` `/top-k` `/min-p` `/repeat-penalty` `/max-tokens` `/thinking` `/retry` `/undo` `/save` `/load` `/image` `/context` `/stats` commands.
+- **Heterogeneous Multi-GPU Asymmetric Split (`--devices 0,1 --tensor-split auto|75,25`)**:
+  - **Asymmetric TP=2**: Automatically weights KV-head groups, FFN width (`ffn_align`-aligned), and vocabulary shards (8-aligned) across mismatched GPUs (e.g., `RTX 5090 32GB + RTX 5060 Ti 16GB`) by live GPU bandwidth & free VRAM (or explicit `--tensor-split 75,25`), eliminating the 50:50 bottleneck of the smaller/slower card while preserving exact integer GQA head grouping.
+  - **VRAM-Proportional Pipeline Parallel (`--pp`)**: Partitions transformer layers by cumulative weight bytes proportional to each GPU's free VRAM (or explicit `--tensor-split`).
+
+### 2. Continuous Batching, Paged Radix CoW KV & `NVFP4+FWHT` (`v0.3.1`)
 
 - **64-Token Paged Copy-on-Write Radix KV Pool (`KvPagePool`)**:
   - Dynamically shares identical prompt/system prefixes across concurrent slots with zero-copy page references, hybrid SWA sub-slice snapshots, LRU eviction, and atomic pre-flight allocation rollback.
@@ -248,7 +317,7 @@ BXD_W4A4_MODE=2 "$BXD" run \
   - Caps prefill `max_batch` against live `cudaMemGetInfo` + Windows WDDM NVML headroom (holding **`96.0%–96.4%`** VRAM with `0` OOM on RTX 5060 Ti `Win16G`/`Win12G-DFlash`).
   - Adds HTTP/1.1 Keep-Alive, `/v1/embeddings`, `/tokenize`, `/detokenize`, `/slots`, `/metrics`, `n > 1`, `logprobs`, mid-stream disconnect cancellation, multi-GPU TP=2 / PP, split GGUF, and LoRA adapters.
 
-### 2. Gemma 4 31B Full-Stack & L2-Adaptive Blackwell Kernels (`v0.3.0`)
+### 3. Gemma 4 31B Full-Stack & L2-Adaptive Blackwell Kernels (`v0.3.0`)
 
 - **Native Gemma 4 Hybrid Attention (`50L SWA1024 d=256` + `10L Global d=512 K==V`)**:
   - Full `sm_120a` FlashPrefill and INT8-KV FlashDecode kernels for `d=256` and `d=512` (`k_eq_v` shared `W_k`, K-only partial RoPE + `v_norm`).
@@ -262,7 +331,7 @@ BXD_W4A4_MODE=2 "$BXD" run \
   - Exact `<|think|>` reasoning extraction (`0%` leak in SSE/non-streaming) and `<|call:fn{...}<call|>` / `<|response:` multi-turn OpenAI/MCP tool calling.
   - Native 27-layer `gemma4_vision` encoder (`F16`, `MXFP8`, or `NVFP4`) with automatic `FULL-VRAM` / `RAM-STREAM` tiering.
 
-### 3. Pure QAT `NVFP4` & Hardware-Adaptive W4A4 Prefill
+### 4. Pure QAT `NVFP4` & Hardware-Adaptive W4A4 Prefill
 
 - **Pure `NVFP4` (`4.50 bpw`, `NVFP4-SP`)**:
   - Bit-exact copy of pre-quantized Meta QAT / NVIDIA ModelOpt `NVFP4` weights (`weight` + `UE4M3` scales + `scale2`).
@@ -276,7 +345,7 @@ BXD_W4A4_MODE=2 "$BXD" run \
   - **`BXD_W4A4_MODE=1` (Default Zero-KLD)**: 2-Term Residual NVFP4 Attention + 1-Term NVFP4 MLP.
   - **`BXD_W4A4_MODE=2` (All 1-Term)**: Peak prefill throughput (`16,610 tok/s` Muse `2K`, `10,026 tok/s` Gemma 4 `4K` on RTX 5090).
 
-### 4. `DFlash` / `DFlash-2` Speculative Decoding & Engine Optimizations
+### 5. `DFlash` / `DFlash-2` Speculative Decoding & Engine Optimizations
 
 - **CUDA Graph SpecTree (`B=16`) & Strict Lossless Default (`relax=0.0`)**:
   - Batch-invariant verification (`spec_mm=0/16`), Byte-Trie JSON Schema grammar, and automatic domain routing (`--reasoning-effort auto`).
@@ -290,7 +359,7 @@ BXD_W4A4_MODE=2 "$BXD" run \
   - Staggers Vision 4K transient pixel/scratch buffers (`-45–96 MiB` peak) and logs resolved `max_batch` at startup.
   - Raises OpenAI/Playground default `max_tokens` to **`4096`** (`BXD_DEFAULT_MAX_TOKENS`).
 
-### 5. Universal Dense GGUF & NVIDIA DGX Spark (`GB10`, `sm_121a`) Unified-Memory Optimizations
+### 6. Universal Dense GGUF & NVIDIA DGX Spark (`GB10`, `sm_121a`) Unified-Memory Optimizations
 
 - **All 28 Standard GGML Quant Formats**:
   - Direct Blackwell GPU execution (`k_ggml_gemv_sm120` decode + cuBLAS / `k_f16_tc_sm120` Tensor Core prefill) and CPU reference support.
@@ -637,7 +706,15 @@ Measured on **`1× NVIDIA GeForce RTX 5060 Ti 16GB`** (`36 SMs`, `180 W`, `448 G
 | `BXD_KV_MODE` | `int8` *(default)* / `nvfp4_fwht` / `nvfp4` / `f16` | Default KV cache format when `--kv-*` is omitted (`nvfp4_fwht` cuts KV memory `-44.6%` vs `int8`) |
 | `BXD_MAX_SLOTS` | `1`–`128` / `auto` *(default: `1` / `auto`)* | Continuous-batching concurrent slot limit (same as `--parallel`) |
 | `BXD_UNLOCK_CONCURRENCY` | `0` *(default)* / `1` | Unlocks default safe concurrency ceiling (`64`) up to `128` (same as `--unlock-concurrency`) |
-| `BXD_DEFAULT_MAX_TOKENS` | `1`–`1048576` *(default: `4096`)* | Default `max_tokens` for OpenAI `/v1/chat/completions`, `/v1/completions`, and built-in Playground when omitted |
+| `BXD_DEFAULT_MAX_TOKENS` | `1`–`1048576` *(default: `4096`)* | Default `max_tokens` for OpenAI/Anthropic/Ollama APIs and built-in WebUI when omitted |
+| `BXD_CACHE_DIR` | directory path | Overrides default `bxd pull` cache (`%LOCALAPPDATA%\bxd\models` on Windows, `~/.cache/bxd/models` on Linux) |
+| `BXD_CONFIG` | `.toml` / `.json` path | Default config file for `bxd serve` (CLI flags override env vars, which override config file) |
+| `BXD_MODEL` / `BXD_MODELS_DIR` | path / dir / `hf:...` | Default model bundle or Router Mode models directory for `bxd serve` |
+| `BXD_HOST` / `BXD_PORT` | addr / `1`–`65535` | Default listen host (`127.0.0.1`) and port (`8080`) for `bxd serve` |
+| `BXD_API_KEY` / `BXD_CORS_ORIGIN` | string | Default Bearer/`x-api-key` auth secret and `Access-Control-Allow-Origin` header (`*`) |
+| `BXD_CTX` | `auto` / `256`–`4194304` | Default context length for `bxd serve` / `bxd chat` (`auto` sizes up to `32768` within VRAM) |
+| `HF_TOKEN` | HuggingFace token | Optional token for gated repos in `bxd pull` (passed via `curl` stdin config, never in argv) |
+| `NO_COLOR` | any non-empty value | Disables ANSI color escape codes in `bxd chat` terminal REPL |
 
 ---
 

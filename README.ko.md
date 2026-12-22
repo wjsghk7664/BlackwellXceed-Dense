@@ -5,39 +5,68 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/tag/v0.3.1"><img src="https://img.shields.io/badge/release-v0.3.1-2563EB.svg" alt="Release v0.3.1" /></a>
+  <a href="https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/tag/v0.4.0"><img src="https://img.shields.io/badge/release-v0.4.0-2563EB.svg" alt="Release v0.4.0" /></a>
   <a href="#빠른-시작"><img src="https://img.shields.io/badge/CUDA-Blackwell%20sm__120a%20%7C%20sm__121a-0D9488.svg" alt="CUDA Blackwell sm_120a / sm_121a" /></a>
+  <a href="#멀티-프로토콜-서빙-claude-code--codex-cli--ollama--router-mode-및-이기종-멀티-gpu"><img src="https://img.shields.io/badge/APIs-OpenAI%20%7C%20Anthropic%20%7C%20Ollama-7C3AED.svg" alt="OpenAI Anthropic Ollama APIs" /></a>
   <a href="#huggingface-사전-양자화-및-변환-모델"><img src="https://img.shields.io/badge/Formats-NVFP4%20%7C%20VTQ%20%7C%2028%20GGUF-F59E0B.svg" alt="Quant Formats" /></a>
-  <a href="#멀티모달-비전-gemma-4-27l--muse-50l"><img src="https://img.shields.io/badge/Vision-Gemma%204%2027L%20%7C%20Muse%2050L-7C3AED.svg" alt="Vision" /></a>
   <a href="#다중-요청-연속-배칭-실측-벤치마크-v031--muse-glimmer-15-30b"><img src="https://img.shields.io/badge/Multi--Req%20DFlash--2-10,104.4%20tok%2Fs%20무손실-059669.svg" alt="Multi-Req DFlash-2 무손실" /></a>
 </p>
 
 **BlackwellXceed-Dense (`bxd`)**는 **NVIDIA Blackwell** (`sm_120a` & `sm_121a`) GPU 전용 네이티브 C++20/CUDA 추론 엔진입니다.
 
-- **대상 하드웨어**:
-  - 소비자용 **12 GB / 16 GB Windows WDDM** (`RTX 5070`, `RTX 5060 Ti`, `RTX 5080`) 및 플래그십 **32 GB+** (`RTX 5090`, `RTX PRO 6000`).
-  - **NVIDIA DGX Spark** (`GB10`, `sm_121a` ARM64 `128 GB` 통합 메모리).
+- **대상 하드웨어 & 이기종 멀티 GPU (`v0.4.0`)**:
+  - 소비자용 **12 GB / 16 GB Windows WDDM** (`RTX 5070`, `RTX 5060 Ti`, `RTX 5080`), 플래그십 **32 GB+** (`RTX 5090`, `RTX PRO 6000`), **NVIDIA DGX Spark** (`GB10`, `sm_121a` ARM64 `128 GB` 통합 메모리).
+  - **이기종 멀티 GPU 비대칭 분할 (`--devices 0,1 --tensor-split auto|75,25`)**: 서로 다른 용량·대역폭 GPU 조합(예: `RTX 5090 32GB + RTX 5060 Ti 16GB`)에서 대역폭·VRAM 가중 **비대칭 TP=2** 및 **VRAM 비례 파이프라인 병렬(`--pp`)** 지원.
+- **제로-마찰 실사용성 & 멀티 프로토콜 네이티브 서빙 (`v0.4.0`)**:
+  - SHA-256 무결성 검증 1줄 설치 스크립트, 내장 HuggingFace Hub (`bxd pull` / `bxd list` / `bxd rm`), 형제 `DFlash`·`Vision` 자동 탐지, `--ctx auto`, `.toml`/`.json` 설정 파일, 온디맨드 **Router Mode** (`--models-dir` 자동 VRAM 비우기·핫스왑).
+  - 단일 서버에서 **OpenAI** (`/v1/chat/completions`, **Codex CLI**용 `/v1/responses`), **Anthropic** (**Claude Code** 무프록시 직결 `/v1/messages`), **Ollama** (`/api/*`), 외부 CDN 없는 최신 **한/영 웹 UI**, 한글 IME 안전 **`bxd chat`** 터미널 REPL을 동시 제공합니다.
 - **풀스택 Blackwell 가속**:
-  - **`v0.3.1` 연속 배칭 + Paged Radix CoW `NVFP4+FWHT` KV (최대 `c=128`)**, `NVFP4`, `VTQ`, `MXFP4`, `MXFP8`, 무손실 `DFlash`/`DFlash-2` 투기 디코딩, 네이티브 비전·툴콜링.
+  - 연속 배칭 + Paged Radix CoW `NVFP4+FWHT` KV (최대 `c=128`), `NVFP4`, `VTQ`, `MXFP4`, `MXFP8`, 무손실 `DFlash`/`DFlash-2` 투기 디코딩, 네이티브 비전·툴콜링.
   - **`Meta Muse-Glimmer-1.5-30B`** (RTX 5090 무손실 **`10,104.4 tok/s`** · DGX Spark **`2,483.8 tok/s`**) 및 **`Google Gemma 4 31B Dense`** 풀스택 지원.
-- **범용 Dense GGUF 모델**: `Gemma 2/3/4`, `Llama 3/3.1/3.2/3.3/4`, `Qwen 2/2.5/3`, `Mistral`/`Ministral`/`Devstral`/`Codestral`, `Phi-3/4`, `DeepSeek-R1-Distill`, `EXAONE`.
-- **포맷 & 무의존성 이식성**:
-  - **28종 표준 GGML 양자화 포맷** (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`, `IQ4_XS`, `BF16` 등).
+- **범용 Dense GGUF & 무의존성 이식성**:
+  - `Gemma 2/3/4`, `Llama 3/3.1/3.2/3.3/4`, `Qwen 2/2.5/3`, `Mistral`/`Ministral`/`Devstral`/`Codestral`, `Phi-3/4`, `DeepSeek-R1-Distill`, `EXAONE` 및 **28종 표준 GGML 양자화 포맷** (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`, `IQ4_XS`, `BF16` 등).
   - 외부 드라이버 API/TMA 의존성 없이 **Windows MSVC**, **Linux x86_64**, **Linux ARM64 (`aarch64`)**에서 실행합니다.
 
-**빠른 이동:** [빠른 시작](#빠른-시작) · [모델 준비](#huggingface-사전-양자화-및-변환-모델) · [핵심 아키텍처](#핵심-아키텍처) · [다중 요청 벤치마크 (`v0.3.1`)](#다중-요청-연속-배칭-실측-벤치마크-v031--muse-glimmer-15-30b) · [Gemma 4 31B 벤치마크 (`v0.3.0`)](#gemma-4-31b-dense-실측-벤치마크-v030) · [Muse-Glimmer · DGX Spark 벤치마크](#muse-glimmer-15-30b-vram-배치-및-실측-벤치마크) · [멀티모달 비전](#멀티모달-비전-gemma-4-27l--muse-50l)
+**빠른 이동:** [빠른 시작](#빠른-시작) · [멀티 프로토콜 · 이기종 멀티 GPU](#멀티-프로토콜-서빙-claude-code--codex-cli--ollama--router-mode-및-이기종-멀티-gpu) · [모델 준비](#huggingface-사전-양자화-및-변환-모델) · [핵심 아키텍처](#핵심-아키텍처) · [다중 요청 벤치마크 (`v0.3.1`)](#다중-요청-연속-배칭-실측-벤치마크-v031--muse-glimmer-15-30b) · [Gemma 4 31B 벤치마크 (`v0.3.0`)](#gemma-4-31b-dense-실측-벤치마크-v030) · [Muse-Glimmer · DGX Spark 벤치마크](#muse-glimmer-15-30b-vram-배치-및-실측-벤치마크) · [멀티모달 비전](#멀티모달-비전-gemma-4-27l--muse-50l)
 
 ---
 
 ## 빠른 시작
 
-### 1. 사전 빌드 바이너리 (`v0.3.1`) 또는 소스 빌드
+### 1. 원라인 검증 설치 (`v0.4.0`), 직접 다운로드 또는 소스 빌드
+
+#### 원라인 설치 스크립트 (`sm_120a` / DGX Spark `sm_121a` 자동 판별 + `SHA256SUMS.txt` 무결성 검증)
+
+```bash
+# Linux (x86_64 RTX 50xx/PRO 6000 및 ARM64 DGX Spark GB10)
+curl -fsSL https://raw.githubusercontent.com/wjsghk7664/BlackwellXceed-Dense/main/scripts/install.sh | bash
+```
+
+```powershell
+# Windows x64 (PowerShell — %LOCALAPPDATA%\BlackwellXceed 설치 및 사용자 PATH 자동 등록)
+irm https://raw.githubusercontent.com/wjsghk7664/BlackwellXceed-Dense/main/scripts/install.ps1 | iex
+```
+
+#### 제로-마찰 다운로드 · 대화 · 서빙 (DFlash · 비전 자동 탐지 + `--ctx auto`)
+
+```bash
+# HuggingFace에서 Blackwell 사전 양자화 번들 직접 다운로드 (SHA-256 무결성 검증 포함)
+bxd pull hf:karwin7664/BX-Gemma-4-31B-Win16G-DFlash-VTQ
+bxd list
+
+# 캐시된 HF 저장소 또는 로컬 폴더만으로 대화형 터미널/멀티 프로토콜 서버 즉시 실행
+# (형제 DFlash 드래프터 + Vision mmproj 자동 탐지 및 VRAM 맞춤 --ctx auto 자동 선택!)
+bxd chat hf:karwin7664/BX-Gemma-4-31B-Win16G-DFlash-VTQ
+bxd serve hf:karwin7664/BX-Gemma-4-31B-Win16G-DFlash-VTQ --port 8080
+```
+
+#### 수동 바이너리 다운로드 (`v0.4.0`) 또는 소스 빌드
 
 #### Linux (`x86_64`, RTX 50xx / PRO 6000 `sm_120a`, CUDA 12.8+, GCC 13)
 
 ```bash
 # 방법 A: Blackwell sm_120a 사전 빌드 바이너리
-curl -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.3.1/bxd-linux-x86_64-sm120a \
+curl -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.4.0/bxd-linux-x86_64-sm120a \
   -o bxd
 chmod +x bxd
 export BXD=./bxd
@@ -57,7 +86,7 @@ export BXD=./build-cuda/bxd
 
 ```bash
 # 방법 A: Blackwell sm_121a ARM64 사전 빌드 바이너리
-curl -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.3.1/bxd-linux-aarch64-sm121a \
+curl -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.4.0/bxd-linux-aarch64-sm121a \
   -o bxd
 chmod +x bxd
 export BXD=./bxd
@@ -67,19 +96,15 @@ cmake -S . -B build-spark -DCMAKE_BUILD_TYPE=Release -DBXD_CUDA=ON -DBXD_WERROR=
 cmake --build build-spark -j
 export BXD=./build-spark/bxd
 
-# 다중 요청 연속 배칭 OpenAI 서버 (동시성 자동 최적화 + Paged Radix CoW NVFP4+FWHT KV)
-"$BXD" serve \
-  --model ./out/muse_glimmer_1_5_30b_blackwell_nvfp4.gguf \
-  --drafter ./out/muse_glimmer_1_5_30b_dflash2_nvfp4.gguf \
-  --mmproj ./out/muse_glimmer_1_5_vision_qat_mxfp8_nvfp4.gguf \
-  --parallel auto --kv-nvfp4 --ctx 65536 --port 8080
+# 다중 요청 연속 배칭 서버 (동시성 자동 최적화 + Paged Radix CoW NVFP4+FWHT KV)
+"$BXD" serve ./out --parallel auto --kv-nvfp4 --ctx 65536 --port 8080
 ```
 
 #### Windows (`x64`, RTX 50xx `sm_120a`, MSVC + CUDA 12.8+, PowerShell)
 
 ```powershell
 # 방법 A: Windows x64 Blackwell sm_120a 사전 빌드 바이너리
-curl.exe -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.3.1/bxd-win64-sm120a.exe `
+curl.exe -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.4.0/bxd-win64-sm120a.exe `
   -o bxd.exe
 
 # 방법 B: 소스 빌드
@@ -190,6 +215,33 @@ BXD_W4A4_MODE=2 "$BXD" run \
   --prompt "파이썬으로 이진 탐색을 구현해 주세요."
 ```
 
+### 4. 멀티 프로토콜 서빙 (Claude Code · Codex CLI · Ollama · Router Mode) 및 이기종 멀티 GPU
+
+단일 `bxd serve` 프로세스가 **OpenAI**, **Anthropic**, **Ollama** 프로토콜과 외부 CDN 없는 한/영 웹 UI(`http://127.0.0.1:8080/`)를 동일 포트에서 동시에 제공합니다. 소켓을 먼저 바인딩해 로딩 중에도 `/health`가 `503 {"status":"loading"}` → 준비 완료 시 `200 {"status":"ok"}`로 즉시 응답합니다.
+
+```bash
+# 1. Claude Code 무프록시 직결 (네이티브 Anthropic Messages API: /v1/messages, /v1/messages/count_tokens)
+bxd serve ./gemma4_win16g --alias gemma4-31b --port 8080
+ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_AUTH_TOKEN=bxd claude --model gemma4-31b
+
+# 2. Codex CLI & OpenAI Responses API (/v1/responses + previous_response_id 대화 상태 저장소)
+OPENAI_BASE_URL=http://127.0.0.1:8080/v1 OPENAI_API_KEY=bxd codex -m gemma4-31b
+
+# 3. Ollama 호환 클라이언트 직결 (/api/tags, /api/ps, /api/show, /api/chat, /api/generate)
+OLLAMA_HOST=http://127.0.0.1:8080
+
+# 4. Router Mode: 모델 디렉터리를 스캔하고 요청에 따라 VRAM 자동 비우기 + 온디맨드 핫스왑
+bxd serve --models-dir ./models --parallel auto --kv-nvfp4 --port 8080
+#   수동 제어: POST /v1/models/load {"model":"<id>"} | POST /v1/models/unload
+
+# 5. 이기종 멀티 GPU 비대칭 분할 (예: RTX 5090 32GB + RTX 5060 Ti 16GB)
+#    비대칭 TP=2 (대역폭·VRAM 자동 가중 GQA/FFN/Vocab 샤딩, 또는 수동 --tensor-split 75,25):
+bxd serve ./llama33_70b_nvfp4 --devices 0,1 --tensor-split auto --kv-nvfp4 --port 8080
+bxd serve ./llama33_70b_nvfp4 --devices 0,1 --tensor-split 75,25 --kv-nvfp4 --port 8080
+#    VRAM 비례 파이프라인 병렬 (2..N대 이기종 GPU 자동 레이어 분배):
+bxd serve ./llama33_70b_nvfp4 --devices 0,1 --pp --tensor-split auto --port 8080
+```
+
 ---
 
 ## HuggingFace 사전 양자화 및 변환 모델
@@ -232,7 +284,24 @@ BXD_W4A4_MODE=2 "$BXD" run \
 
 ## 핵심 아키텍처
 
-### 1. 연속 배칭 · Paged Radix CoW KV & `NVFP4+FWHT` (`v0.3.1`)
+### 1. 제로-마찰 실사용성 · 멀티 프로토콜 서빙 & 이기종 멀티 GPU (`v0.4.0`)
+
+- **내장 모델 허브 & 번들 자동 탐지**:
+  - `bxd pull` / `bxd list` / `bxd rm`으로 HuggingFace GGUF 번들을 직접 내려받고 관리합니다(argv 안전 `curl`, 프로세스 인자에 노출되지 않는 stdin `HF_TOKEN` 인증, 순수 C++20 FIPS 180-4 SHA-256 무결성 검증).
+  - 위치 인자(`bxd serve ./dir`, `bxd chat hf:org/repo`)만으로 형제 `DFlash` 드래프터·`Vision` `mmproj`를 자동 탐지(`--no-drafter` / `--no-vision`으로 비활성화)하고 VRAM 맞춤 `--ctx auto`를 기본 적용합니다. `.toml`/`.json` `--config` 파일, 표준 `BXD_*` 환경 변수, 오타 플래그 Levenshtein 제안, VRAM 부족 시 제로-VRAM suffix 드래프터 자동 폴백을 지원합니다.
+- **멀티 프로토콜 네이티브 서빙 (프록시 불필요)**:
+  - **Anthropic Messages API**: `/v1/messages`(SSE 스트리밍 `message_start`/`content_block_*`/`message_delta`/`message_stop`, `thinking` 블록, `tool_use`/`tool_result`, Base64 비전) + `/v1/messages/count_tokens` + `x-api-key` 인증으로 **Claude Code**에 바로 연결합니다.
+  - **OpenAI Responses API**: `/v1/responses` 및 `GET/DELETE /v1/responses/{id}`, 256개 LRU `previous_response_id` 상태 저장소, `reasoning: {effort}`, `function_call`/`function_call_output` 스트리밍으로 **Codex CLI**를 네이티브 지원합니다.
+  - **Ollama 호환 API**: `/api/tags`, `/api/ps`, `/api/version`, `/api/show`, `/api/chat`, `/api/generate` (NDJSON 스트리밍).
+  - **운영·Router Mode**: 조기 소켓 바인딩(`/health 503 {"status":"loading"}` → `200 {"status":"ok"}`), `/props`, `--cors-origin`, `--models-dir` 온디맨드 VRAM 비우기·핫스왑(`/v1/models/load`, `/v1/models/unload`), 동적 동시 연결 한도 `max(128, slots*2)`, `<= 1초` 즉시 안전 종료.
+- **최신 무의존 한/영 웹 UI & 한글 IME 안전 `bxd chat` 터미널 REPL**:
+  - 다크/라이트 테마, 한/영 i18n, 한글/CJK IME Enter 조합 보호, 다중 대화 사이드바(`localStorage` + `.md`/`.json` 내보내기), 마크다운·코드 복사, 접이식 Thinking 타이머, 중지/재생성/편집, 드래그 앤 드롭·`Ctrl+V` 비전 업로드, Router Mode 모델 전환기를 단일 바이너리에 내장했습니다.
+  - `bxd chat`은 Windows `ReadConsoleW` UTF-8 한글 입력, 대화 기록 손실 없는 턴 단위 `Ctrl+C` 생성 취소, 멀티라인 `\` / `"""` 입력, 롤링 컨텍스트 자동 정리, 전체 슬래시 명령(`/temp` `/top-p` `/top-k` `/min-p` `/repeat-penalty` `/max-tokens` `/thinking` `/retry` `/undo` `/save` `/load` `/image` `/context` `/stats`)을 지원합니다.
+- **이기종 멀티 GPU 비대칭 분할 (`--devices 0,1 --tensor-split auto|75,25`)**:
+  - **비대칭 TP=2**: 서로 다른 용량·대역폭 GPU 조합(예: `RTX 5090 32GB + RTX 5060 Ti 16GB`)에서 실시간 대역폭·여유 VRAM 비율(또는 사용자 지정 `--tensor-split 75,25`)에 맞춰 정수 GQA 그룹을 보존한 KV 헤드, `ffn_align` 정렬 FFN, 8-정렬 Vocab을 비대칭 샤딩해 하위 GPU의 50:50 병목을 해소합니다.
+  - **VRAM 비례 파이프라인 병렬 (`--pp`)**: 각 GPU의 여유 VRAM(또는 `--tensor-split`)에 비례해 누적 가중치 바이트 기준으로 레이어 스테이지를 자동 분할합니다.
+
+### 2. 연속 배칭 · Paged Radix CoW KV & `NVFP4+FWHT` (`v0.3.1`)
 
 - **64-토큰 Paged Copy-on-Write Radix KV 풀 (`KvPagePool`)**:
   - 다중 슬롯 간 동일한 시스템·접두사 프롬프트를 제로 카피 페이지 참조로 공유하고, 하이브리드 SWA 서브슬라이스 스냅샷·LRU 축출·원자적 사전 할당 롤백을 지원합니다.
@@ -249,7 +318,7 @@ BXD_W4A4_MODE=2 "$BXD" run \
   - 프리필 `max_batch` 승격 시 실시간 `cudaMemGetInfo` + Windows WDDM NVML 여유량을 교차 검증해 RTX 5060 Ti `Win16G`/`Win12G-DFlash`에서 **`96.0%–96.4%`** VRAM 실사용·`0` OOM·`0%` 오프로딩을 유지합니다.
   - HTTP/1.1 Keep-Alive, `/v1/embeddings`, `/tokenize`, `/detokenize`, `/slots`, `/metrics`, `n > 1`, `logprobs`, 스트림 중단 즉시 취소, 멀티 GPU TP=2 / PP, 분할 GGUF, LoRA 어댑터를 기본 제공합니다.
 
-### 2. Gemma 4 31B 풀스택 & L2-가변형 Blackwell 커널 (`v0.3.0`)
+### 3. Gemma 4 31B 풀스택 & L2-가변형 Blackwell 커널 (`v0.3.0`)
 
 - **네이티브 Gemma 4 하이브리드 어텐션 (`50L SWA1024 d=256` + `10L Global d=512 K==V`)**:
   - `d=256`/`d=512` 전용 `sm_120a` FlashPrefill 및 INT8-KV FlashDecode(`k_eq_v` 공유 `W_k` + K-전용 p-RoPE + `v_norm`).
@@ -263,7 +332,7 @@ BXD_W4A4_MODE=2 "$BXD" run \
   - `<|think|>` 추론 분리(`0%` 누수) 및 `<|call:fn{...}<call|>` / `<|response:` 멀티턴 OpenAI/MCP 툴콜링.
   - `gemma4_vision` 27레이어 비전 인코더(`F16`/`MXFP8`/`NVFP4`)와 `FULL-VRAM` / `RAM-STREAM` 자동 티어링.
 
-### 3. 순수 QAT `NVFP4` & 하드웨어 가변형 W4A4 프리필
+### 4. 순수 QAT `NVFP4` & 하드웨어 가변형 W4A4 프리필
 
 - **순수 `NVFP4` (`4.50 bpw`, `NVFP4-SP`)**:
   - 사전 양자화된 Meta QAT / NVIDIA ModelOpt `NVFP4` 가중치(`weight` + `UE4M3` 스케일 + `scale2`)를 비트 손실 없이 리패킹합니다.
@@ -277,7 +346,7 @@ BXD_W4A4_MODE=2 "$BXD" run \
   - **`BXD_W4A4_MODE=1` (기본 Zero-KLD)**: 어텐션 2-Term Residual NVFP4 + MLP 1-Term NVFP4.
   - **`BXD_W4A4_MODE=2` (All 1-Term)**: 프리필 최대 속도 (RTX 5090 기준 Muse `2K` `16,610 tok/s`, Gemma 4 `4K` `10,026 tok/s`).
 
-### 4. `DFlash` / `DFlash-2` 투기 디코딩 & 엔진 최적화
+### 5. `DFlash` / `DFlash-2` 투기 디코딩 & 엔진 최적화
 
 - **CUDA Graph SpecTree (`B=16`) & 기본 엄격 무손실 (`relax=0.0`)**:
   - 배치 불변 검증(`spec_mm=0/16`), Byte-Trie JSON 스키마 문법 강제, 자동 도메인 라우터(`--reasoning-effort auto`).
@@ -291,7 +360,7 @@ BXD_W4A4_MODE=2 "$BXD" run \
   - 4K 비전 임시 버퍼 순차 할당(`-45~96 MiB`) 및 시작 로그 `max_batch` 출력을 추가했습니다.
   - OpenAI/Playground 기본 `max_tokens`를 **`4096`**으로 상향했습니다(`BXD_DEFAULT_MAX_TOKENS`).
 
-### 5. 범용 Dense GGUF & NVIDIA DGX Spark (`GB10`, `sm_121a`) 통합 메모리 최적화
+### 6. 범용 Dense GGUF & NVIDIA DGX Spark (`GB10`, `sm_121a`) 통합 메모리 최적화
 
 - **28종 표준 GGML 양자화 포맷 전면 지원**:
   - Blackwell GPU 네이티브 커널(`k_ggml_gemv_sm120` 디코드 + cuBLAS / `k_f16_tc_sm120` 텐서 코어 프리필) 및 CPU 레퍼런스 지원.
@@ -638,7 +707,15 @@ RTX 5090, RTX 5060 Ti 16GB 및 NVIDIA DGX Spark (`GB10`, `sm_121a`)의 `Muse-Gli
 | `BXD_KV_MODE` | `int8` *(기본)* / `nvfp4_fwht` / `nvfp4` / `f16` | CLI `--kv-*` 미지정 시 기본 KV 포맷 (`nvfp4_fwht`는 `int8` 대비 KV `-44.6%` 절감) |
 | `BXD_MAX_SLOTS` | `1`–`128` / `auto` *(기본: `1` / `auto`)* | 연속 배칭 동시 슬롯 수 지정 (`--parallel`과 동일) |
 | `BXD_UNLOCK_CONCURRENCY` | `0` *(기본)* / `1` | 기본 안전 동시성 상한(`64`)을 최대 `128`까지 해제 (`--unlock-concurrency`와 동일) |
-| `BXD_DEFAULT_MAX_TOKENS` | `1`–`1048576` *(기본: `4096`)* | OpenAI `/v1/chat/completions`, `/v1/completions` 및 내장 Playground의 `max_tokens` 생략 시 기본값 |
+| `BXD_DEFAULT_MAX_TOKENS` | `1`–`1048576` *(기본: `4096`)* | OpenAI/Anthropic/Ollama API 및 내장 웹 UI의 `max_tokens` 생략 시 기본값 |
+| `BXD_CACHE_DIR` | 디렉터리 경로 | `bxd pull` 모델 캐시 경로 변경 (기본: Windows `%LOCALAPPDATA%\bxd\models`, Linux `~/.cache/bxd/models`) |
+| `BXD_CONFIG` | `.toml` / `.json` 경로 | `bxd serve` 기본 설정 파일 (우선순위: CLI 플래그 > 환경 변수 > 설정 파일) |
+| `BXD_MODEL` / `BXD_MODELS_DIR` | 경로 / 폴더 / `hf:...` | `bxd serve` 기본 모델 번들 또는 Router Mode 모델 디렉터리 |
+| `BXD_HOST` / `BXD_PORT` | 주소 / `1`–`65535` | `bxd serve` 기본 바인딩 호스트(`127.0.0.1`) 및 포트(`8080`) |
+| `BXD_API_KEY` / `BXD_CORS_ORIGIN` | 문자열 | 기본 Bearer/`x-api-key` 인증 키 및 `Access-Control-Allow-Origin` 헤더(`*`) |
+| `BXD_CTX` | `auto` / `256`–`4194304` | `bxd serve` / `bxd chat` 기본 컨텍스트 길이 (`auto`는 VRAM 내 최대 `32768` 자동 선택) |
+| `HF_TOKEN` | HuggingFace 토큰 | `bxd pull` 게이트 저장소 인증용 (argv 대신 `curl` stdin으로 안전 전달) |
+| `NO_COLOR` | 비어있지 않은 값 | `bxd chat` 터미널 REPL의 ANSI 컬러 출력 비활성화 |
 
 ---
 

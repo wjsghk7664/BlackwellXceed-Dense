@@ -51,6 +51,7 @@ struct EngineConfig {
   int max_slots = 1;            // 1..128 concurrent continuous-batching slots (variable auto-cap or user-unlocked)
   bool enable_paged_kv = false; // Dynamic 64-token Paged KV + Radix CoW Prefix Cache (auto-enabled when max_slots > 1)
   std::vector<int> devices;     // Optional multi-GPU device list (e.g. {0, 1} for TP=2 or {0, 1, ...} with pipeline_parallel)
+  std::vector<float> tensor_split;  // Optional per-GPU split weights (empty = auto proportional to GPU BW/VRAM; e.g. {75, 25})
   bool pipeline_parallel = false;
   const model::BoundLoraSet* lora = nullptr; // Optional runtime GGUF LoRA sidecar set
   bool fast_bench_init = false; // true = skip transpose re-encoding when benchmarking synthetic full-31B footprint
