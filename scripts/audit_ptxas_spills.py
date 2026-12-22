@@ -100,6 +100,7 @@ class KernelRecord:
     barriers: int = 0
     has_regs_metric: bool = False
     has_spill_metric: bool = False
+    has_unmeasured_occurrence: bool = False
 
     @property
     def total_spill_bytes(self) -> int:
@@ -167,6 +168,12 @@ def parse_ptxas_log(lines: Iterable[str]) -> List[KernelRecord]:
                 cur_entry.barriers = max(cur_entry.barriers, int(mb.group(1)))
             continue
 
+    # Enforce per-raw-entry measurement completeness BEFORE merging duplicates across TUs so an
+    # incomplete/truncated entry occurrence can never be masked by OR-merging with a complete one.
+    for rec in records:
+        if rec.is_entry and not (rec.has_regs_metric and rec.has_spill_metric):
+            rec.has_unmeasured_occurrence = True
+
     # Merge duplicates (e.g. same template instantiated across multiple TUs) keeping worst-case metrics.
     merged: Dict[Tuple[str, str], KernelRecord] = {}
     for rec in records:
@@ -175,6 +182,7 @@ def parse_ptxas_log(lines: Iterable[str]) -> List[KernelRecord]:
         if prev is None:
             merged[key] = rec
         else:
+            prev_is_entry = prev.is_entry
             prev.is_entry = prev.is_entry or rec.is_entry
             prev.regs = max(prev.regs, rec.regs)
             prev.lmem = max(prev.lmem, rec.lmem)
@@ -183,8 +191,15 @@ def parse_ptxas_log(lines: Iterable[str]) -> List[KernelRecord]:
             prev.spill_loads = max(prev.spill_loads, rec.spill_loads)
             prev.smem = max(prev.smem, rec.smem)
             prev.barriers = max(prev.barriers, rec.barriers)
-            prev.has_regs_metric = prev.has_regs_metric or rec.has_regs_metric
-            prev.has_spill_metric = prev.has_spill_metric or rec.has_spill_metric
+            prev.has_unmeasured_occurrence = (
+                prev.has_unmeasured_occurrence or rec.has_unmeasured_occurrence
+            )
+            if prev_is_entry and rec.is_entry:
+                prev.has_regs_metric = prev.has_regs_metric and rec.has_regs_metric
+                prev.has_spill_metric = prev.has_spill_metric and rec.has_spill_metric
+            elif rec.is_entry:
+                prev.has_regs_metric = rec.has_regs_metric
+                prev.has_spill_metric = rec.has_spill_metric
 
     return list(merged.values())
 
@@ -429,7 +444,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if not entry_recs:
             print("ERROR: ptxas audit parsed 0 entry kernels (missing -DVX_PTXAS_AUDIT=ON / -Xptxas=-v?)", file=sys.stderr)
             return 2
-        unmeasured = [r for r in entry_recs if not (r.has_regs_metric and r.has_spill_metric)]
+        unmeasured = [
+            r
+            for r in entry_recs
+            if r.has_unmeasured_occurrence or not (r.has_regs_metric and r.has_spill_metric)
+        ]
         if unmeasured:
             sample = ", ".join(r.demangled or r.mangled for r in unmeasured[:5])
             print(

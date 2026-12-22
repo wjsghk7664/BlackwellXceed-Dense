@@ -5309,22 +5309,23 @@ static __global__ void __launch_bounds__(128, 4) k_flash_paged_splitk_d128_s1(
     for (int j = warp; j < M; j += kWarps) {
       const int pos_j = d_positions ? d_positions[j] : (prefix_len + j);
       if (pos_j < prefix_len) continue;  // Already covered by history loop `[0, prefix_len)`.
-      int phys_j = pos_j;
+      // Tree mode (`d_tree_mask != nullptr`) stores sibling nodes at distinct sequential KV addresses
+      // `prefix_len + j` even when siblings share the same RoPE position `pos_j` (P1-5).
+      const int store_tok_j = (d_tree_mask != nullptr) ? (prefix_len + j) : pos_j;
+      const int log_p = store_tok_j / eff_ps;
+      // Uniform DCP logical-page ownership across history, block_table, and explicit `d_cur_kv_slots` (P1-3).
+      if (dcp_world > 1 && (log_p % dcp_world) != dcp_rank) continue;
+
+      int phys_j = store_tok_j;
       if (d_cur_kv_slots != nullptr) {
-        if (dcp_world > 1 && dcp_rank != 0) continue;
         phys_j = d_cur_kv_slots[j];
         if (phys_j < 0) continue;
       } else if (d_block_table != nullptr) {
-        const int log_p = pos_j / eff_ps;
-        if (dcp_world > 1 && (log_p % dcp_world) != dcp_rank) continue;
         const int pb = d_block_table[log_p];
         if (pb < 0) continue;
-        phys_j = pb * eff_ps + (pos_j - log_p * eff_ps);
-      } else {
-        if (dcp_world > 1 && dcp_rank != 0) continue;
-        if (is_sliding && kv_ring_cap > 0) {
-          phys_j = pow2_ring ? (pos_j & (kv_ring_cap - 1)) : (pos_j % kv_ring_cap);
-        }
+        phys_j = pb * eff_ps + (store_tok_j - log_p * eff_ps);
+      } else if (is_sliding && kv_ring_cap > 0) {
+        phys_j = pow2_ring ? (store_tok_j & (kv_ring_cap - 1)) : (store_tok_j % kv_ring_cap);
       }
 
       const size_t elem_off = (static_cast<size_t>(phys_j) * n_head_kv + hkv) * 128;

@@ -32,7 +32,8 @@ struct BatchSlotRequest {
 
 struct BatchStepCohortPlan {
   int block_b = 16;                 // Uniform draft block size B = K + 1 for this micro-cohort
-  int graph_bucket_r = 16;          // Selected VRAM-aware CUDA graph row bucket >= sum(rows)
+  int graph_bucket_r = 16;          // Selected VRAM-aware CUDA graph row bucket >= sum(rows) (0 = eager fallback)
+  bool use_cuda_graph = true;       // False when total rows exceed largest registered graph bucket
   std::vector<int> slot_ids;        // Active slot IDs in this cohort
   std::vector<int> verify_sizes;    // Per-slot verify window length in [1, block_b]
 };
@@ -56,6 +57,7 @@ struct BatchSchedulerStats {
   int queued_requests = 0;
   uint64_t admitted_total = 0;
   uint64_t completed_total = 0;
+  uint64_t rejected_total = 0;
   uint64_t prefix_reused_tokens = 0;
   uint64_t cohort_dispatches = 0;
   uint64_t split_cohort_steps = 0;
@@ -114,6 +116,7 @@ class ContinuousBatchSchedulerCore {
   uint64_t next_req_id_ = 1;
   uint64_t admitted_total_ = 0;
   uint64_t completed_total_ = 0;
+  uint64_t rejected_total_ = 0;
   uint64_t prefix_reused_tokens_ = 0;
   uint64_t cohort_dispatches_ = 0;
   uint64_t split_cohort_steps_ = 0;

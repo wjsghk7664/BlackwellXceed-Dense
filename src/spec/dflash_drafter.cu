@@ -2281,6 +2281,9 @@ void DFlashDrafter::reset_kv() {
 
 void DFlashDrafter::truncate_kv(int new_len) {
   impl_->committed_len = std::clamp(new_len, 0, impl_->committed_len);
+  if (impl_->min_valid_pos > impl_->committed_len) {
+    impl_->min_valid_pos = impl_->committed_len;
+  }
 }
 
 bool DFlashDrafter::all_layers_swa() const {
@@ -2300,10 +2303,14 @@ int DFlashDrafter::swa_tail_keep_tokens() const {
   return std::max(cap, impl_->spec.sliding_window);
 }
 
-bool DFlashDrafter::can_reuse_kv_prefix(int prefix_len) const {
+bool DFlashDrafter::can_reuse_kv_prefix(int prefix_len, int first_draft_pos) const {
   if (prefix_len <= 0 || prefix_len > impl_->committed_len || prefix_len >= impl_->max_context) {
     return false;
   }
+  const int spec_margin = dflash2::kv_max_proposal_margin(
+      impl_->spec.block_size, /*supports_chain2=*/true, engine::kMaxSpecWindow);
+  const int check_pos = (first_draft_pos > prefix_len) ? first_draft_pos : prefix_len;
+  const int eff_min_valid_pos = std::min(impl_->min_valid_pos, prefix_len);
   for (int l = 0; l < impl_->spec.n_layer; ++l) {
     const auto& lg = impl_->layers[static_cast<size_t>(l)];
     if (!lg.is_sliding) {
@@ -2311,12 +2318,12 @@ bool DFlashDrafter::can_reuse_kv_prefix(int prefix_len) const {
       continue;
     }
     const int eff_w = dflash2::kv_effective_sliding_window(
-        impl_->spec.sliding_window, lg.swa_ring_cap, impl_->max_context + engine::kMaxSpecWindow);
-    const int oldest_needed = std::max(0, prefix_len - (eff_w - 1));
-    if (impl_->min_valid_pos > oldest_needed) return false;
+        impl_->spec.sliding_window, lg.swa_ring_cap, impl_->max_context + engine::kMaxSpecWindow, spec_margin);
+    const int oldest_needed = std::max(0, check_pos - (eff_w - 1));
+    if (eff_min_valid_pos > oldest_needed) return false;
     const int mw = std::max(impl_->max_committed_since_reset, impl_->max_written_end_since_reset);
     if (!dflash2::kv_ring_covers_bounds(prefix_len, mw,
-                                        eff_w, lg.swa_ring_cap, lg.swa_ring_cap - 1)) {
+                                        eff_w, lg.swa_ring_cap, lg.swa_ring_cap - 1, first_draft_pos)) {
       return false;
     }
   }
@@ -2396,8 +2403,12 @@ void DFlashDrafter::propose_block(int32_t root_token,
   AXD_DF_CK(cudaSetDevice(impl_->device));
 
   const auto& s = impl_->spec;
+  const int spec_margin = dflash2::kv_max_proposal_margin(
+      s.block_size, /*supports_chain2=*/true, engine::kMaxSpecWindow);
+  if (q_len > spec_margin) {
+    vx::fail("DFlashDrafter: propose_block q_len {} exceeds max_proposal_margin {}", q_len, spec_margin);
+  }
   const int start = impl_->committed_len;
-  impl_->max_written_end_since_reset = std::max(impl_->max_written_end_since_reset, start + q_len);
   int swa_ring = -1;
   for (int l = 0; l < s.n_layer; ++l) {
     const auto& lg = impl_->layers[static_cast<size_t>(l)];
@@ -2415,6 +2426,7 @@ void DFlashDrafter::propose_block(int32_t root_token,
                l, start, q_len, lg.kv_cap_tokens);
     }
   }
+  impl_->max_written_end_since_reset = std::max(impl_->max_written_end_since_reset, start + q_len);
   if (swa_ring < 0) swa_ring = std::max(s.sliding_window, 512);
 
   // 1) Stage root token embedding (zero-copy GPU gather when shared NVFP4 table is mapped!) & dynamic step metadata:
@@ -2542,7 +2554,7 @@ void DFlashDrafter::propose_block(int32_t root_token,
       const int eff_swa_win = lg.is_sliding
                                   ? dflash2::kv_effective_sliding_window(
                                         s.sliding_window, lg.swa_ring_cap, impl_->max_context + engine::kMaxSpecWindow,
-                                        std::max(dflash2::kKvRingSpecMargin, q_len))
+                                        spec_margin)
                                   : 0;
 
       impl_->df_pt0();
@@ -2930,8 +2942,10 @@ void DFlashDrafter::propose_chained_continuation(int32_t root_token,
   AXD_DF_CK(cudaSetDevice(impl_->device));
 
   const auto& s = impl_->spec;
+  const int spec_margin = dflash2::kv_max_proposal_margin(
+      s.block_size, /*supports_chain2=*/true, engine::kMaxSpecWindow);
+  if (q_len > spec_margin) return;
   const int start = impl_->committed_len;
-  impl_->max_written_end_since_reset = std::max(impl_->max_written_end_since_reset, start + q_len);
   int swa_ring = -1;
   for (int l = 0; l < s.n_layer; ++l) {
     const auto& lg = impl_->layers[static_cast<size_t>(l)];
@@ -2942,6 +2956,7 @@ void DFlashDrafter::propose_chained_continuation(int32_t root_token,
       return;
     }
   }
+  impl_->max_written_end_since_reset = std::max(impl_->max_written_end_since_reset, start + q_len);
   if (swa_ring < 0) swa_ring = std::max(s.sliding_window, 512);
 
   const auto shared_embd = impl_->target.shared_token_embedding();
@@ -3075,7 +3090,7 @@ void DFlashDrafter::propose_chained_continuation(int32_t root_token,
       const int eff_swa_win = lg.is_sliding
                                   ? dflash2::kv_effective_sliding_window(
                                         s.sliding_window, lg.swa_ring_cap, impl_->max_context + engine::kMaxSpecWindow,
-                                        std::max(dflash2::kKvRingSpecMargin, q_len))
+                                        spec_margin)
                                   : 0;
       impl_->df_pt0();
       const int prep_items = q_len * (s.n_head + s.n_head_kv);
@@ -3378,7 +3393,8 @@ int DFlashDrafter::effective_sliding_window() const {
   const int cap = kv_ring_cap();
   if (cap <= 0) return 0;
   return dflash2::kv_effective_sliding_window(
-      impl_->spec.sliding_window, cap, impl_->max_context + engine::kMaxSpecWindow);
+      impl_->spec.sliding_window, cap, impl_->max_context + engine::kMaxSpecWindow,
+      dflash2::kv_max_proposal_margin(impl_->spec.block_size, /*supports_chain2=*/true, engine::kMaxSpecWindow));
 }
 
 void DFlashDrafter::warmup_eager_draft_graphs(int32_t dummy_root_token) {

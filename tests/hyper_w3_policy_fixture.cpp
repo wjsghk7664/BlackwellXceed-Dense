@@ -78,6 +78,10 @@ void test_topology_and_collectives() {
     CHECK(p.use_low_precision_wire && p.row_ctas > 1, "2x NVLink half-width multi-CTA");
     const auto pe = plan_dense_collective(t, 1, 4096, true, false, false);
     CHECK(pe.path == CollectivePath::NvLinkLl16MultiCta && !pe.use_low_precision_wire, "exact_fp32 disables low-prec wire");
+    const auto pu192 = plan_dense_collective(t, 1, 192, false, false, false);
+    const auto pu4544 = plan_dense_collective(t, 1, 4544, false, false, false);
+    CHECK(!pu192.use_fused_norm_rot && !pu4544.use_fused_norm_rot,
+          "R2 P1-6/7: NVLink non-128-aligned D=192/4544 disables 128-block fused kernel -> elem fallback");
   }
 
   {
@@ -268,6 +272,37 @@ void test_adaptive_dflash_and_ring_kv() {
     }
     CHECK(covered == static_cast<int>(sids.size()) && chunks.size() >= 2 && collision_free,
           "P1-3: small SWA ring batch ingest chunks are strictly collision-free");
+
+    // R2: non-contiguous physical ring collision when min_swa_ring_cap >= ingest_cap (pos 0 and pos 2048).
+    const std::vector<int32_t> nc_sids = {0, 0};
+    const std::vector<int32_t> nc_poss = {0, 2048};
+    const auto nc_chunks = plan_safe_batch_ingest_chunks(nc_sids, nc_poss, /*ingest_cap=*/256, /*min_swa_ring_cap=*/2048);
+    CHECK(nc_chunks.size() == 2 && nc_chunks[0].first == 0 && nc_chunks[0].second == 1 &&
+          nc_chunks[1].first == 1 && nc_chunks[1].second == 2,
+          "R2: non-contiguous pos 0 vs 2048 splits into 2 chunks even when ring_cap >= ingest_cap");
+  }
+
+  // R2 1A: Unified max proposal margin prevents 24-row propose -> 1-row commit -> 16-row propose SWA overlap!
+  {
+    const int margin_chain2 = kv_max_proposal_margin(/*block_size=*/16, /*supports_chain2=*/true, /*max_spec_window=*/32);
+    CHECK(margin_chain2 == 32, "1A: chain2 margin reserves 32 rows");
+    const int margin_b24 = kv_max_proposal_margin(/*block_size=*/24, /*supports_chain2=*/false, /*max_spec_window=*/16);
+    CHECK(margin_b24 == 24, "1A: block_size=24 reserves 24 rows");
+    const int eff_w = kv_effective_sliding_window(2048, 2048, 8192, margin_chain2);
+    CHECK(eff_w == 2016, "1A: eff_sliding_window = 2016 for chain2 margin 32");
+    const int min_valid_after_24 = 4120 - 2048;
+    const int hist_lo_at_4097 = 4097 - (eff_w - 1);
+    CHECK(hist_lo_at_4097 >= min_valid_after_24, "1A: 24->1->16 sequence never reads uncommitted speculative KV");
+  }
+
+  // R2 1B (axd P0-1) & 1C (vxd P0-1): first_draft_pos-aware prefix reuse boundary checks.
+  {
+    CHECK(!kv_ring_covers_bounds(/*prefix_len=*/2048, /*written_end=*/2072, 2032, 2048, 2047),
+          "1B: prefix_len=2048 alone requires floor 17 < 24 -> rejected");
+    CHECK(kv_ring_covers_bounds(/*prefix_len=*/2048, /*written_end=*/2072, 2032, 2048, 2047, /*first_draft_pos=*/2056),
+          "1B: suffix prefill first_draft_pos=2056 requires floor 25 >= 24 -> valid reuse succeeds");
+    CHECK(!kv_ring_covers_bounds(/*prefix_len=*/4032, /*written_end=*/4096, 2032, 2048, 2047, /*first_draft_pos=*/4033),
+          "1C: multi-slot donor written_end=4096 rejects overwritten prefix 4032");
   }
 
   CHECK(!resolve_adaptive_draft_k_enabled(true, true, false, false, false), "off on batch invariance");
@@ -376,6 +411,32 @@ void test_ple_host_worker() {
   const auto rerr = worker.wait_slot(0);
   CHECK(rerr.ran && rerr.err != nullptr, "PLE out-of-range id reports exception");
 
+  // R2 P1-14: Generation-isolated completion map prevents subsequent submit() on same parity slot
+  // from overwriting unconsumed error/result from an earlier generation.
+  {
+    HostRamPleWorker::Job ja;
+    ja.ids = {999};
+    ja.dsts = {dst1.data()};
+    ja.ple_tab = table.data();
+    ja.ple_table_rows = kVocab;
+    ja.ple_row_bytes = kRowBytes;
+    const uint64_t gen_a = worker.submit(0, std::move(ja));
+
+    HostRamPleWorker::Job jb;
+    jb.ids = {3};
+    jb.dsts = {dst1.data()};
+    jb.ple_tab = table.data();
+    jb.ple_table_rows = kVocab;
+    jb.ple_row_bytes = kRowBytes;
+    const uint64_t gen_b = worker.submit(0, std::move(jb));
+    CHECK(gen_b > gen_a, "P1-14: monotonic generation on same parity slot");
+
+    const auto res_a = worker.wait_generation(0, gen_a);
+    const auto res_b = worker.wait_generation(0, gen_b);
+    CHECK(res_a.ran && res_a.err != nullptr, "P1-14: Job A exception preserved despite queued Job B on same slot");
+    CHECK(res_b.ran && res_b.err == nullptr, "P1-14: Job B completes cleanly after Job A");
+  }
+
   worker.stop();
   CHECK(!worker.active(), "PLE worker stopped cleanly");
 }
@@ -482,24 +543,77 @@ void test_paged_kv_diff_cow_collapse() {
     CHECK(threw_chain, "P1-5: broken parent-hash chain throws");
   }
 
-  // P1-6: Self-reattach on unsealed page acquires ref BEFORE release -> never leaks onto free list!
+  // P1-6 + R2 3A: Unsealed FULL 16-token page attach MUST throw even with prefix_tokens;
+  // self-reattach on final partial unsealed page (10 tok) acquires ref BEFORE release -> never leaks onto free list!
   {
     PagedKvPool self_pool;
-    self_pool.init(/*num_slots=*/2, /*max_context=*/32, /*total_blocks=*/4);
+    self_pool.init(/*num_slots=*/3, /*max_context=*/64, /*total_blocks=*/6);
     self_pool.prepare_write_range(0, 0, 16, cows);
     const auto p0 = self_pool.get_slot_pages(0);
-    std::vector<int32_t> unsealed_toks(16, 77);
-    bool threw_unsealed = false;
+    std::vector<int32_t> unsealed_full(16, 77);
+    std::vector<int32_t> unsealed_partial(10, 77);
+    bool threw_unsealed_empty = false;
     try {
       self_pool.attach_shared_prefix_pages(0, p0);
     } catch (const std::runtime_error&) {
-      threw_unsealed = true;
+      threw_unsealed_empty = true;
     }
-    CHECK(threw_unsealed, "P1-5: unsealed page without prefix_tokens rejected");
-    self_pool.attach_shared_prefix_pages(0, p0, unsealed_toks);
-    CHECK(self_pool.page_refcount(p0[0]) == 1, "P1-6: self-reattached page refcount == 1");
+    CHECK(threw_unsealed_empty, "P1-5: unsealed page without prefix_tokens rejected");
+    bool threw_unsealed_full = false;
+    try {
+      self_pool.attach_shared_prefix_pages(0, p0, unsealed_full);
+    } catch (const std::runtime_error&) {
+      threw_unsealed_full = true;
+    }
+    CHECK(threw_unsealed_full, "R2 3A: unsealed FULL 16-token page rejected even with prefix_tokens");
+    self_pool.attach_shared_prefix_pages(0, p0, unsealed_partial);
+    CHECK(self_pool.page_refcount(p0[0]) == 1, "P1-6: self-reattached partial page refcount == 1");
     self_pool.prepare_write_range(1, 0, 16, cows);
     CHECK(self_pool.get_slot_pages(1)[0] != p0[0], "P1-6: slot 1 NEVER receives slot 0's live physical page");
+  }
+
+  // R2 3B (bxd P0-4): advance_seq_len_unhashed() MUST NEVER zero-fill or register `[0 x 16]` in prefix cache!
+  {
+    PagedKvPool unhash_pool;
+    unhash_pool.init(/*num_slots=*/2, /*max_context=*/64, /*total_blocks=*/8);
+    std::vector<std::pair<int32_t, int32_t>> ucows;
+    unhash_pool.prepare_write_range(0, 0, 16, ucows);
+    unhash_pool.advance_seq_len_unhashed(0, 16);
+    unhash_pool.prepare_write_range(0, 16, 16, ucows);
+    const std::vector<int32_t> tail16(16, 42);
+    unhash_pool.commit_tokens(0, 16, tail16);
+    std::vector<int32_t> zeros(16, 0);
+    std::vector<int32_t> matched;
+    CHECK(unhash_pool.match_shared_prefix(zeros, {}, matched) == 0,
+          "R2 3B: unhashed page NEVER registered as `[0 x 16]` in prefix cache");
+    CHECK(unhash_pool.match_shared_prefix(tail16, {}, matched) == 0,
+          "R2 3B: page after unhashed boundary NEVER registered with broken parent hash");
+  }
+
+  // R2 3C (vxd P1-5, bxd P1-13): Multimodal mm_tag preserved on PhysBlock across attach -> truncate -> COW -> commit!
+  {
+    PagedKvPool mm_pool;
+    mm_pool.init(/*num_slots=*/3, /*max_context=*/64, /*total_blocks=*/8);
+    std::vector<std::pair<int32_t, int32_t>> mcows;
+    std::vector<int32_t> img_toks(16);
+    std::iota(img_toks.begin(), img_toks.end(), 300);
+    const uint64_t kImgTag = 0xCAFEBABE12345678ULL;
+    const std::vector<uint64_t> tags = {kImgTag};
+    mm_pool.prepare_write_range(0, 0, 16, mcows);
+    mm_pool.commit_tokens(0, 0, img_toks, tags);
+    const auto p_img = mm_pool.get_slot_pages(0);
+    mm_pool.attach_shared_prefix_pages(1, p_img);
+    mm_pool.truncate_slot(1, 15);
+    mm_pool.prepare_write_range(1, 15, 1, mcows);
+    const std::vector<int32_t> last_tok = {img_toks[15]};
+    mm_pool.commit_tokens(1, 15, last_tok);
+    std::vector<int32_t> img_query(img_toks);
+    img_query.push_back(999);  // match_shared_prefix always leaves >= 1 token unmatched
+    std::vector<int32_t> matched_text, matched_img;
+    CHECK(mm_pool.match_shared_prefix(img_query, {}, matched_text) == 0,
+          "R2 3C: text-only query (mm_tag=0) NEVER aliases image-tagged COW page");
+    CHECK(mm_pool.match_shared_prefix(img_query, tags, matched_img) == 16,
+          "R2 3C: image-tagged query matches preserved mm_tag page cleanly");
   }
 
   PagedKvPool tiny;
@@ -706,6 +820,138 @@ void test_batch_cohorts_and_scheduler_core() {
   sched.release_slot(1);
   CHECK(sched.stats().active_slots == 0 && sched.kv_pool().unique_live_page_count() == 0,
         "scheduler releases all slots & KV pages cleanly");
+
+  // R2 4A (vxd P1-2, bxd P1-9): Deduct zero-ref cached prefix pages before admission -> no OOM/slot leak!
+  {
+    BatchSchedulerConfig c4a{};
+    c4a.max_slots = 2;
+    c4a.max_context = 32;
+    c4a.total_phys_blocks = 2;
+    ContinuousBatchSchedulerCore s4a(c4a);
+    std::vector<int32_t> cached16(16);
+    std::iota(cached16.begin(), cached16.end(), 1);
+    std::vector<int32_t> other16(16);
+    std::iota(other16.begin(), other16.end(), 100);
+    BatchSlotRequest seed{};
+    seed.prompt_tokens = cached16;
+    seed.max_new_tokens = 1;
+    (void)s4a.enqueue(seed);
+    CHECK(s4a.admit_pending() == 1, "4A: seed request admitted");
+    s4a.release_slot(0);
+
+    BatchSlotRequest active_r{};
+    active_r.prompt_tokens = other16;
+    active_r.max_new_tokens = 1;
+    (void)s4a.enqueue(active_r);
+    CHECK(s4a.admit_pending() == 1, "4A: active slot consumes 1 of 2 blocks");
+
+    BatchSlotRequest need_cache_plus_1{};
+    need_cache_plus_1.prompt_tokens = cached16;
+    need_cache_plus_1.prompt_tokens.push_back(999);
+    need_cache_plus_1.max_new_tokens = 1;
+    (void)s4a.enqueue(need_cache_plus_1);
+    CHECK(s4a.admit_pending() == 0 && s4a.stats().queued_requests == 1 && s4a.stats().active_slots == 1,
+          "4A: deferred cleanly without popping queue or leaking slot when cached page reduces free pool");
+    s4a.release_slot(0);
+    CHECK(s4a.admit_pending() == 1 && s4a.stats().queued_requests == 0,
+          "4A: admitted cleanly once active slot releases");
+  }
+
+  // R2 4B (vxd P1-2, bxd P1-10): Decode write reserve prevents 2x 16-tok (and 2x 15-tok) admission deadlock!
+  for (int plen : {16, 15}) {
+    BatchSchedulerConfig c4b{};
+    c4b.max_slots = 2;
+    c4b.max_context = 32;
+    c4b.total_phys_blocks = 2;
+    ContinuousBatchSchedulerCore s4b(c4b);
+    BatchSlotRequest ra{}, rb{};
+    ra.prompt_tokens.resize(static_cast<size_t>(plen));
+    rb.prompt_tokens.resize(static_cast<size_t>(plen));
+    std::iota(ra.prompt_tokens.begin(), ra.prompt_tokens.end(), 10);
+    std::iota(rb.prompt_tokens.begin(), rb.prompt_tokens.end(), 500);
+    ra.max_new_tokens = 2;
+    rb.max_new_tokens = 2;
+    (void)s4b.enqueue(ra);
+    (void)s4b.enqueue(rb);
+    CHECK(s4b.admit_pending() == 1 && s4b.stats().queued_requests == 1,
+          "4B: admits 1 request at a time on 2-block pool so decode never deadlocks");
+    const auto p0 = s4b.plan_decode_cohorts();
+    CHECK(p0.size() == 1 && p0[0].slot_ids.size() == 1, "4B: active slot plans decode");
+    s4b.commit_slot_step(p0[0].slot_ids[0], std::vector<int32_t>{7, 8}, 2, false, false);
+    CHECK(s4b.stats().completed_total == 1 && s4b.stats().active_slots == 0, "4B: first request completes with 0 OOM");
+    CHECK(s4b.admit_pending() == 1, "4B: second request admitted after first finishes");
+    const auto p1 = s4b.plan_decode_cohorts();
+    s4b.commit_slot_step(p1[0].slot_ids[0], std::vector<int32_t>{9, 10}, 2, false, false);
+    CHECK(s4b.stats().completed_total == 2 && s4b.kv_pool().unique_live_page_count() == 0,
+          "4B: second request completes with 0 OOM and 0 leaked pages");
+  }
+
+  // R2 4C (vxd P1-3, bxd P1-11): Over-context request rejected without HOL blocking; full-context slot retires!
+  {
+    BatchSchedulerConfig c4c{};
+    c4c.max_slots = 2;
+    c4c.max_context = 32;
+    c4c.total_phys_blocks = 2;
+    ContinuousBatchSchedulerCore s4c(c4c);
+    BatchSlotRequest too_long{};
+    too_long.prompt_tokens.assign(33, 5);
+    too_long.max_new_tokens = 4;
+    CHECK(s4c.enqueue(too_long) == 0 && s4c.stats().rejected_total == 1 && s4c.stats().queued_requests == 0,
+          "4C: 33-tok > max_context=32 rejected on enqueue without blocking queue");
+    BatchSlotRequest exact32{};
+    exact32.prompt_tokens.assign(32, 6);
+    exact32.max_new_tokens = 4;
+    CHECK(s4c.enqueue(exact32) != 0 && s4c.admit_pending() == 1, "4C: exact 32-tok prompt admitted");
+    const auto plans = s4c.plan_decode_cohorts();
+    CHECK(plans.empty() && s4c.stats().active_slots == 0 && s4c.stats().completed_total == 1,
+          "4C: slot with 0 remaining context retires cleanly instead of planning 1 out-of-bounds row");
+  }
+
+  // R2 4D (vxd P1-4, bxd P1-12): Cohort splitting respects max_graph_rows & graph_buckets().back()!
+  {
+    BatchSchedulerConfig c4d{};
+    c4d.max_slots = 4;
+    c4d.max_context = 256;
+    c4d.total_phys_blocks = 32;
+    c4d.max_graph_rows = 32;
+    c4d.free_vram_bytes = 8ull << 30;
+    c4d.adaptive_k.enabled = false;
+    ContinuousBatchSchedulerCore s4d(c4d);
+    for (int i = 0; i < 3; ++i) {
+      BatchSlotRequest r{};
+      r.prompt_tokens.assign(16, 10 + i);
+      r.max_new_tokens = 64;
+      r.window_size = 16;
+      (void)s4d.enqueue(r);
+    }
+    CHECK(s4d.admit_pending() == 3, "4D: admitted 3 slots");
+    const auto plans32 = s4d.plan_decode_cohorts();
+    CHECK(plans32.size() == 2 && plans32[0].use_cuda_graph && plans32[1].use_cuda_graph &&
+          plans32[0].graph_bucket_r == 32 && plans32[1].graph_bucket_r == 16,
+          "4D: max_graph_rows=32 splits 3x16 into 32+16 registered buckets");
+    CHECK(s4d.select_graph_bucket(33) == 0, "4D: select_graph_bucket returns 0 (eager) past max bucket");
+
+    BatchSchedulerConfig c128{};
+    c128.max_slots = 10;
+    c128.max_context = 256;
+    c128.total_phys_blocks = 64;
+    c128.max_graph_rows = 128;
+    c128.free_vram_bytes = 8ull << 30;
+    c128.adaptive_k.enabled = false;
+    ContinuousBatchSchedulerCore s128(c128);
+    for (int i = 0; i < 9; ++i) {
+      BatchSlotRequest r{};
+      r.prompt_tokens.assign(16, 200 + i);
+      r.max_new_tokens = 64;
+      r.window_size = 16;
+      (void)s128.enqueue(r);
+    }
+    CHECK(s128.admit_pending() == 9, "4D: admitted 9 slots");
+    const auto plans128 = s128.plan_decode_cohorts();
+    CHECK(plans128.size() == 2 && plans128[0].use_cuda_graph && plans128[1].use_cuda_graph &&
+          plans128[0].graph_bucket_r == 128 && plans128[1].graph_bucket_r == 16,
+          "4D: max_graph_rows=128 splits 9x16 into 128+16 registered buckets (never unregistered 144)");
+  }
 }
 
 void test_r1_numerical_invariants() {
@@ -812,6 +1058,74 @@ void test_r1_numerical_invariants() {
     const double g_lse_bug = static_cast<double>(hi) + std::log(sum_f32_trunc);
     const double mass_bug = 64.0 * std::exp(static_cast<double>(hi) - g_lse_bug);
     CHECK(mass_bug >= thr_099, "P1-12: confirms FP32 truncation boundary inversion is eliminated");
+  }
+
+  // R2 5A (axd P1-3): DCP explicit current-slot modulo ownership (`world=2, page_size=16, prefix=16, M=1`).
+  {
+    constexpr int kWorld = 2;
+    constexpr int kPs = 16;
+    constexpr int kPrefix = 16;
+    std::vector<axd::multi::DcpShardHead> shards(kWorld);
+    for (int r = 0; r < kWorld; ++r) {
+      double m = -1e300, l = 0.0, o = 0.0;
+      for (int t = 0; t < kPrefix; ++t) {
+        if (!axd::multi::dcp_rank_owns_logical_page(t / kPs, r, kWorld)) continue;
+        const double mn = std::max(m, 0.0);
+        const double a = std::exp(m - mn), b = std::exp(0.0 - mn);
+        l = l * a + b;
+        o = o * a + b * 0.0;
+        m = mn;
+      }
+      const int cur_log_p = kPrefix / kPs;
+      if (axd::multi::dcp_rank_owns_logical_page(cur_log_p, r, kWorld)) {
+        const double mn = std::max(m, 0.0);
+        const double a = std::exp(m - mn), b = std::exp(0.0 - mn);
+        l = l * a + b;
+        o = o * a + b * 17.0;
+        m = mn;
+      }
+      shards[static_cast<size_t>(r)].m = static_cast<float>(m);
+      shards[static_cast<size_t>(r)].l = static_cast<float>(l);
+      shards[static_cast<size_t>(r)].o = {static_cast<float>(l > 0.0 ? (o / l) : 0.0)};
+    }
+    const auto merged = axd::multi::dcp_merge_shards_ref(shards, 1, true);
+    CHECK(std::abs(merged[0] - 1.0f) < 1e-5f, "R2 5A: DCP explicit current slot on logical page 1 yields exact 1.0");
+  }
+
+  // R2 5B (bxd P1-5): Tree sibling storage address `prefix_len + j` prevents sibling pos_j collision!
+  {
+    const int prefix_len = 0;
+    const int positions[3] = {0, 1, 1};
+    const uint32_t masks[3] = {1u, 3u, 5u};
+    const float v_storage[3] = {0.0f, 2.0f, 4.0f};
+    auto eval_tree_row = [&](int row, bool use_physical_j) -> float {
+      float sum = 0.0f;
+      int cnt = 0;
+      for (int j = 0; j < 3; ++j) {
+        if (((masks[row] >> j) & 1u) == 0u) continue;
+        const int store_idx = use_physical_j ? (prefix_len + j) : positions[j];
+        sum += v_storage[store_idx];
+        ++cnt;
+      }
+      return sum / static_cast<float>(cnt);
+    };
+    CHECK(std::abs(eval_tree_row(2, true) - 2.0f) < 1e-6f && std::abs(eval_tree_row(2, false) - 1.0f) < 1e-6f,
+          "R2 5B: Tree sibling KV address `prefix_len + j` yields 2.0 (eliminating pos_j collision 1.0)");
+  }
+
+  // R2 6A (bxd P0-2): TP2 vec_add_f32 float4 rank-symmetric order `r + (a + b)` matches across ranks.
+  {
+    const float r = 1.0f;
+    const float a0 = -1.0f, b0 = std::ldexp(1.0f, -25);
+    const float rank0 = r + (a0 + b0);
+    const float rank1 = r + (b0 + a0);
+    const float buggy0 = (r + a0) + b0;
+    const float buggy1 = (r + b0) + a0;
+    uint32_t bits0 = 0u, bits1 = 0u;
+    std::memcpy(&bits0, &rank0, sizeof(float));
+    std::memcpy(&bits1, &rank1, sizeof(float));
+    CHECK(bits0 == bits1 && rank0 == 0.0f && buggy0 != buggy1,
+          "R2 6A: symmetric `r + (a + b)` bit-identical on both TP2 ranks (eliminating `(r+a)+b` divergence)");
   }
 }
 

@@ -1390,7 +1390,7 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
       cand_reuse < static_cast<int>(prompt.size()) &&
       target.can_reuse_kv_prefix(cand_reuse) &&
       (!companion_drafter || companion_drafter->can_reuse_kv_prefix(cand_reuse)) &&
-      (!dflash_drafter || dflash_drafter->can_reuse_kv_prefix(cand_reuse))) {
+      (!dflash_drafter || dflash_drafter->can_reuse_kv_prefix(cand_reuse, static_cast<int>(prompt.size())))) {
     reuse_n = cand_reuse;
     target.truncate_kv(reuse_n);
     if (companion_drafter) companion_drafter->truncate_kv(reuse_n);

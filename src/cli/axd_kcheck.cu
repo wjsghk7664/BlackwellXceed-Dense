@@ -2343,6 +2343,19 @@ int run_gpu_kcheck(int device) {
       stream, topo, true, true, nullptr, nullptr, 1, 128, peers, 0, nullptr, 0,
       nullptr, nullptr, 0, nullptr, nullptr, 1e-6f, nullptr, true, nullptr, 1e-6f, false,
       nullptr, nullptr, nullptr, nullptr, false);
+  // Non-128-aligned NVLink fallback (exercises k_tp_ll16_elem_allreduce for world in {2,3,4})
+  for (int w = 2; w <= 4; ++w) {
+    topo.world = w;
+    axd::kern::tp2::launch_tp_collective_fused(
+        stream, topo, false, false, nullptr, nullptr, 1, 192, peers, 0, nullptr, 0,
+        nullptr, nullptr, 0, nullptr, nullptr, 1e-6f, nullptr, false, nullptr, 1e-6f, false,
+        nullptr, nullptr, nullptr, nullptr, false);
+    axd::kern::tp2::launch_tp_collective_fused(
+        stream, topo, true, false, nullptr, nullptr, 1, 192, peers, 0, nullptr, 0,
+        nullptr, nullptr, 0, nullptr, nullptr, 1e-6f, nullptr, false, nullptr, 1e-6f, false,
+        nullptr, nullptr, nullptr, nullptr, false);
+  }
+  topo.world = 4;
   topo.link_kind = axd::multi::CommLinkKind::PcieP2P;
   axd::kern::tp2::launch_tp_collective_fused(
       stream, topo, false, false, nullptr, nullptr, 1, 128, peers, 0, nullptr, 0,

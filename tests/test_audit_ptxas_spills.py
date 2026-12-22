@@ -181,6 +181,55 @@ def main() -> int:
         r11 = run_audit(script, str(partial_log), "--require-kernels")
         assert r11.returncode == 2, f"expected rc=2 on missing spill metrics, got {r11.returncode}"
 
+        # 9. Entry kernel missing `Used N registers` line (even if stack/spill line exists) must FAIL (exit 2).
+        missing_regs_log = tmp / "missing_regs.log"
+        missing_regs_log.write_text(
+            "ptxas info    : Compiling entry function '_ZN2vx4kern12missing_regsEv' for 'sm_70'\n"
+            "ptxas info    : Function properties for _ZN2vx4kern12missing_regsEv\n"
+            "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n",
+            encoding="utf-8",
+        )
+        r12 = run_audit(script, str(missing_regs_log), "--require-kernels")
+        assert r12.returncode == 2, f"expected rc=2 on missing regs line, got {r12.returncode}"
+
+        # 10. Duplicate TU where one occurrence is complete and another is truncated must NOT pass via OR-merge!
+        dup_trunc_a = tmp / "dup_trunc_a.log"
+        dup_trunc_a.write_text(
+            "ptxas info    : Compiling entry function '_ZN2vx4kern10dup_truncEv' for 'sm_70'\n"
+            "ptxas info    : Function properties for _ZN2vx4kern10dup_truncEv\n"
+            "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n"
+            "ptxas info    : Used 48 registers, 384 bytes cmem[0]\n"
+            "ptxas info    : Compiling entry function '_ZN2vx4kern10dup_truncEv' for 'sm_70'\n",
+            encoding="utf-8",
+        )
+        r13 = run_audit(script, str(dup_trunc_a), "--require-kernels")
+        assert r13.returncode == 2, f"expected rc=2 on complete+truncated duplicate TU, got {r13.returncode}"
+
+        dup_trunc_b = tmp / "dup_trunc_b.log"
+        dup_trunc_b.write_text(
+            "ptxas info    : Compiling entry function '_ZN2vx4kern10dup_truncEv' for 'sm_70'\n"
+            "ptxas info    : Compiling entry function '_ZN2vx4kern10dup_truncEv' for 'sm_70'\n"
+            "ptxas info    : Function properties for _ZN2vx4kern10dup_truncEv\n"
+            "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n"
+            "ptxas info    : Used 48 registers, 384 bytes cmem[0]\n",
+            encoding="utf-8",
+        )
+        r14 = run_audit(script, str(dup_trunc_b), "--require-kernels")
+        assert r14.returncode == 2, f"expected rc=2 on truncated+complete duplicate TU, got {r14.returncode}"
+
+        # 11. Duplicate TU splitting regs-only and spill-only across two incomplete records must FAIL (exit 2).
+        dup_split = tmp / "dup_split.log"
+        dup_split.write_text(
+            "ptxas info    : Compiling entry function '_ZN2vx4kern9dup_splitEv' for 'sm_70'\n"
+            "ptxas info    : Used 48 registers, 384 bytes cmem[0]\n"
+            "ptxas info    : Compiling entry function '_ZN2vx4kern9dup_splitEv' for 'sm_70'\n"
+            "ptxas info    : Function properties for _ZN2vx4kern9dup_splitEv\n"
+            "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n",
+            encoding="utf-8",
+        )
+        r15 = run_audit(script, str(dup_split), "--require-kernels")
+        assert r15.returncode == 2, f"expected rc=2 on split-metrics duplicate TU, got {r15.returncode}"
+
     print("PASS: test_audit_ptxas_spills offline parser, allowlist, and regression checks verified")
     return 0
 

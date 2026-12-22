@@ -15,6 +15,8 @@
 #include <cstring>
 #include <exception>
 #include <functional>
+#include <limits>
+#include <map>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -86,8 +88,10 @@ class HostRamPleWorker {
     for (int s = 0; s < 2; ++s) {
       pending_[s] = false;
       running_[s] = false;
+      pending_gen_[s] = submitted_gen_[s];
       done_gen_[s] = submitted_gen_[s];
-      res_[s] = {};
+      completed_[s].clear();
+      active_waiters_[s].clear();
     }
     th_ = std::thread([this] { run_loop(); });
   }
@@ -125,23 +129,55 @@ class HostRamPleWorker {
       return 0;
     }
     jobs_[s] = std::move(job);
-    res_[s] = {};
-    pending_[s] = true;
     const uint64_t gen = ++submitted_gen_[s];
+    pending_gen_[s] = gen;
+    pending_[s] = true;
+    prune_completed_locked(s);
     lk.unlock();
     cv_work_.notify_one();
     return gen;
   }
 
+  SlotResult wait_generation(int slot, uint64_t target_gen) {
+    const int s = slot & 1;
+    if (target_gen == 0) return {};
+    std::unique_lock<std::mutex> lk(mu_);
+    auto it = completed_[s].find(target_gen);
+    if (it != completed_[s].end()) {
+      SlotResult out = std::move(it->second);
+      completed_[s].erase(it);
+      return out;
+    }
+    if (!th_.joinable()) return {};
+    active_waiters_[s].push_back(target_gen);
+    struct WaiterGuard {
+      std::vector<uint64_t>& vec;
+      uint64_t gen;
+      ~WaiterGuard() {
+        auto pos = std::find(vec.begin(), vec.end(), gen);
+        if (pos != vec.end()) vec.erase(pos);
+      }
+    } guard{active_waiters_[s], target_gen};
+    cv_done_.wait(lk, [&] {
+      return completed_[s].find(target_gen) != completed_[s].end() ||
+             done_gen_[s] >= target_gen ||
+             (stop_ && !pending_[s] && !running_[s]);
+    });
+    it = completed_[s].find(target_gen);
+    if (it == completed_[s].end()) return {};
+    SlotResult out = std::move(it->second);
+    completed_[s].erase(it);
+    return out;
+  }
+
   SlotResult wait_slot(int slot) {
     const int s = slot & 1;
-    std::unique_lock<std::mutex> lk(mu_);
-    const uint64_t target = submitted_gen_[s];
-    if (!th_.joinable()) return {};
-    cv_done_.wait(lk, [&] { return done_gen_[s] >= target || (stop_ && !pending_[s] && !running_[s]); });
-    SlotResult out = res_[s];
-    res_[s] = {};
-    return out;
+    uint64_t target = 0;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      target = submitted_gen_[s];
+    }
+    return wait_generation(s, target);
   }
 
   void wait_all() {
@@ -229,6 +265,7 @@ class HostRamPleWorker {
     int rr = 0;
     while (true) {
       int pick = -1;
+      uint64_t job_gen = 0;
       Job job{};
       {
         std::unique_lock<std::mutex> lk(mu_);
@@ -240,6 +277,7 @@ class HostRamPleWorker {
         rr = pick ^ 1;
         pending_[pick] = false;
         running_[pick] = true;
+        job_gen = pending_gen_[pick];
         job = std::move(jobs_[pick]);
       }
 
@@ -254,13 +292,32 @@ class HostRamPleWorker {
 
       {
         std::lock_guard<std::mutex> lk(mu_);
-        res_[pick].ran = true;
-        res_[pick].gather_us = us;
-        res_[pick].err = err;
+        SlotResult r{};
+        r.ran = true;
+        r.gather_us = us;
+        r.err = err;
+        completed_[pick][job_gen] = std::move(r);
         running_[pick] = false;
-        done_gen_[pick] = submitted_gen_[pick];
+        if (job_gen > done_gen_[pick]) done_gen_[pick] = job_gen;
+        prune_completed_locked(pick);
       }
       cv_done_.notify_all();
+    }
+  }
+
+  void prune_completed_locked(int s) {
+    constexpr size_t kMaxRetainedCompleted = 64;
+    auto& comp = completed_[s];
+    if (comp.size() <= kMaxRetainedCompleted) return;
+    uint64_t min_wait = std::numeric_limits<uint64_t>::max();
+    for (uint64_t g : active_waiters_[s]) {
+      if (g < min_wait) min_wait = g;
+    }
+    const uint64_t keep_floor = std::min(min_wait, submitted_gen_[s]);
+    while (comp.size() > kMaxRetainedCompleted && !comp.empty()) {
+      auto oldest = comp.begin();
+      if (oldest->first >= keep_floor) break;
+      comp.erase(oldest);
     }
   }
 
@@ -271,9 +328,11 @@ class HostRamPleWorker {
   int numa_node_ = -1;
   bool stop_ = false;
   Job jobs_[2]{};
-  SlotResult res_[2]{};
+  std::map<uint64_t, SlotResult> completed_[2];
+  std::vector<uint64_t> active_waiters_[2];
   bool pending_[2] = {false, false};
   bool running_[2] = {false, false};
+  uint64_t pending_gen_[2] = {0, 0};
   uint64_t submitted_gen_[2] = {0, 0};
   uint64_t done_gen_[2] = {0, 0};
 };

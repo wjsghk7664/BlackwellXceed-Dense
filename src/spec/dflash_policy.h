@@ -26,6 +26,18 @@ inline constexpr int kMaxBatchReqs = 64;
 inline constexpr int kKvRingSpecMargin = 16;
 inline constexpr std::array<int, 4> kEagerDraftGraphBuckets = {4, 5, 8, 16};
 
+// Unified worst-case uncommitted speculative proposal width for SWA ring safety margin.
+// Ensures `propose_block`, `propose_batch`, chained continuation (`chain2`), and prefix coverage
+// all reserve the exact same upper bound so a long proposal followed by a short proposal never
+// reads overwritten uncommitted KV history.
+inline int kv_max_proposal_margin(int block_size,
+                                  bool supports_chain2 = false,
+                                  int max_spec_window = 32) noexcept {
+  const int base = std::max(kKvRingSpecMargin, block_size);
+  const int req = supports_chain2 ? std::max(base, max_spec_window) : base;
+  return std::max(1, req);
+}
+
 inline bool iequals_ascii(std::string_view a, std::string_view b) noexcept {
   if (a.size() != b.size()) return false;
   for (size_t i = 0; i < a.size(); ++i) {
@@ -70,17 +82,22 @@ inline int kv_effective_sliding_window(int sliding_window,
 // Exact ring-coverage predicate shared by DFlashDrafter::can_reuse_kv_prefix() and unit tests.
 // `written_end` is EXCLUSIVE: positions `[0, written_end)` have been written into the SWA ring
 // (including uncommitted speculative proposals `start + q_len` and prefill writes).
-// Surviving ring positions are `[max(0, written_end - kv_ring_cap), written_end)`.
-// A prefix of length `prefix_len` needs surviving history `[max(0, prefix_len - (eff_w - 1)), prefix_len)`.
+// `first_draft_pos` (when > `prefix_len`) is the scheduler's guaranteed first draft position
+// after prefilling the unshared suffix `[prefix_len, first_draft_pos)`.
+// Surviving ring positions at first draft are `[max(0, max(written_end, check_pos) - kv_ring_cap), check_pos)`.
+// First draft at `check_pos` needs surviving history `[max(0, check_pos - (eff_w - 1)), check_pos)`.
 inline bool kv_ring_covers_bounds(int prefix_len,
                                   int written_end,
                                   int eff_window,
                                   int kv_ring_cap,
-                                  int kv_ring_mask) noexcept {
+                                  int kv_ring_mask,
+                                  int first_draft_pos = -1) noexcept {
   if (kv_ring_mask <= 0 || kv_ring_cap <= 0) return true;
   const int eff_w = std::max(1, eff_window);
-  const int k_lo = std::max(0, prefix_len - (eff_w - 1));
-  const int min_valid = std::max(0, written_end - kv_ring_cap);
+  const int check_pos = (first_draft_pos > prefix_len) ? first_draft_pos : prefix_len;
+  const int eff_written = std::max(written_end, check_pos);
+  const int k_lo = std::max(0, check_pos - (eff_w - 1));
+  const int min_valid = std::max(0, eff_written - kv_ring_cap);
   return k_lo >= min_valid;
 }
 
@@ -143,7 +160,7 @@ inline std::vector<std::pair<int, int>> plan_safe_batch_ingest_chunks(
   const int n = static_cast<int>(std::min(slot_ids.size(), positions.size()));
   if (n <= 0) return chunks;
   const int cap = std::max(1, ingest_cap);
-  const bool check_ring = (min_swa_ring_cap > 0 && min_swa_ring_cap < cap);
+  const bool check_ring = (min_swa_ring_cap > 0);
   if (!check_ring) {
     for (int off = 0; off < n; off += cap) {
       chunks.emplace_back(off, std::min(n, off + cap));
