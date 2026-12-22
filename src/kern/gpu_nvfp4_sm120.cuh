@@ -1234,22 +1234,24 @@ static __global__ void __launch_bounds__(128) k_nvfp4_direct_push_ll16_epilogue(
   if (n_blk <= 0) return;
 
   const int col0 = b0 << 7;
-  const int elems = n_blk << 7;
   const uint32_t seq = (((*d_epoch_ptr) & 0x3FFFFFu) << 10) | static_cast<uint32_t>((sync_id + 1) & 0x3FF);
   const size_t pkt_base = (static_cast<size_t>(m) * static_cast<size_t>(nb) + static_cast<size_t>(b0)) * kPktsPerBlk;
   const float* src = d_proj + static_cast<size_t>(m) * D + col0;
   uint4* peers[3] = {peer0, peer1, peer2};
+  const int n_pkts = n_blk * kPktsPerBlk;
 
   if constexpr (USE_F16) {
-    const int n_pkts = (elems + 5) / 6;
     for (int p = tid; p < n_pkts; p += 128) {
-      const int loc = p * 6;
+      const int bl_loc = p / kPktsPerBlk;
+      const int p_blk = p - bl_loc * kPktsPerBlk;
+      const int loc = p_blk * 6;
+      const float* sb = src + (bl_loc << 7);
       auto sat = [](float v) { return fminf(fmaxf(v, -65504.0f), 65504.0f); };
-      const __half2 h01 = __floats2half2_rn(sat(src[loc]), sat((loc + 1 < elems) ? src[loc + 1] : 0.0f));
-      const __half2 h23 = __floats2half2_rn(sat((loc + 2 < elems) ? src[loc + 2] : 0.0f),
-                                            sat((loc + 3 < elems) ? src[loc + 3] : 0.0f));
-      const __half2 h45 = __floats2half2_rn(sat((loc + 4 < elems) ? src[loc + 4] : 0.0f),
-                                            sat((loc + 5 < elems) ? src[loc + 5] : 0.0f));
+      const __half2 h01 = __floats2half2_rn(sat(sb[loc]), sat((loc + 1 < 128) ? sb[loc + 1] : 0.0f));
+      const __half2 h23 = __floats2half2_rn(sat((loc + 2 < 128) ? sb[loc + 2] : 0.0f),
+                                            sat((loc + 3 < 128) ? sb[loc + 3] : 0.0f));
+      const __half2 h45 = __floats2half2_rn(sat((loc + 4 < 128) ? sb[loc + 4] : 0.0f),
+                                            sat((loc + 5 < 128) ? sb[loc + 5] : 0.0f));
       const uint4 pkt = make_uint4(*reinterpret_cast<const uint32_t*>(&h01),
                                    *reinterpret_cast<const uint32_t*>(&h23),
                                    *reinterpret_cast<const uint32_t*>(&h45), seq);
@@ -1260,12 +1262,14 @@ static __global__ void __launch_bounds__(128) k_nvfp4_direct_push_ll16_epilogue(
       }
     }
   } else {
-    const int n_pkts = (elems + 2) / 3;
     for (int p = tid; p < n_pkts; p += 128) {
-      const int loc = p * 3;
-      const uint4 pkt = make_uint4(__float_as_uint(src[loc]),
-                                   __float_as_uint((loc + 1 < elems) ? src[loc + 1] : 0.0f),
-                                   __float_as_uint((loc + 2 < elems) ? src[loc + 2] : 0.0f), seq);
+      const int bl_loc = p / kPktsPerBlk;
+      const int p_blk = p - bl_loc * kPktsPerBlk;
+      const int loc = p_blk * 3;
+      const float* sb = src + (bl_loc << 7);
+      const uint4 pkt = make_uint4(__float_as_uint(sb[loc]),
+                                   __float_as_uint((loc + 1 < 128) ? sb[loc + 1] : 0.0f),
+                                   __float_as_uint((loc + 2 < 128) ? sb[loc + 2] : 0.0f), seq);
 #pragma unroll
       for (int k = 0; k < N_PEERS; ++k) {
         asm volatile("st.volatile.global.v4.u32 [%0], {%1,%2,%3,%4};"

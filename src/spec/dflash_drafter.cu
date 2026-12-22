@@ -1575,6 +1575,8 @@ struct DFlashDrafter::Impl {
   int proposal_top_k_val = 16;
   int committed_len = 0;
   int max_committed_since_reset = 0;
+  int max_written_end_since_reset = 0;
+  int min_swa_ring_cap = 0;
   int min_valid_pos = 0;
   float eff_embd_scale = 1.0f;
   bool use_wmma_fp16 = false;
@@ -1741,6 +1743,9 @@ struct DFlashDrafter::Impl {
                             : 0;
       lg.kv_cap_tokens = lg.is_sliding ? lg.swa_ring_cap
                                        : (max_context + engine::kMaxSpecWindow + 8);
+      if (lg.is_sliding && lg.swa_ring_cap > 0) {
+        min_swa_ring_cap = (min_swa_ring_cap == 0) ? lg.swa_ring_cap : std::min(min_swa_ring_cap, lg.swa_ring_cap);
+      }
 
       lg.d_attn_norm = df_upload_f32_tensor(mf, p + "attn_norm.weight", spec.n_embd);
       lg.d_ffn_norm = df_upload_f32_tensor(mf, p + "ffn_norm.weight", spec.n_embd);
@@ -2270,6 +2275,7 @@ uint64_t DFlashDrafter::draft_calls() const { return impl_->calls; }
 void DFlashDrafter::reset_kv() {
   impl_->committed_len = 0;
   impl_->max_committed_since_reset = 0;
+  impl_->max_written_end_since_reset = 0;
   impl_->min_valid_pos = 0;
 }
 
@@ -2308,7 +2314,8 @@ bool DFlashDrafter::can_reuse_kv_prefix(int prefix_len) const {
         impl_->spec.sliding_window, lg.swa_ring_cap, impl_->max_context + engine::kMaxSpecWindow);
     const int oldest_needed = std::max(0, prefix_len - (eff_w - 1));
     if (impl_->min_valid_pos > oldest_needed) return false;
-    if (!dflash2::kv_ring_covers_bounds(prefix_len, impl_->max_committed_since_reset,
+    const int mw = std::max(impl_->max_committed_since_reset, impl_->max_written_end_since_reset);
+    if (!dflash2::kv_ring_covers_bounds(prefix_len, mw,
                                         eff_w, lg.swa_ring_cap, lg.swa_ring_cap - 1)) {
       return false;
     }
@@ -2326,13 +2333,15 @@ void DFlashDrafter::ingest_contiguous_taps(const uint16_t* d_taps_bf16, int star
     // so subsequent prefix-cache checks never reuse a truncated prefix whose SWA window reads skipped slots!
     impl_->min_valid_pos = std::max(impl_->min_valid_pos, start_pos);
   }
-  for (int off = 0; off < num_tokens; off += kIngestChunk) {
-    const int chunk = std::min(kIngestChunk, num_tokens - off);
+  const int safe_cap = (impl_->min_swa_ring_cap > 0) ? std::min(kIngestChunk, impl_->min_swa_ring_cap) : kIngestChunk;
+  for (int off = 0; off < num_tokens; off += safe_cap) {
+    const int chunk = std::min(safe_cap, num_tokens - off);
     impl_->ingest_chunk_internal(d_taps_bf16, nullptr, off, start_pos + off, chunk);
   }
   AXD_DF_CK(cudaStreamSynchronize(impl_->stream));
   impl_->committed_len = start_pos + num_tokens;
   impl_->max_committed_since_reset = std::max(impl_->max_committed_since_reset, impl_->committed_len);
+  impl_->max_written_end_since_reset = std::max(impl_->max_written_end_since_reset, start_pos + num_tokens);
   const auto t1 = std::chrono::steady_clock::now();
   impl_->total_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
 }
@@ -2346,8 +2355,9 @@ void DFlashDrafter::ingest_indexed_taps(const uint16_t* d_taps_bf16,
   AXD_DF_CK(cudaSetDevice(impl_->device));
 
   const int total = static_cast<int>(row_indices.size());
-  for (int off = 0; off < total; off += kIngestChunk) {
-    const int chunk = std::min(kIngestChunk, total - off);
+  const int safe_cap = (impl_->min_swa_ring_cap > 0) ? std::min(kIngestChunk, impl_->min_swa_ring_cap) : kIngestChunk;
+  for (int off = 0; off < total; off += safe_cap) {
+    const int chunk = std::min(safe_cap, total - off);
     impl_->ingest_chunk_internal(d_taps_bf16, row_indices.data() + off, 0, start_pos + off, chunk);
   }
   if (sync_after) {
@@ -2356,6 +2366,7 @@ void DFlashDrafter::ingest_indexed_taps(const uint16_t* d_taps_bf16,
   }
   impl_->committed_len = start_pos + total;
   impl_->max_committed_since_reset = std::max(impl_->max_committed_since_reset, impl_->committed_len);
+  impl_->max_written_end_since_reset = std::max(impl_->max_written_end_since_reset, start_pos + total);
   const auto t1 = std::chrono::steady_clock::now();
   impl_->total_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
 }
@@ -2386,6 +2397,7 @@ void DFlashDrafter::propose_block(int32_t root_token,
 
   const auto& s = impl_->spec;
   const int start = impl_->committed_len;
+  impl_->max_written_end_since_reset = std::max(impl_->max_written_end_since_reset, start + q_len);
   int swa_ring = -1;
   for (int l = 0; l < s.n_layer; ++l) {
     const auto& lg = impl_->layers[static_cast<size_t>(l)];
@@ -2919,6 +2931,7 @@ void DFlashDrafter::propose_chained_continuation(int32_t root_token,
 
   const auto& s = impl_->spec;
   const int start = impl_->committed_len;
+  impl_->max_written_end_since_reset = std::max(impl_->max_written_end_since_reset, start + q_len);
   int swa_ring = -1;
   for (int l = 0; l < s.n_layer; ++l) {
     const auto& lg = impl_->layers[static_cast<size_t>(l)];

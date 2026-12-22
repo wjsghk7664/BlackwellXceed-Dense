@@ -162,6 +162,25 @@ def main() -> int:
         r9 = run_audit(script, str(anon_b), "--allowlist", str(anon_al), "--require-kernels")
         assert r9.returncode == 0, f"anon cross-path lookup failed: {r9.stderr}\n{r9.stdout}"
 
+        # 8. Unmeasured entry stub (Compiling entry function without regs/spill lines) must FAIL --require-kernels (P2-1).
+        unmeas_log = tmp / "unmeasured_stub.log"
+        unmeas_log.write_text(
+            "ptxas info    : Compiling entry function '_ZN2vx4kern12stub_unmeasEv' for 'sm_70'\n",
+            encoding="utf-8",
+        )
+        r10 = run_audit(script, str(unmeas_log), "--require-kernels")
+        assert r10.returncode == 2, f"expected rc=2 on unmeasured stub, got {r10.returncode}"
+        assert "unmeasured" in r10.stderr.lower()
+
+        partial_log = tmp / "partial_stub.log"
+        partial_log.write_text(
+            "ptxas info    : Compiling entry function '_ZN2vx4kern14partial_nospillEv' for 'sm_70'\n"
+            "ptxas info    : Used 32 registers, 384 bytes cmem[0]\n",
+            encoding="utf-8",
+        )
+        r11 = run_audit(script, str(partial_log), "--require-kernels")
+        assert r11.returncode == 2, f"expected rc=2 on missing spill metrics, got {r11.returncode}"
+
     print("PASS: test_audit_ptxas_spills offline parser, allowlist, and regression checks verified")
     return 0
 

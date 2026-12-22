@@ -54,22 +54,22 @@ inline int collective_cta_cap_for_topology(const ExecTopologyDesc& topo,
     return std::min(total_blks, cap);
   }
   if (topo.link_kind == CommLinkKind::NvLinkMesh) {
-    const int sms = (topo.sm_count > 0) ? topo.sm_count : 80;
+    const int sms = topo.effective_collective_sm_count();
     const int sm_scaled = std::max(sms, std::min(max_nvlink_ctas, sms * 6));
     return std::min(total_blks, sm_scaled);
   }
   if (topo.link_kind == CommLinkKind::HostMailbox) {
-    const int sms = (topo.sm_count > 0) ? topo.sm_count : 80;
+    const int sms = topo.effective_collective_sm_count();
     return std::min(total_blks, std::min(sms, 32));
   }
   return 0;
 }
 
-// Compute wave-deadlock-free multi-CTA count C per row (`M * C <= sm_count`, capped <= 16).
+// Compute wave-deadlock-free consensus multi-CTA count C per row (`M * C <= min_clique_sm_count`, capped <= 16).
 inline int compute_multi_cta_per_row(const ExecTopologyDesc& topo, int M, int D) noexcept {
   if (M <= 0 || D <= 0) return 1;
   const int nb = std::max(1, D >> 7);
-  const int sms = (topo.sm_count > 0) ? topo.sm_count : 80;
+  const int sms = topo.effective_collective_sm_count();
   int max_c_hw = std::max(1, std::min({16, nb, std::max(1, sms / std::max(1, M))}));
   if (topo.link_kind == CommLinkKind::PcieP2P) {
     max_c_hw = std::min(max_c_hw, std::max(1, 8 / std::max(1, M)));
@@ -119,11 +119,12 @@ inline CollectivePlan plan_dense_collective(const ExecTopologyDesc& topo,
 
   if (topo.link_kind == CommLinkKind::PcieP2P) {
     // Tear-free 8B uint2 LL8 over PCIe P2P with strict CTA cap <= 8 to avoid root-port WC contention.
+    // PostNorm/Residual/Tap/NextNorm+FWHT run via the dedicated post-op kernel immediately after LL8 reduce.
     plan.path = CollectivePath::PcieP2pLl8;
     plan.use_low_precision_wire = low_prec_ok;
     plan.cta_cap = collective_cta_cap_for_topology(topo, total_blks, 8);
     plan.row_ctas = compute_multi_cta_per_row(topo, M, D);
-    plan.use_fused_norm_rot = d_aligned_128 && (M <= 8);
+    plan.use_fused_norm_rot = false;
     return plan;
   }
 
@@ -131,7 +132,7 @@ inline CollectivePlan plan_dense_collective(const ExecTopologyDesc& topo,
   plan.use_low_precision_wire = low_prec_ok;
   plan.cta_cap = collective_cta_cap_for_topology(topo, total_blks, 480);
   plan.row_ctas = compute_multi_cta_per_row(topo, M, D);
-  plan.use_fused_norm_rot = d_aligned_128 && (M <= std::max(1, topo.sm_count > 0 ? topo.sm_count : 80));
+  plan.use_fused_norm_rot = d_aligned_128 && (M <= std::max(1, topo.effective_collective_sm_count()));
   const bool can_direct_push = env_direct_push_on && low_prec_ok && !exact_fp32 &&
                                !require_batch_invariance && !verify &&
                                d_aligned_128 && M >= 1 && M <= 16;

@@ -4968,7 +4968,7 @@ static __global__ void __launch_bounds__(256) k_logit_softcap_topk64_lse_stage1(
     float* __restrict__ logits, int n_vocab, float softcap, float output_multiplier,
     bool need_scaled_logits,
     float* __restrict__ s1_val, int32_t* __restrict__ s1_idx,
-    float* __restrict__ s1_max, float* __restrict__ s1_sum_exp) {
+    float* __restrict__ s1_max, double* __restrict__ s1_sum_exp) {
   __shared__ float s_v[512];
   __shared__ int32_t s_i[512];
   __shared__ double s_wmax[8];
@@ -5080,15 +5080,15 @@ static __global__ void __launch_bounds__(256) k_logit_softcap_topk64_lse_stage1(
     }
     const size_t c_idx = static_cast<size_t>(m) * kTopK64Chunks + chunk_id;
     s1_max[c_idx] = (gs > 0.0) ? static_cast<float>(gm) : -1e38f;
-    s1_sum_exp[c_idx] = static_cast<float>(gs);
+    s1_sum_exp[c_idx] = gs;
   }
 }
 
 static __global__ void __launch_bounds__(256) k_logit_softcap_topk64_lse_stage2(
     const float* __restrict__ s1_val, const int32_t* __restrict__ s1_idx,
-    const float* __restrict__ s1_max, const float* __restrict__ s1_sum_exp,
+    const float* __restrict__ s1_max, const double* __restrict__ s1_sum_exp,
     float* __restrict__ out_val, int32_t* __restrict__ out_idx,
-    float* __restrict__ out_max, float* __restrict__ out_sum_exp,
+    float* __restrict__ out_max, double* __restrict__ out_sum_exp,
     double* __restrict__ out_lse, int32_t* __restrict__ argmax_out) {
   __shared__ float s_v[512];
   __shared__ int32_t s_i[512];
@@ -5130,7 +5130,7 @@ static __global__ void __launch_bounds__(256) k_logit_softcap_topk64_lse_stage2(
     double gm = -1e300;
     double gs = 0.0;
     for (int c = 0; c < kTopK64Chunks; ++c) {
-      const double sc = static_cast<double>(s1_sum_exp[c_base + c]);
+      const double sc = s1_sum_exp[c_base + c];
       if (sc <= 0.0) continue;
       const double mc = static_cast<double>(s1_max[c_base + c]);
       if (gs == 0.0) {
@@ -5143,7 +5143,7 @@ static __global__ void __launch_bounds__(256) k_logit_softcap_topk64_lse_stage2(
       }
     }
     if (out_max) out_max[m] = (gs > 0.0) ? static_cast<float>(gm) : -1e38f;
-    if (out_sum_exp) out_sum_exp[m] = static_cast<float>(gs);
+    if (out_sum_exp) out_sum_exp[m] = gs;
     if (out_lse) out_lse[m] = (gs > 0.0) ? (gm + log(gs)) : gm;
     if (argmax_out) argmax_out[m] = (s_i[0] == 0x7FFFFFFF) ? 0 : s_i[0];
   }
@@ -5153,9 +5153,9 @@ inline void launch_logit_softcap_and_topk64_lse(
     cudaStream_t stream,
     float* d_logits, int logit_rows, int n_vocab,
     float softcap, float output_multiplier, bool need_scaled_logits,
-    float* d_s1_val, int32_t* d_s1_idx, float* d_s1_max, float* d_s1_sum_exp,
+    float* d_s1_val, int32_t* d_s1_idx, float* d_s1_max, double* d_s1_sum_exp,
     float* d_out_val, int32_t* d_out_idx,
-    float* d_out_max, float* d_out_sum_exp, double* d_out_lse, int32_t* d_argmax) {
+    float* d_out_max, double* d_out_sum_exp, double* d_out_lse, int32_t* d_argmax) {
   if (logit_rows <= 0 || n_vocab <= 0) return;
   const dim3 g1(static_cast<unsigned>(kTopK64Chunks), static_cast<unsigned>(logit_rows));
   k_logit_softcap_topk64_lse_stage1<<<g1, 256, 0, stream>>>(
@@ -5170,7 +5170,7 @@ inline void launch_logit_softcap_and_topk64_lse(
 // Wave 3B (Pillar 5B): Zero-Spill SM-Adaptive Split-K PagedAttn (`S = min(R, 4)`) + Decode Context Parallelism
 // ============================================================================================================
 template <int ROW_GROUP>
-static __global__ void __launch_bounds__(128) k_flash_paged_splitk_d128_s1(
+static __global__ void __launch_bounds__(128, 4) k_flash_paged_splitk_d128_s1(
     const float* __restrict__ q,
     const __half* __restrict__ k_cache,
     const __half* __restrict__ v_cache,
@@ -5180,16 +5180,22 @@ static __global__ void __launch_bounds__(128) k_flash_paged_splitk_d128_s1(
     const int32_t* __restrict__ d_positions,
     const int32_t* __restrict__ d_block_table,
     int page_size, int dcp_rank, int dcp_world,
+    const int32_t* __restrict__ d_cur_kv_slots,
+    const uint32_t* __restrict__ d_tree_mask,
     float* __restrict__ d_part_o,
     float* __restrict__ d_part_m,
     float* __restrict__ d_part_l,
-    float* __restrict__ d_attn_out_direct) {
+    float* __restrict__ d_attn_out_direct,
+    float* __restrict__ d_lse_out_direct) {
   static_assert(ROW_GROUP >= 1 && ROW_GROUP <= 4, "ROW_GROUP in [1, 4]");
   constexpr int kWarps = 4;
   __shared__ float s_q[ROW_GROUP][128];
   __shared__ float s_m[ROW_GROUP][kWarps];
   __shared__ float s_l[ROW_GROUP][kWarps];
   __shared__ float s_o[ROW_GROUP][kWarps][128];
+  __shared__ int s_pos_r[ROW_GROUP];
+  __shared__ int s_min_p_r[ROW_GROUP];
+  __shared__ int s_hist_bounds[2];
 
   const int h = static_cast<int>(blockIdx.x);
   const int m0 = static_cast<int>(blockIdx.y) * ROW_GROUP;
@@ -5210,25 +5216,29 @@ static __global__ void __launch_bounds__(128) k_flash_paged_splitk_d128_s1(
       s_q[r][tid] = 0.0f;
     }
   }
+  if (tid == 0) {
+    int h_lo = prefix_len;
+    int h_hi = 0;
+#pragma unroll
+    for (int r = 0; r < ROW_GROUP; ++r) {
+      const int p = (r < active_r) ? (d_positions ? d_positions[m0 + r] : (prefix_len + m0 + r)) : 0;
+      const int mp = is_sliding ? max(0, p - sliding_window + 1) : 0;
+      s_pos_r[r] = p;
+      s_min_p_r[r] = mp;
+      if (r < active_r) {
+        if (mp < h_lo) h_lo = mp;
+        const int hi_r = min(prefix_len, p + 1);
+        if (hi_r > h_hi) h_hi = hi_r;
+      }
+    }
+    if (h_lo > h_hi) h_lo = h_hi;
+    s_hist_bounds[0] = h_lo;
+    s_hist_bounds[1] = h_hi;
+  }
   __syncthreads();
 
-  int pos_r[ROW_GROUP];
-  int min_p_r[ROW_GROUP];
-  int hist_lo = prefix_len;
-  int hist_hi = 0;
-#pragma unroll
-  for (int r = 0; r < ROW_GROUP; ++r) {
-    const int p = (r < active_r) ? (d_positions ? d_positions[m0 + r] : (prefix_len + m0 + r)) : 0;
-    pos_r[r] = p;
-    const int mp = is_sliding ? max(0, p - sliding_window + 1) : 0;
-    min_p_r[r] = mp;
-    if (r < active_r) {
-      if (mp < hist_lo) hist_lo = mp;
-      const int hi_r = min(prefix_len, p + 1);
-      if (hi_r > hist_hi) hist_hi = hi_r;
-    }
-  }
-  if (hist_lo > hist_hi) hist_lo = hist_hi;
+  const int hist_lo = s_hist_bounds[0];
+  const int hist_hi = s_hist_bounds[1];
 
   const int span = hist_hi - hist_lo;
   const int sp_beg = hist_lo + (span * sp) / n_splits;
@@ -5275,7 +5285,7 @@ static __global__ void __launch_bounds__(128) k_flash_paged_splitk_d128_s1(
 
 #pragma unroll
     for (int r = 0; r < ROW_GROUP; ++r) {
-      if (r < active_r && t >= min_p_r[r] && t <= pos_r[r]) {
+      if (r < active_r && t >= s_min_p_r[r] && t <= s_pos_r[r]) {
         float dot = __fmaf_rn(s_q[r][lane], k0,
                     __fmaf_rn(s_q[r][32 + lane], k1,
                     __fmaf_rn(s_q[r][64 + lane], k2, s_q[r][96 + lane] * k3)));
@@ -5290,6 +5300,67 @@ static __global__ void __launch_bounds__(128) k_flash_paged_splitk_d128_s1(
         o_acc[r][2] = __fmaf_rn(b, v2, o_acc[r][2] * a);
         o_acc[r][3] = __fmaf_rn(b, v3, o_acc[r][3] * a);
         m_max[r] = mn;
+      }
+    }
+  }
+
+  // Current speculative/verify block tokens j = 0 .. M-1 (included exactly once across splits & DCP ranks!).
+  if (sp == 0) {
+    for (int j = warp; j < M; j += kWarps) {
+      const int pos_j = d_positions ? d_positions[j] : (prefix_len + j);
+      if (pos_j < prefix_len) continue;  // Already covered by history loop `[0, prefix_len)`.
+      int phys_j = pos_j;
+      if (d_cur_kv_slots != nullptr) {
+        if (dcp_world > 1 && dcp_rank != 0) continue;
+        phys_j = d_cur_kv_slots[j];
+        if (phys_j < 0) continue;
+      } else if (d_block_table != nullptr) {
+        const int log_p = pos_j / eff_ps;
+        if (dcp_world > 1 && (log_p % dcp_world) != dcp_rank) continue;
+        const int pb = d_block_table[log_p];
+        if (pb < 0) continue;
+        phys_j = pb * eff_ps + (pos_j - log_p * eff_ps);
+      } else {
+        if (dcp_world > 1 && dcp_rank != 0) continue;
+        if (is_sliding && kv_ring_cap > 0) {
+          phys_j = pow2_ring ? (pos_j & (kv_ring_cap - 1)) : (pos_j % kv_ring_cap);
+        }
+      }
+
+      const size_t elem_off = (static_cast<size_t>(phys_j) * n_head_kv + hkv) * 128;
+      const __half* kh = k_cache + elem_off;
+      const __half* vh = v_cache + elem_off;
+      const float k0 = __half2float(__ldg(kh + lane));
+      const float k1 = __half2float(__ldg(kh + 32 + lane));
+      const float k2 = __half2float(__ldg(kh + 64 + lane));
+      const float k3 = __half2float(__ldg(kh + 96 + lane));
+      const float v0 = __half2float(__ldg(vh + lane));
+      const float v1 = __half2float(__ldg(vh + 32 + lane));
+      const float v2 = __half2float(__ldg(vh + 64 + lane));
+      const float v3 = __half2float(__ldg(vh + 96 + lane));
+
+#pragma unroll
+      for (int r = 0; r < ROW_GROUP; ++r) {
+        if (r < active_r && pos_j >= s_min_p_r[r]) {
+          const int row_id = m0 + r;
+          const bool vis = d_tree_mask ? ((j < 32) && (((d_tree_mask[row_id] >> j) & 1u) != 0u)) : (j <= row_id);
+          if (vis) {
+            float dot = __fmaf_rn(s_q[r][lane], k0,
+                        __fmaf_rn(s_q[r][32 + lane], k1,
+                        __fmaf_rn(s_q[r][64 + lane], k2, s_q[r][96 + lane] * k3)));
+            dot = warp_reduce_sum(dot) * attn_scale;
+            if (softcap > 0.0f) dot = softcap * tanhf(dot / softcap);
+            const float mn = fmaxf(m_max[r], dot);
+            const float a = __expf(m_max[r] - mn);
+            const float b = __expf(dot - mn);
+            l_sum[r] = l_sum[r] * a + b;
+            o_acc[r][0] = __fmaf_rn(b, v0, o_acc[r][0] * a);
+            o_acc[r][1] = __fmaf_rn(b, v1, o_acc[r][1] * a);
+            o_acc[r][2] = __fmaf_rn(b, v2, o_acc[r][2] * a);
+            o_acc[r][3] = __fmaf_rn(b, v3, o_acc[r][3] * a);
+            m_max[r] = mn;
+          }
+        }
       }
     }
   }
@@ -5326,9 +5397,13 @@ static __global__ void __launch_bounds__(128) k_flash_paged_splitk_d128_s1(
         }
       }
       const int row_id = m0 + r;
-      if (n_splits == 1 && dcp_world <= 1 && d_attn_out_direct != nullptr) {
+      if (n_splits == 1 && d_attn_out_direct != nullptr) {
         const float inv = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
         d_attn_out_direct[(static_cast<size_t>(row_id) * n_head + h) * 128 + tid] = acc * inv;
+        if (tid == 0 && d_lse_out_direct != nullptr) {
+          d_lse_out_direct[static_cast<size_t>(row_id) * n_head + h] =
+              (gl > 0.0f) ? (gm + logf(gl)) : -1e30f;
+        }
       } else {
         const size_t slot_idx = (static_cast<size_t>(sp) * M + row_id) * n_head + h;
         d_part_o[slot_idx * 128 + tid] = acc;
@@ -5434,15 +5509,18 @@ inline void launch_flash_paged_splitk_d128(
     int dcp_rank, int dcp_world,
     float* d_part_o, float* d_part_m, float* d_part_l,
     float* d_attn_out, float* d_lse_out_opt = nullptr,
-    bool exact_repro = false) {
-  if (M <= 0 || n_head <= 0 || n_head_kv <= 0) return;
+    bool exact_repro = false,
+    const int32_t* d_cur_kv_slots = nullptr,
+    const uint32_t* d_tree_mask = nullptr) {
+  if (M <= 0 || n_head <= 0 || n_head_kv <= 0 || !d_q || !d_k_cache || !d_v_cache || !d_attn_out) return;
   const int eff_ctx = is_sliding && sliding_window > 0 ? std::min(prefix_len, sliding_window) : prefix_len;
   axd::multi::ExecTopologyDesc topo{};
   topo.sm_count = sm_count;
   const auto plan = axd::spec::plan_paged_attn_splitk(
       topo, M, n_head_kv, eff_ctx, /*max_chunks=*/16, /*default_mode=*/true,
       /*lossless_preset=*/true, /*require_batch_invariance=*/exact_repro, /*verify=*/false, /*env_fused_on=*/true);
-  const int n_splits = (d_part_o && d_part_m && d_part_l) ? plan.n_splits : 1;
+  const bool have_partials = (d_part_o != nullptr && d_part_m != nullptr && d_part_l != nullptr);
+  const int n_splits = have_partials ? std::max(1, plan.n_splits) : 1;
   const int row_group = (plan.row_group >= 4 && M >= 4) ? 4 : ((plan.row_group >= 2 && M >= 2) ? 2 : 1);
   const int n_rg = (M + row_group - 1) / row_group;
   const dim3 g1(static_cast<unsigned>(n_head), static_cast<unsigned>(n_rg), static_cast<unsigned>(n_splits));
@@ -5451,21 +5529,24 @@ inline void launch_flash_paged_splitk_d128(
         d_q, d_k_cache, d_v_cache, M, prefix_len, n_head, n_head_kv,
         n_splits, attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
         d_positions, d_block_table, page_size, dcp_rank, dcp_world,
-        d_part_o, d_part_m, d_part_l, d_attn_out);
+        d_cur_kv_slots, d_tree_mask,
+        d_part_o, d_part_m, d_part_l, d_attn_out, d_lse_out_opt);
   } else if (row_group == 2) {
     k_flash_paged_splitk_d128_s1<2><<<g1, 128, 0, stream>>>(
         d_q, d_k_cache, d_v_cache, M, prefix_len, n_head, n_head_kv,
         n_splits, attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
         d_positions, d_block_table, page_size, dcp_rank, dcp_world,
-        d_part_o, d_part_m, d_part_l, d_attn_out);
+        d_cur_kv_slots, d_tree_mask,
+        d_part_o, d_part_m, d_part_l, d_attn_out, d_lse_out_opt);
   } else {
     k_flash_paged_splitk_d128_s1<1><<<g1, 128, 0, stream>>>(
         d_q, d_k_cache, d_v_cache, M, prefix_len, n_head, n_head_kv,
         n_splits, attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
         d_positions, d_block_table, page_size, dcp_rank, dcp_world,
-        d_part_o, d_part_m, d_part_l, d_attn_out);
+        d_cur_kv_slots, d_tree_mask,
+        d_part_o, d_part_m, d_part_l, d_attn_out, d_lse_out_opt);
   }
-  if (n_splits > 1 || dcp_world > 1) {
+  if (n_splits > 1) {
     const dim3 g2(static_cast<unsigned>(n_head), static_cast<unsigned>(M));
     k_flash_paged_splitk_reduce_d128<<<g2, 128, 0, stream>>>(
         d_part_o, d_part_m, d_part_l, M, n_head, n_splits, d_attn_out, d_lse_out_opt);

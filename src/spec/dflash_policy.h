@@ -15,7 +15,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <optional>
+#include <span>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace axd::spec::dflash2 {
 
@@ -65,16 +68,115 @@ inline int kv_effective_sliding_window(int sliding_window,
 }
 
 // Exact ring-coverage predicate shared by DFlashDrafter::can_reuse_kv_prefix() and unit tests.
-inline bool kv_ring_covers_bounds(int start_pos,
-                                  int written_max,
+// `written_end` is EXCLUSIVE: positions `[0, written_end)` have been written into the SWA ring
+// (including uncommitted speculative proposals `start + q_len` and prefill writes).
+// Surviving ring positions are `[max(0, written_end - kv_ring_cap), written_end)`.
+// A prefix of length `prefix_len` needs surviving history `[max(0, prefix_len - (eff_w - 1)), prefix_len)`.
+inline bool kv_ring_covers_bounds(int prefix_len,
+                                  int written_end,
                                   int eff_window,
                                   int kv_ring_cap,
                                   int kv_ring_mask) noexcept {
   if (kv_ring_mask <= 0 || kv_ring_cap <= 0) return true;
   const int eff_w = std::max(1, eff_window);
-  const int k_lo = std::max(0, start_pos - (eff_w - 1));
-  const int min_valid = std::max(0, written_max - kv_ring_cap + 1);
+  const int k_lo = std::max(0, prefix_len - (eff_w - 1));
+  const int min_valid = std::max(0, written_end - kv_ring_cap);
   return k_lo >= min_valid;
+}
+
+// Descriptor for copying a surviving SWA ring slice `[copy_lo, n_tokens)` from `src_slot` to `dst_slot`
+// at identical physical `% ring_cap` offsets (at most 2 contiguous D2D memcpy segments!).
+struct SwaRingCopySeg {
+  int phys_offset = 0;
+  int count = 0;
+};
+
+struct SwaRingCopyPlan {
+  int copy_lo = 0;
+  int total_rows = 0;
+  int dst_written_end = 0;
+  int n_segs = 0;
+  std::array<SwaRingCopySeg, 2> segs{};
+};
+
+inline SwaRingCopyPlan plan_swa_ring_copy_segments(int n_tokens,
+                                                   int src_written_end,
+                                                   int ring_cap) noexcept {
+  SwaRingCopyPlan plan{};
+  if (n_tokens <= 0 || ring_cap <= 0) return plan;
+  const int eff_src_end = std::max(n_tokens, src_written_end);
+  const int copy_lo = std::max(0, std::max(n_tokens - ring_cap, eff_src_end - ring_cap));
+  const int total_rows = std::max(0, n_tokens - copy_lo);
+  plan.copy_lo = copy_lo;
+  plan.total_rows = total_rows;
+  // Exact minimum-valid floor preservation: max(0, dst_written_end - ring_cap) == copy_lo.
+  plan.dst_written_end = (copy_lo > 0) ? (copy_lo + ring_cap) : n_tokens;
+  if (total_rows <= 0) return plan;
+  if (total_rows >= ring_cap) {
+    plan.n_segs = 1;
+    plan.segs[0] = SwaRingCopySeg{0, ring_cap};
+    return plan;
+  }
+  const int start_phys = copy_lo % ring_cap;
+  const int first_len = std::min(total_rows, ring_cap - start_phys);
+  plan.segs[0] = SwaRingCopySeg{start_phys, first_len};
+  if (total_rows > first_len) {
+    plan.segs[1] = SwaRingCopySeg{0, total_rows - first_len};
+    plan.n_segs = 2;
+  } else {
+    plan.n_segs = 1;
+  }
+  return plan;
+}
+
+// Splits a flat sequence of `(slot_id, pos)` KV ingest rows into sequential stream-ordered chunks
+// `[beg, end)` such that:
+//   1) `end - beg <= max(1, ingest_cap)`, AND
+//   2) when `min_swa_ring_cap > 0`, no two rows in the same chunk share the same `(slot_id, pos % min_swa_ring_cap)`
+//      physical ring slot (eliminating intra-kernel warp write races on small SWA rings < 256!).
+inline std::vector<std::pair<int, int>> plan_safe_batch_ingest_chunks(
+    std::span<const int32_t> slot_ids,
+    std::span<const int32_t> positions,
+    int ingest_cap,
+    int min_swa_ring_cap) {
+  std::vector<std::pair<int, int>> chunks;
+  const int n = static_cast<int>(std::min(slot_ids.size(), positions.size()));
+  if (n <= 0) return chunks;
+  const int cap = std::max(1, ingest_cap);
+  const bool check_ring = (min_swa_ring_cap > 0 && min_swa_ring_cap < cap);
+  if (!check_ring) {
+    for (int off = 0; off < n; off += cap) {
+      chunks.emplace_back(off, std::min(n, off + cap));
+    }
+    return chunks;
+  }
+  // Track `(slot_id, phys_ring_pos)` collisions within the current chunk (O(chunk) small flat scan).
+  std::vector<uint64_t> seen_keys;
+  seen_keys.reserve(static_cast<size_t>(cap));
+  int beg = 0;
+  for (int i = 0; i < n; ++i) {
+    const uint32_t sid = static_cast<uint32_t>(std::max<int32_t>(0, slot_ids[static_cast<size_t>(i)]));
+    const int32_t raw_pos = positions[static_cast<size_t>(i)];
+    const int32_t mod_pos = ((raw_pos % min_swa_ring_cap) + min_swa_ring_cap) % min_swa_ring_cap;
+    const uint64_t key = (static_cast<uint64_t>(sid) << 32) | static_cast<uint32_t>(mod_pos);
+    bool collide = (i - beg) >= cap;
+    if (!collide) {
+      for (uint64_t k : seen_keys) {
+        if (k == key) {
+          collide = true;
+          break;
+        }
+      }
+    }
+    if (collide && i > beg) {
+      chunks.emplace_back(beg, i);
+      beg = i;
+      seen_keys.clear();
+    }
+    seen_keys.push_back(key);
+  }
+  if (beg < n) chunks.emplace_back(beg, n);
+  return chunks;
 }
 
 // Exact per-slot fp16 (elem_bytes=2) or int8 (elem_bytes=1) KV cache footprint of DFlash2.

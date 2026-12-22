@@ -2343,23 +2343,34 @@ int run_gpu_kcheck(int device) {
       stream, topo, true, true, nullptr, nullptr, 1, 128, peers, 0, nullptr, 0,
       nullptr, nullptr, 0, nullptr, nullptr, 1e-6f, nullptr, true, nullptr, 1e-6f, false,
       nullptr, nullptr, nullptr, nullptr, false);
+  topo.link_kind = axd::multi::CommLinkKind::PcieP2P;
+  axd::kern::tp2::launch_tp_collective_fused(
+      stream, topo, false, false, nullptr, nullptr, 1, 128, peers, 0, nullptr, 0,
+      nullptr, nullptr, 0, nullptr, nullptr, 1e-6f, nullptr, true, nullptr, 1e-6f, false,
+      nullptr, nullptr, nullptr, nullptr, false);
+  topo.link_kind = axd::multi::CommLinkKind::HostMailbox;
+  axd::kern::tp2::launch_tp_collective_fused(
+      stream, topo, true, false, nullptr, nullptr, 1, 128, peers, 0, nullptr, 0,
+      nullptr, nullptr, 0, nullptr, nullptr, 1e-6f, nullptr, true, nullptr, 1e-6f, false,
+      nullptr, nullptr, nullptr, nullptr, false);
   axd::kern::tp2::launch_tp_push_and_merge_topk64_lse(
-      stream, 2, 1, 0, nullptr, nullptr, nullptr, nullptr, peers, 0, nullptr, 0,
+      stream, 2, 1, 0, nullptr, nullptr, nullptr, static_cast<const double*>(nullptr), peers, 0, nullptr, 0,
       0.95f, 0.0f, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
   axd::kern::tp2::launch_tp_push_and_merge_topk64_lse(
-      stream, 3, 1, 0, nullptr, nullptr, nullptr, nullptr, peers, 0, nullptr, 0,
+      stream, 3, 1, 0, nullptr, nullptr, nullptr, static_cast<const double*>(nullptr), peers, 0, nullptr, 0,
       0.95f, 0.0f, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
   axd::kern::tp2::launch_tp_push_and_merge_topk64_lse(
-      stream, 4, 1, 0, nullptr, nullptr, nullptr, nullptr, peers, 0, nullptr, 0,
+      stream, 4, 1, 0, nullptr, nullptr, nullptr, static_cast<const double*>(nullptr), peers, 0, nullptr, 0,
       0.95f, 0.0f, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
   axd::kern::nvfp4_gpu::launch_nvfp4_direct_push_ll16_epilogue(stream, true, 2, nullptr, 1, 128, 1, nullptr, nullptr, nullptr, nullptr, 0);
   axd::kern::nvfp4_gpu::launch_nvfp4_direct_push_ll16_epilogue(stream, false, 4, nullptr, 1, 128, 1, nullptr, nullptr, nullptr, nullptr, 0);
   axd::kern::gpu::launch_logit_softcap_and_topk64_lse(
       stream, nullptr, 1, 1024, 0.0f, 1.0f, false,
-      nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+      nullptr, nullptr, nullptr, static_cast<double*>(nullptr),
+      nullptr, nullptr, nullptr, static_cast<double*>(nullptr), nullptr, nullptr);
   axd::kern::gpu::launch_flash_paged_splitk_d128(
       stream, 170, nullptr, nullptr, nullptr, 4, 1024, 8, 2, 0.088f, 0.0f,
-      false, 0, 0, nullptr, nullptr, 16, 0, 2, nullptr, nullptr, nullptr, nullptr, nullptr, false);
+      false, 0, 0, nullptr, nullptr, 16, 0, 2, nullptr, nullptr, nullptr, nullptr, nullptr, false, nullptr, nullptr);
   axd::kern::gpu::launch_dcp_merge_lse_shards(stream, nullptr, nullptr, 3, 1, 8, 128, nullptr);
 }
 

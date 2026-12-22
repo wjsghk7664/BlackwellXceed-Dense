@@ -96,6 +96,7 @@ struct ExecTopologyDesc {
   int rank = 0;
   int world = 1;
   int sm_count = 0;
+  int min_clique_sm_count = 0;      // consensus minimum SM count across all ranks in clique (for heterogeneous GPUs)
   int arch_cc = 70;                 // compute capability major*10 + minor (70, 80, 86, 100, 120, 121)
   int numa_node = -1;
   CommLinkKind link_kind = CommLinkKind::SingleGpu;
@@ -104,6 +105,11 @@ struct ExecTopologyDesc {
   double min_p2p_gbs = 0.0;         // minimum pairwise bidirectional P2P bandwidth across group (GB/s)
   double h2d_gbs = 0.0;             // measured solo host -> device bandwidth (GB/s)
   double weight_vram_residency = 1.0;  // 1.0 = All-VRAM, < 1.0 = 3-way PCIe DMA / CPU offload
+
+  int effective_collective_sm_count() const noexcept {
+    if (min_clique_sm_count > 0) return min_clique_sm_count;
+    return (sm_count > 0) ? sm_count : 80;
+  }
 
   bool is_offload() const noexcept {
     if (unified_memory || link_kind == CommLinkKind::UnifiedMemory) return false;
@@ -269,6 +275,13 @@ inline ExecTopologyDesc build_exec_topology_desc(
 
   const auto& me = group_cards[static_cast<size_t>(out.rank)];
   out.sm_count = me.sm_count;
+  int min_sm = 0;
+  for (const auto& c : group_cards) {
+    if (c.sm_count > 0) {
+      min_sm = (min_sm == 0) ? c.sm_count : std::min(min_sm, c.sm_count);
+    }
+  }
+  out.min_clique_sm_count = min_sm > 0 ? min_sm : me.sm_count;
   out.arch_cc = me.arch_cc > 0 ? me.arch_cc : 70;
   out.numa_node = me.numa_node;
   out.unified_memory = me.integrated || (out.arch_cc == 121);

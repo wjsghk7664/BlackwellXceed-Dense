@@ -98,6 +98,8 @@ class KernelRecord:
     spill_loads: int = 0
     smem: int = 0
     barriers: int = 0
+    has_regs_metric: bool = False
+    has_spill_metric: bool = False
 
     @property
     def total_spill_bytes(self) -> int:
@@ -143,6 +145,7 @@ def parse_ptxas_log(lines: Iterable[str]) -> List[KernelRecord]:
 
         m = RE_SPILL_LINE.search(line)
         if m and cur_props_target is not None:
+            cur_props_target.has_spill_metric = True
             cur_props_target.stack_frame = max(cur_props_target.stack_frame, int(m.group(1)))
             cur_props_target.spill_stores = max(cur_props_target.spill_stores, int(m.group(2)))
             cur_props_target.spill_loads = max(cur_props_target.spill_loads, int(m.group(3)))
@@ -150,6 +153,7 @@ def parse_ptxas_log(lines: Iterable[str]) -> List[KernelRecord]:
 
         m = RE_USED_REGS.search(line)
         if m and cur_entry is not None:
+            cur_entry.has_regs_metric = True
             cur_entry.regs = max(cur_entry.regs, int(m.group(1)))
             tail = m.group(2)
             ml = RE_LMEM.search(tail)
@@ -179,6 +183,8 @@ def parse_ptxas_log(lines: Iterable[str]) -> List[KernelRecord]:
             prev.spill_loads = max(prev.spill_loads, rec.spill_loads)
             prev.smem = max(prev.smem, rec.smem)
             prev.barriers = max(prev.barriers, rec.barriers)
+            prev.has_regs_metric = prev.has_regs_metric or rec.has_regs_metric
+            prev.has_spill_metric = prev.has_spill_metric or rec.has_spill_metric
 
     return list(merged.values())
 
@@ -418,9 +424,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(format_summary(records, defaults, payload["allowlist"], top_n=args.top))
         return 0
 
-    if args.require_kernels and not any(r.is_entry for r in records):
-        print("ERROR: ptxas audit parsed 0 entry kernels (missing -DVX_PTXAS_AUDIT=ON / -Xptxas=-v?)", file=sys.stderr)
-        return 2
+    if args.require_kernels:
+        entry_recs = [r for r in records if r.is_entry]
+        if not entry_recs:
+            print("ERROR: ptxas audit parsed 0 entry kernels (missing -DVX_PTXAS_AUDIT=ON / -Xptxas=-v?)", file=sys.stderr)
+            return 2
+        unmeasured = [r for r in entry_recs if not (r.has_regs_metric and r.has_spill_metric)]
+        if unmeasured:
+            sample = ", ".join(r.demangled or r.mangled for r in unmeasured[:5])
+            print(
+                f"ERROR: ptxas audit found {len(unmeasured)} unmeasured entry kernel(s) missing register/spill metrics "
+                f"(truncated or non-verbose ptxas log?): {sample}",
+                file=sys.stderr,
+            )
+            return 2
 
     allowlist = load_allowlist(args.allowlist)
     violations: List[Tuple[KernelRecord, List[str], bool]] = []

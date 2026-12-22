@@ -18,6 +18,7 @@
 //   - 2D collapsed block_table (`[num_slots][max_blocks_per_slot]`) shares one page table across all
 //     Global attention layers (10x-13x smaller BT VRAM and higher L1/L2 cache hit rate).
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <span>
@@ -241,29 +242,94 @@ class PagedKvPool {
     return std::vector<int32_t>(sb.begin(), sb.begin() + static_cast<std::ptrdiff_t>(n));
   }
 
-  // Zero-Copy COW Radix Prefix Page attachment: binds `phys_pages` directly to `slot_id`
-  // with refcount increments and marks only `[0, phys_pages.size())` dirty.
-  void attach_shared_prefix_pages(int slot_id, std::span<const int32_t> phys_pages) {
+  bool is_valid_block_id(int32_t pb) const noexcept {
+    return pb >= 0 && pb < total_phys_blocks_;
+  }
+
+  // Zero-Copy COW Radix Prefix Page attachment:
+  //   - Validates incoming pages, ownership (`finalized || ref_count > 0`), and parent-hash chain first.
+  //   - Acquires new refcounts BEFORE releasing `slot_id`'s previous pages (self-reattach safe; never
+  //     leaves an in-use page on `free_unhashed_`).
+  //   - Restores `slot_tokens_` so subsequent `commit_tokens()` seals exact pages cleanly.
+  void attach_shared_prefix_pages(int slot_id,
+                                  std::span<const int32_t> phys_pages,
+                                  std::span<const int32_t> prefix_tokens = {}) {
     check_slot(slot_id);
     if (static_cast<int>(phys_pages.size()) > max_blocks_per_slot_) {
       vx::fail("PagedKvPool::attach_shared_prefix_pages: {} pages exceed max_blocks_per_slot {}",
                phys_pages.size(), max_blocks_per_slot_);
     }
-    const int prev_sz = static_cast<int>(slot_blocks_[static_cast<size_t>(slot_id)].size());
-    release_slot(slot_id);
-    auto& sb = slot_blocks_[static_cast<size_t>(slot_id)];
-    sb.reserve(phys_pages.size());
-    for (int32_t pb : phys_pages) {
-      if (pb < 0 || pb >= total_phys_blocks_) {
+
+    const size_t n_pages = phys_pages.size();
+    std::vector<int32_t> new_tokens;
+    new_tokens.reserve(prefix_tokens.empty() ? (n_pages * kKvPageSize) : prefix_tokens.size());
+    uint64_t prev_h = 0;
+    bool saw_unsealed = false;
+    for (size_t i = 0; i < n_pages; ++i) {
+      const int32_t pb = phys_pages[i];
+      if (!is_valid_block_id(pb)) {
         vx::fail("PagedKvPool::attach_shared_prefix_pages: invalid block {}", pb);
       }
+      const auto& blk = blocks_[static_cast<size_t>(pb)];
+      if (!blk.finalized && blk.ref_count <= 0) {
+        vx::fail("PagedKvPool::attach_shared_prefix_pages: unowned free block {}", pb);
+      }
+      if (blk.finalized) {
+        if (saw_unsealed || blk.parent_hash != prev_h) {
+          vx::fail("PagedKvPool::attach_shared_prefix_pages: broken Radix parent hash chain at page {}", i);
+        }
+        if (!prefix_tokens.empty()) {
+          if (prefix_tokens.size() < (i + 1) * kKvPageSize) {
+            vx::fail("PagedKvPool::attach_shared_prefix_pages: prefix_tokens too short for sealed page {}", i);
+          }
+          if (!std::equal(blk.toks.begin(), blk.toks.end(), prefix_tokens.data() + i * kKvPageSize)) {
+            vx::fail("PagedKvPool::attach_shared_prefix_pages: prefix_tokens mismatch on sealed page {}", i);
+          }
+        }
+        new_tokens.insert(new_tokens.end(), blk.toks.begin(), blk.toks.end());
+        prev_h = blk.content_hash;
+      } else {
+        if (prefix_tokens.empty()) {
+          vx::fail("PagedKvPool::attach_shared_prefix_pages: unsealed page {} requires explicit prefix_tokens", i);
+        }
+        saw_unsealed = true;
+      }
+    }
+    if (saw_unsealed) {
+      const size_t min_toks = (n_pages > 0) ? ((n_pages - 1) * kKvPageSize + 1) : 0;
+      const size_t max_toks = n_pages * kKvPageSize;
+      if (prefix_tokens.size() < min_toks || prefix_tokens.size() > max_toks) {
+        vx::fail("PagedKvPool::attach_shared_prefix_pages: prefix_tokens length {} out of [{}, {}]",
+                 prefix_tokens.size(), min_toks, max_toks);
+      }
+      if (new_tokens.size() < prefix_tokens.size()) {
+        new_tokens.insert(new_tokens.end(),
+                          prefix_tokens.begin() + static_cast<std::ptrdiff_t>(new_tokens.size()),
+                          prefix_tokens.end());
+      }
+    } else if (!prefix_tokens.empty() && prefix_tokens.size() != n_pages * kKvPageSize) {
+      vx::fail("PagedKvPool::attach_shared_prefix_pages: prefix_tokens length {} != sealed pages tokens {}",
+               prefix_tokens.size(), n_pages * kKvPageSize);
+    }
+
+    // Acquire incoming references BEFORE releasing `slot_id`'s old pages (P1-6: self-reattach safe!).
+    for (int32_t pb : phys_pages) {
       auto& blk = blocks_[static_cast<size_t>(pb)];
       blk.ref_count += 1;
       blk.lru_stamp = ++lru_clock_;
-      sb.push_back(pb);
     }
-    slot_seq_len_[static_cast<size_t>(slot_id)] = static_cast<int>(phys_pages.size()) * kKvPageSize;
-    const int hi = std::max(prev_sz, static_cast<int>(phys_pages.size()));
+
+    auto& sb = slot_blocks_[static_cast<size_t>(slot_id)];
+    const int prev_sz = static_cast<int>(sb.size());
+    std::vector<int32_t> old_blocks = std::move(sb);
+    for (int32_t old_pb : old_blocks) dec_ref(old_pb);
+
+    sb.assign(phys_pages.begin(), phys_pages.end());
+    slot_tokens_[static_cast<size_t>(slot_id)] = std::move(new_tokens);
+    slot_seq_len_[static_cast<size_t>(slot_id)] =
+        static_cast<int>(slot_tokens_[static_cast<size_t>(slot_id)].size());
+    slot_mm_tags_[static_cast<size_t>(slot_id)].assign(n_pages, 0ull);
+    const int hi = std::max(prev_sz, static_cast<int>(n_pages));
     if (hi > 0) mark_dirty(slot_id, 0, hi);
   }
 
@@ -272,11 +338,8 @@ class PagedKvPool {
                             std::span<const int32_t> phys_blocks,
                             std::span<const int32_t> prefix_tokens,
                             std::span<const uint64_t> block_mm_tags) {
-    attach_shared_prefix_pages(slot_id, phys_blocks);
-    const int n_tok = static_cast<int>(phys_blocks.size()) * kKvPageSize;
-    slot_tokens_[static_cast<size_t>(slot_id)].assign(
-        prefix_tokens.begin(),
-        prefix_tokens.begin() + std::min<size_t>(prefix_tokens.size(), static_cast<size_t>(n_tok)));
+    const size_t n_tok = std::min<size_t>(prefix_tokens.size(), phys_blocks.size() * kKvPageSize);
+    attach_shared_prefix_pages(slot_id, phys_blocks, prefix_tokens.subspan(0, n_tok));
     slot_mm_tags_[static_cast<size_t>(slot_id)].assign(
         block_mm_tags.begin(), block_mm_tags.begin() + std::min<size_t>(block_mm_tags.size(), phys_blocks.size()));
   }
@@ -299,6 +362,9 @@ class PagedKvPool {
       mark_dirty(slot_id, old_sz, static_cast<int>(sb.size()));
     }
     const int32_t cur_pb = sb[static_cast<size_t>(lb)];
+    if (!is_valid_block_id(cur_pb)) {
+      vx::fail("PagedKvPool::ensure_writable_block: invalid physical block {} at logical block {}", cur_pb, lb);
+    }
     auto& blk = blocks_[static_cast<size_t>(cur_pb)];
     if (blk.ref_count == 1 && !blk.finalized) {
       blk.lru_stamp = ++lru_clock_;
@@ -342,6 +408,9 @@ class PagedKvPool {
         mark_dirty(slot_id, old_sz, static_cast<int>(sb.size()));
       }
       const int32_t cur_pb = sb[static_cast<size_t>(lb)];
+      if (!is_valid_block_id(cur_pb)) {
+        vx::fail("PagedKvPool::ensure_writable_page: invalid physical block {} at logical block {}", cur_pb, lb);
+      }
       auto& blk = blocks_[static_cast<size_t>(cur_pb)];
       if (blk.ref_count == 1 && !blk.finalized) {
         blk.lru_stamp = ++lru_clock_;
@@ -451,8 +520,10 @@ class PagedKvPool {
         }
       } else {
         blk.content_hash = h;
+        blk.parent_hash = prev_h;
         blk.finalized = true;
         blk.lru_stamp = ++lru_clock_;
+        std::copy_n(stoks.data() + lb * kKvPageSize, kKvPageSize, blk.toks.begin());
         hash_to_block_[h] = pb;
       }
       prev_h = h;
@@ -621,8 +692,10 @@ class PagedKvPool {
   struct PhysBlock {
     int ref_count = 0;
     uint64_t content_hash = 0;
+    uint64_t parent_hash = 0;
     uint64_t lru_stamp = 0;
     bool finalized = false;
+    std::array<int32_t, kKvPageSize> toks{};
   };
 
   void check_slot(int slot_id) const {
@@ -664,6 +737,7 @@ class PagedKvPool {
       if (blk.ref_count == 0 && !blk.finalized) {
         blk.ref_count = 1;
         blk.content_hash = 0;
+        blk.parent_hash = 0;
         blk.finalized = false;
         blk.lru_stamp = ++lru_clock_;
         return pb;
@@ -693,6 +767,7 @@ class PagedKvPool {
     }
     vblk.ref_count = 1;
     vblk.content_hash = 0;
+    vblk.parent_hash = 0;
     vblk.finalized = false;
     vblk.lru_stamp = ++lru_clock_;
     return victim;
