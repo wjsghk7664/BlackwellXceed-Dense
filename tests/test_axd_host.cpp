@@ -4830,15 +4830,74 @@ void test_v040_usability_hub_protocols_and_webui() {
                      fs::exists(s2_1, ec) && fs::exists(s3_1, ec),
                  "R7 P0-1: coarse 'org__repo/m-Q4' never deletes the wrong split group when 2-shard & 3-shard coexist");
 
-      // Delete 2-shard by listed ID, then delete 3-shard by its original listed ID (`m-Q4-00001-of-00003`)!
+      // Recreate root single `m-Q4.gguf` and delete 2-shard FIRST while keeping root intact (R8 P1-1):
+      write_meta_gguf(root_single, "llama", 32, 4096, true);
       AXD_EXPECT(axd::cli::remove_cached_bundle("m-Q4-00001-of-00002", split_rm_cache) &&
                      !fs::exists(s2_1, ec) && !fs::exists(s2_2, ec) &&
-                     fs::exists(s3_1, ec) && fs::exists(s3_2, ec) && fs::exists(s3_3, ec),
-                 "R6/R7 P0-1: removing 'm-Q4-00001-of-00002' deletes ONLY the 2-shard group");
+                     fs::exists(root_single, ec) && fs::exists(s3_1, ec),
+                 "R8 P1-1: deleting 2-shard while root single exists leaves 3-shard & root single intact");
+      const auto listed_after_2 = axd::cli::list_cached_bundles(split_rm_cache);
+      AXD_EXPECT(listed_after_2.size() == 2 && listed_after_2[0].id == "m-Q4" &&
+                     listed_after_2[1].id == "m-Q4-00001-of-00003",
+                 "R8 P1-1: 3-shard keeps its exact intrinsic ID 'm-Q4-00001-of-00003' after 2-shard deletion");
       AXD_EXPECT(axd::cli::remove_cached_bundle("m-Q4-00001-of-00003", split_rm_cache) &&
                      !fs::exists(s3_1, ec) && !fs::exists(s3_2, ec) && !fs::exists(s3_3, ec) &&
-                     !fs::exists(repo_sub, ec),
-                 "R6/R7 P0-1: original listed ID 'm-Q4-00001-of-00003' still deletes 3-shard group & prunes folder");
+                     !fs::exists(repo_sub, ec) && fs::exists(root_single, ec),
+                 "R8 P1-1: deleting 3-shard by 'm-Q4-00001-of-00003' succeeds & prunes folder while keeping root single");
+      AXD_EXPECT(axd::cli::remove_cached_bundle("m-Q4", split_rm_cache) && !fs::exists(root_single, ec),
+                 "R8 P1-1: root single 'm-Q4' deletes cleanly afterward");
+    }
+
+    // R8 P0-1 + P1-1: Cross-directory split models NEVER steal bare `m` from a subdir model, and listed
+    // display IDs NEVER collide with another bundle's alias!
+    {
+      const fs::path xdir_cache = reg_dir / "rm_crossdir_split";
+      const fs::path sub_repo = xdir_cache / "org__repo";
+      fs::create_directories(sub_repo, ec);
+      const fs::path r2_1 = xdir_cache / "m-00001-of-00002.gguf";
+      const fs::path r2_2 = xdir_cache / "m-00002-of-00002.gguf";
+      const fs::path r3_1 = xdir_cache / "m-00001-of-00003.gguf";
+      const fs::path r3_2 = xdir_cache / "m-00002-of-00003.gguf";
+      const fs::path r3_3 = xdir_cache / "m-00003-of-00003.gguf";
+      const fs::path sub_single = sub_repo / "m.gguf";
+      write_meta_gguf(r2_1, "llama", 32, 4096, true);
+      write_meta_gguf(r2_2, "llama", 32, 4096, false);
+      write_meta_gguf(r3_1, "llama", 32, 4096, true);
+      write_meta_gguf(r3_2, "llama", 32, 4096, false);
+      write_meta_gguf(r3_3, "llama", 32, 4096, false);
+      write_meta_gguf(sub_single, "llama", 32, 4096, true);
+
+      // P0-1: Delete root 2-shard -> root 3-shard stays `m-00001-of-00003`, `org__repo/m.gguf` stays `m`!
+      AXD_EXPECT(axd::cli::remove_cached_bundle("m-00001-of-00002", xdir_cache) &&
+                     !fs::exists(r2_1, ec) && fs::exists(r3_1, ec) && fs::exists(sub_single, ec),
+                 "R8 P0-1: deleting root 2-shard preserves root 3-shard and subdir 'm.gguf'");
+      AXD_EXPECT(axd::cli::remove_cached_bundle("m", xdir_cache) &&
+                     !fs::exists(sub_single, ec) && fs::exists(r3_1, ec),
+                 "R8 P0-1: 'bxd rm m' deletes ONLY subdir 'm.gguf' (root 3-shard NEVER steals 'm')");
+      // Now ONLY root 3-shard remains: globally unique short alias `m` cleanly deletes root 3-shard!
+      AXD_EXPECT(axd::cli::remove_cached_bundle("m", xdir_cache) && !fs::exists(r3_1, ec),
+                 "R8 P0-1: globally unique short alias 'm' deletes sole remaining 3-shard model");
+
+      // P1-1: Root 2-shard + root 3-shard + subdir 2-shard (`org__repo/m-00001-of-00002`):
+      fs::create_directories(sub_repo, ec);
+      const fs::path s2_1 = sub_repo / "m-00001-of-00002.gguf";
+      const fs::path s2_2 = sub_repo / "m-00002-of-00002.gguf";
+      write_meta_gguf(r2_1, "llama", 32, 4096, true);
+      write_meta_gguf(r2_2, "llama", 32, 4096, false);
+      write_meta_gguf(r3_1, "llama", 32, 4096, true);
+      write_meta_gguf(r3_2, "llama", 32, 4096, false);
+      write_meta_gguf(r3_3, "llama", 32, 4096, false);
+      write_meta_gguf(s2_1, "llama", 32, 4096, true);
+      write_meta_gguf(s2_2, "llama", 32, 4096, false);
+
+      AXD_EXPECT(axd::cli::remove_cached_bundle("m-00001-of-00002", xdir_cache) &&
+                     !fs::exists(r2_1, ec) && fs::exists(s2_1, ec) && fs::exists(r3_1, ec),
+                 "R8 P1-1: listed ID 'm-00001-of-00002' deletes ONLY root 2-shard without colliding with subdir 2-shard");
+      AXD_EXPECT(axd::cli::remove_cached_bundle("org__repo/m-00001-of-00002", xdir_cache) &&
+                     !fs::exists(s2_1, ec) && fs::exists(r3_1, ec),
+                 "R8 P1-1: qualified ID 'org__repo/m-00001-of-00002' deletes ONLY subdir 2-shard");
+      AXD_EXPECT(axd::cli::remove_cached_bundle("m-00001-of-00003", xdir_cache) && !fs::exists(r3_1, ec),
+                 "R8 P1-1: remaining root 3-shard deletes cleanly");
     }
 
     // R7 P0-2: Root-level coexisting split models inside `org/` + `org/org__m/` repo conflict protection!
@@ -4876,7 +4935,7 @@ void test_v040_usability_hub_protocols_and_webui() {
                  "R7 P0-2: removing last root model deletes model shards while keeping cache root 'org/' intact");
     }
 
-    // R7 P0-3: OS-canonical resolution (never lexical `..` collapse across symlinks!)
+    // R7 P0-3 + R8 P1-2: OS-canonical resolution (never lexical `..` collapse before OS path resolution!)
     {
       const fs::path sym_base = reg_dir / "sym_rm_test";
       const fs::path srv_rel = sym_base / "srv" / "releases";
@@ -4895,11 +4954,25 @@ void test_v040_usability_hub_protocols_and_webui() {
       std::error_code sym_ec;
       fs::create_directory_symlink(srv_v1, link_cur, sym_ec);
       if (!sym_ec) {
-        // POSIX/OS target of `/app/current/../cache` is `/srv/releases/cache`, NEVER lexical `/app/cache`!
+        // Match the EXACT directory resolved by the host OS (on POSIX, `current/../cache` resolves through the
+        // symlink to `srv/releases/cache`; on Win32, `GetFullPathNameW` collapses `..` before symlink traversal):
         const fs::path via_symlink = link_cur / ".." / "cache";
-        AXD_EXPECT(axd::cli::remove_cached_bundle("hf:org/demo", via_symlink) &&
-                       !fs::exists(real_repo, ec) && fs::exists(wrong_repo, ec),
-                   "R7 P0-3: symlink + '..' cache_dir resolves via OS canonical path, never lexically_normal()");
+        std::error_code eq_ec1, eq_ec2;
+        const bool os_is_real = fs::equivalent(via_symlink, real_cache, eq_ec1) && !eq_ec1;
+        const bool os_is_wrong = fs::equivalent(via_symlink, wrong_cache, eq_ec2) && !eq_ec2;
+#if !defined(_WIN32)
+        AXD_EXPECT(os_is_real && !os_is_wrong,
+                   "R7 P0-3 / R8 P1-2 (POSIX): OS resolves symlink + '..' to real_cache");
+#endif
+        if (os_is_real) {
+          AXD_EXPECT(axd::cli::remove_cached_bundle("hf:org/demo", via_symlink) &&
+                         !fs::exists(real_repo, ec) && fs::exists(wrong_repo, ec),
+                     "R7 P0-3: remove_cached_bundle matches OS canonical symlink target (real_cache)");
+        } else if (os_is_wrong) {
+          AXD_EXPECT(axd::cli::remove_cached_bundle("hf:org/demo", via_symlink) &&
+                         !fs::exists(wrong_repo, ec) && fs::exists(real_repo, ec),
+                     "R8 P1-2: remove_cached_bundle matches OS Win32 path target (wrong_cache)");
+        }
       }
     }
 
