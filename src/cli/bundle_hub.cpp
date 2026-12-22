@@ -747,33 +747,47 @@ size_t levenshtein_distance(std::string_view a, std::string_view b) {
   return prev[m];
 }
 
-fs::path normalize_dir_path(const fs::path& p) {
-  fs::path n = p.lexically_normal();
-  // Strip trailing empty filename component caused by trailing `/` or `\` while preserving filesystem roots (`/` or `C:\`).
-  while (!n.has_filename() && n.has_parent_path() && n.parent_path() != n) {
-    n = n.parent_path();
+fs::path strip_trailing_separators(const fs::path& p) {
+  // Strip ONLY trailing empty filename components from trailing `/` or `\` while preserving
+  // filesystem roots (`/` or `C:\`) — NEVER collapses `..` lexically before OS symlink resolution!
+  fs::path out = p;
+  while (!out.has_filename() && out.has_parent_path() && out.parent_path() != out) {
+    out = out.parent_path();
   }
-  return n;
+  return out;
 }
 
-bool is_same_dir_path(const fs::path& a, const fs::path& b) {
+fs::path resolve_existing_dir_canonical(const fs::path& raw, bool fail_on_error, std::string_view op_label) {
   std::error_code ec;
-  if (fs::equivalent(a, b, ec) && !ec) return true;
-  return normalize_dir_path(a) == normalize_dir_path(b);
+  if (!fs::is_directory(raw, ec)) return {};
+  const fs::path canon = fs::canonical(raw, ec);
+  if (ec || canon.empty()) {
+    if (fail_on_error) {
+      vx::fail("{}: cannot resolve canonical directory '{}': {}",
+               op_label, vx::platform::path_to_utf8(raw), ec.message());
+    }
+    return strip_trailing_separators(raw);
+  }
+  return strip_trailing_separators(canon);
 }
 
-bool is_direct_child_dir(const fs::path& child, const fs::path& root) {
+std::string dir_label_for_model_id(const fs::path& dir) {
+  const fs::path clean = strip_trailing_separators(dir);
+  const std::string fn = vx::platform::path_to_utf8(clean.filename());
+  if (fn.empty() || fn == "." || fn == "..") return {};
+  return fn;
+}
+
+bool is_direct_child_of_canonical_root(const fs::path& child, const fs::path& canon_root) {
+  const fs::path c = strip_trailing_separators(child);
+  const fs::path r = strip_trailing_separators(canon_root);
+  if (c.empty() || r.empty()) return false;
   std::error_code ec;
-  fs::path nc = normalize_dir_path(child);
-  fs::path nr = normalize_dir_path(root);
-  if (nc.empty() || nr.empty()) return false;
-  if (is_same_dir_path(nc, nr)) return false;
-  const fs::path abs_c = fs::absolute(nc, ec);
-  if (!ec && !abs_c.empty()) nc = normalize_dir_path(abs_c);
+  if (fs::equivalent(c, r, ec) && !ec) return false;
+  if (!c.has_parent_path()) return false;
   ec.clear();
-  const fs::path abs_r = fs::absolute(nr, ec);
-  if (!ec && !abs_r.empty()) nr = normalize_dir_path(abs_r);
-  return nc.has_parent_path() && is_same_dir_path(nc.parent_path(), nr);
+  if (fs::equivalent(c.parent_path(), r, ec) && !ec) return true;
+  return c.parent_path() == r;
 }
 
 }  // namespace
@@ -1054,8 +1068,18 @@ std::vector<DiscoveredBundle> discover_all_models_in_dirs(const std::vector<std:
   std::error_code ec;
 
   auto collect_dir = [&](const fs::path& raw_d) {
-    const fs::path d = normalize_dir_path(raw_d);
+    const fs::path d = strip_trailing_separators(raw_d);
     const auto entries = scan_gguf_entries_in_dir(d);
+    // Count MainModels sharing `base_name` in this directory so coexisting split groups (e.g. 2-shard & 3-shard)
+    // or case-distinct filenames receive stable, intrinsic per-directory IDs that NEVER shift on sibling deletion!
+    std::unordered_map<std::string, int> base_name_counts;
+    std::unordered_map<std::string, int> non_split_counts;
+    for (const auto& e : entries) {
+      if (e.role != GgufRole::MainModel) continue;
+      base_name_counts[e.base_name]++;
+      if (!e.is_split) non_split_counts[e.base_name]++;
+    }
+
     for (const auto& e : entries) {
       if (e.role != GgufRole::MainModel) continue;
       const fs::path canon = fs::weakly_canonical(e.path, ec);
@@ -1071,23 +1095,31 @@ std::vector<DiscoveredBundle> discover_all_models_in_dirs(const std::vector<std:
       b.source_dir = vx::platform::path_to_utf8(d);
       b.display_name = e.base_name;
 
-      std::string id = e.base_name;
-      if (!used_ids.insert(id).second) {
-        std::string parent_name = vx::platform::path_to_utf8(d.filename());
-        if (parent_name == "." || parent_name == "..") {
-          std::error_code aec;
-          const fs::path ad = normalize_dir_path(fs::absolute(d, aec));
-          if (!aec && !ad.empty()) parent_name = vx::platform::path_to_utf8(ad.filename());
+      std::string stable_name = e.base_name;
+      if (base_name_counts[e.base_name] > 1) {
+        if (e.is_split) {
+          stable_name = vx::platform::path_to_utf8(e.path.stem());
+        } else if (non_split_counts[e.base_name] > 1) {
+          stable_name = vx::platform::path_to_utf8(e.path.filename());
         }
+      }
+
+      std::string id = stable_name;
+      if (!used_ids.insert(id).second) {
+        const std::string parent_name = dir_label_for_model_id(d);
         int suffix = 2;
-        if (!parent_name.empty() && parent_name != "." && parent_name != "..") {
-          id = parent_name + "/" + e.base_name;
+        if (!parent_name.empty()) {
+          id = parent_name + "/" + stable_name;
         } else {
-          id = e.base_name + "-" + std::to_string(suffix++);
+          id = stable_name + "-" + std::to_string(suffix++);
         }
         while (!used_ids.insert(id).second) {
-          id = e.base_name + "-" + std::to_string(suffix++);
+          id = stable_name + "-" + std::to_string(suffix++);
         }
+      }
+      // Reserve split shard-1 stem so a later directory can never steal it if an earlier split simplifies to `base_name`:
+      if (e.is_split) {
+        used_ids.insert(vx::platform::path_to_utf8(e.path.stem()));
       }
       b.id = id;
 
@@ -1104,12 +1136,12 @@ std::vector<DiscoveredBundle> discover_all_models_in_dirs(const std::vector<std:
   };
 
   for (const auto& root_raw : dirs) {
-    const fs::path root = normalize_dir_path(root_raw);
-    if (!fs::is_directory(root, ec)) continue;
+    const fs::path root = resolve_existing_dir_canonical(root_raw, /*fail_on_error=*/false, "bxd list");
+    if (root.empty()) continue;
     collect_dir(root);
     std::vector<fs::path> subdirs;
     for (const auto& ent : fs::directory_iterator(root, ec)) {
-      if (ent.is_directory(ec)) subdirs.push_back(normalize_dir_path(ent.path()));
+      if (ent.is_directory(ec)) subdirs.push_back(root / ent.path().filename());
     }
     std::sort(subdirs.begin(), subdirs.end());
     for (const auto& sd : subdirs) collect_dir(sd);
@@ -1209,18 +1241,26 @@ void commit_staged_files_atomic(const std::vector<std::pair<fs::path, fs::path>>
                                 const std::vector<fs::path>& removals) {
   if (swaps.empty() && removals.empty()) return;
   std::error_code ec;
+  auto dedup_path_key = [](const fs::path& p) {
+    std::error_code kec;
+    if (p.has_parent_path()) {
+      const fs::path cp = fs::canonical(p.parent_path(), kec);
+      if (!kec && !cp.empty()) return vx::platform::path_to_utf8(cp / p.filename());
+    }
+    return vx::platform::path_to_utf8(p);
+  };
   std::set<std::string> swap_dst_keys;
   for (const auto& [tmp_p, dst_p] : swaps) {
     if (!fs::is_regular_file(tmp_p, ec)) {
       vx::fail("bxd pull: staged file '{}' missing before atomic commit", vx::platform::path_to_utf8(tmp_p));
     }
-    swap_dst_keys.insert(vx::platform::path_to_utf8(dst_p.lexically_normal()));
+    swap_dst_keys.insert(dedup_path_key(dst_p));
   }
 
   std::vector<fs::path> dedup_removals;
   std::set<std::string> seen_rem_keys;
   for (const auto& rem_p : removals) {
-    const std::string rk = vx::platform::path_to_utf8(rem_p.lexically_normal());
+    const std::string rk = dedup_path_key(rem_p);
     if (swap_dst_keys.count(rk) > 0 || !seen_rem_keys.insert(rk).second) continue;
     dedup_removals.push_back(rem_p);
   }
@@ -1910,9 +1950,12 @@ std::vector<DiscoveredBundle> list_cached_bundles(const std::filesystem::path& c
 }
 
 bool remove_cached_bundle(std::string_view query, const std::filesystem::path& cache_dir) {
-  const fs::path root = normalize_dir_path(cache_dir.empty() ? default_bxd_cache_dir() : cache_dir);
+  const fs::path raw_root = cache_dir.empty() ? default_bxd_cache_dir() : cache_dir;
+  // Resolve via OS filesystem (`fs::canonical`) BEFORE iterating or deleting so POSIX symlinks + `..`
+  // (e.g. `/app/current/../cache`), trailing `/`, and `.` always resolve to the exact OS target!
+  const fs::path root = resolve_existing_dir_canonical(raw_root, /*fail_on_error=*/true, "bxd rm");
+  if (root.empty()) return false;
   std::error_code ec;
-  if (!fs::is_directory(root, ec)) return false;
 
   std::string q = trim_ws(query);
   if (q.empty()) return false;
@@ -1964,63 +2007,88 @@ bool remove_cached_bundle(std::string_view query, const std::filesystem::path& c
   }
 
   const auto bundles = discover_all_models_in_dirs({root}, 0);
-  std::vector<const DiscoveredBundle*> display_exact_matches;
-  std::vector<const DiscoveredBundle*> display_ci_matches;
-  std::vector<const DiscoveredBundle*> alias_exact_matches;
-  std::vector<const DiscoveredBundle*> alias_ci_matches;
+  // Count how many bundles in each directory share `display_name` (base_name) so a coarse `<dir>/<stem>`
+  // query can NEVER target a single split group when multiple models share that stem in the same directory!
+  std::map<std::pair<std::string, std::string>, int> dir_stem_counts;
   for (const auto& b : bundles) {
-    // Track display ID (`b.id`) and invariant physical qualified path (`parent/stem`) SEPARATELY:
-    // - Repo-conflict guard checks BOTH so deleting sibling `m` can never turn `org/m` into silent `org__m/` removal.
-    // - Target selection prioritizes exact display ID before physical alias so coexisting 2-shard (`m-Q4`) &
-    //   3-shard (`org__repo/m-Q4`) groups in the same folder remain individually deletable by their listed IDs!
-    std::string qual_id;
-    const fs::path sd = normalize_dir_path(vx::platform::utf8_path(b.source_dir));
-    if (is_direct_child_dir(sd, root)) {
-      const std::string parent_name = vx::platform::path_to_utf8(sd.filename());
-      if (!parent_name.empty()) qual_id = parent_name + "/" + b.display_name;
+    dir_stem_counts[{b.source_dir, b.display_name}]++;
+  }
+
+  std::vector<const DiscoveredBundle*> exact_matches;
+  std::vector<const DiscoveredBundle*> ci_matches;
+  bool has_repo_conflict_model = false;
+  for (const auto& b : bundles) {
+    const fs::path sd = vx::platform::utf8_path(b.source_dir);
+    const bool in_subdir = is_direct_child_of_canonical_root(sd, root);
+    const std::string dir_lbl = dir_label_for_model_id(sd);
+    const std::string shard1_stem = vx::platform::path_to_utf8(b.main_path.stem());
+    const bool stem_unique_in_dir = (dir_stem_counts[{b.source_dir, b.display_name}] == 1);
+
+    // 1. Deletion target IDs: monotonic across sibling deletions, zero ID reassignment between split groups.
+    std::set<std::string> target_ids;
+    target_ids.insert(b.id);
+    if (b.num_shards > 1 && b.id.find('/') == std::string::npos) {
+      target_ids.insert(shard1_stem);
     }
-    if (b.id == q) display_exact_matches.push_back(&b);
-    if (to_lower_ascii(b.id) == q_low) display_ci_matches.push_back(&b);
-    if (!qual_id.empty() && qual_id == q) alias_exact_matches.push_back(&b);
-    if (!qual_id.empty() && to_lower_ascii(qual_id) == q_low) alias_ci_matches.push_back(&b);
+    if (in_subdir && !dir_lbl.empty()) {
+      if (b.id.find('/') == std::string::npos) {
+        target_ids.insert(dir_lbl + "/" + b.id);
+      }
+      target_ids.insert(dir_lbl + "/" + shard1_stem);
+      if (stem_unique_in_dir) {
+        target_ids.insert(dir_lbl + "/" + b.display_name);
+      }
+    }
+
+    // 2. Repo-conflict protection IDs (unified for BOTH cache root and child subdirs via `dir_label_for_model_id`):
+    std::set<std::string> conflict_ids = target_ids;
+    if (!dir_lbl.empty()) {
+      conflict_ids.insert(dir_lbl + "/" + shard1_stem);
+      conflict_ids.insert(dir_lbl + "/" + b.display_name);
+    }
+
+    bool hit_exact = false;
+    bool hit_ci = false;
+    for (const auto& cid : target_ids) {
+      if (cid == q) hit_exact = true;
+      if (to_lower_ascii(cid) == q_low) hit_ci = true;
+    }
+    if (hit_exact) exact_matches.push_back(&b);
+    if (hit_ci) ci_matches.push_back(&b);
+
+    if (!has_repo_conflict_model) {
+      for (const auto& cid : conflict_ids) {
+        if (cid == q || to_lower_ascii(cid) == q_low) {
+          has_repo_conflict_model = true;
+          break;
+        }
+      }
+    }
   }
 
   const bool has_repo_candidate = (!repo_exact_matches.empty() || !repo_ci_matches.empty());
-  const bool has_model_candidate = (!display_exact_matches.empty() || !display_ci_matches.empty() ||
-                                    !alias_exact_matches.empty() || !alias_ci_matches.empty());
-  if (has_repo_candidate && has_model_candidate) {
+  if (has_repo_candidate && has_repo_conflict_model) {
     vx::fail("bxd rm: '{}' matches both a cached repository directory and a model ID; "
              "use explicit 'hf:org/repo' to delete the entire repository",
              query);
   }
 
   const DiscoveredBundle* target = nullptr;
-  if (display_exact_matches.size() == 1) {
-    target = display_exact_matches[0];
-  } else if (display_exact_matches.size() > 1) {
-    vx::fail("bxd rm: ambiguous model ID '{}' matches {} cached models; use explicit 'hf:org/repo' to delete a repository",
-             query, display_exact_matches.size());
-  } else if (alias_exact_matches.size() == 1) {
-    target = alias_exact_matches[0];
-  } else if (alias_exact_matches.size() > 1) {
+  if (exact_matches.size() == 1) {
+    target = exact_matches[0];
+  } else if (exact_matches.size() > 1) {
     vx::fail("bxd rm: ambiguous model ID '{}' matches {} cached models; use the exact listed ID or 'hf:org/repo'",
-             query, alias_exact_matches.size());
-  } else if (display_ci_matches.size() == 1) {
-    target = display_ci_matches[0];
-  } else if (display_ci_matches.size() > 1) {
+             query, exact_matches.size());
+  } else if (ci_matches.size() == 1) {
+    target = ci_matches[0];
+  } else if (ci_matches.size() > 1) {
     vx::fail("bxd rm: ambiguous model ID '{}' matches {} cached models with different casing; "
              "specify exact case or 'hf:org/repo'",
-             query, display_ci_matches.size());
-  } else if (alias_ci_matches.size() == 1) {
-    target = alias_ci_matches[0];
-  } else if (alias_ci_matches.size() > 1) {
-    vx::fail("bxd rm: ambiguous model ID '{}' matches {} cached models with different casing; "
-             "specify exact case or 'hf:org/repo'",
-             query, alias_ci_matches.size());
+             query, ci_matches.size());
   }
 
   if (target != nullptr) {
-    const fs::path sd = normalize_dir_path(vx::platform::utf8_path(target->source_dir));
+    const fs::path sd = strip_trailing_separators(vx::platform::utf8_path(target->source_dir));
     const std::string main_fn = vx::platform::path_to_utf8(target->main_path.filename());
     const SplitNameInfo target_si = parse_split_gguf_name(main_fn);
     bool removed_any = false;
@@ -2047,7 +2115,7 @@ bool remove_cached_bundle(std::string_view query, const std::filesystem::path& c
         (void)fs::remove(rev_p, rec);
       }
     }
-    if (removed_any && is_direct_child_dir(sd, root)) {
+    if (removed_any && is_direct_child_of_canonical_root(sd, root)) {
       std::error_code eec;
       if (fs::is_empty(sd, eec) && !eec) (void)fs::remove(sd, eec);
     }
