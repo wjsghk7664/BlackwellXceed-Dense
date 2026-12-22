@@ -7,7 +7,8 @@
 //     with rolling EMA ema_tau (alpha=0.25, init=7.0), +/-0.6 deadband 2-round hysteresis,
 //     prose & offload/PCIe penalty, right-censoring compensation, and eager graph buckets {4, 5, 8, 16}.
 //   - Pillar 1B: Exact power-of-2 sliding-window KV ring capacity (`2048`, mask `& 2047`,
-//     `eff_sliding_window = 2032`), halving draft KV VRAM and enabling single-cycle bitmask wrap!
+//     `eff_sliding_window = 2032` for `spec_margin=16` / `2016` for `chain2` `spec_margin=32`),
+//     halving draft KV VRAM and enabling single-cycle bitmask wrap!
 
 #include <algorithm>
 #include <array>
@@ -53,7 +54,8 @@ inline bool iequals_ascii(std::string_view a, std::string_view b) noexcept {
 // Exact power-of-2 sliding-window ring-buffer capacity for DFlash2 KV cache:
 // When `sliding_window > 0`, caps physical KV storage to the smallest power-of-2 >= sliding_window
 // (exact 2048 for window=2048, replacing 2560/2600/4096 and halving draft KV VRAM).
-// Uncommitted speculative safety is enforced via kv_effective_sliding_window() (= 2032 for ring=2048).
+// Uncommitted speculative safety is enforced via kv_effective_sliding_window()
+// (`2032` for `spec_margin=16`, or `2016` when `chain2` `spec_margin=32` on a 2048 ring).
 inline int kv_ring_capacity(int max_ctx, int sliding_window = 2048) noexcept {
   const int eff_ctx = std::max(1, max_ctx);
   if (sliding_window <= 0) return eff_ctx;

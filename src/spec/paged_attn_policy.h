@@ -57,4 +57,23 @@ inline PagedAttnSplitKPlan plan_paged_attn_splitk(const axd::multi::ExecTopology
   return out;
 }
 
+// Validates that Tree Attention on a direct SWA ring (`d_cur_kv_slots == nullptr && d_block_table == nullptr`)
+// has enough ring slack (`kv_ring_cap >= eff_window + M - 1`) so speculative tree children written at
+// `(prefix_len + j) % kv_ring_cap` can NEVER overwrite live root history in the SWA ring!
+inline bool paged_attn_swa_tree_ring_safe(bool is_tree,
+                                          bool has_cur_kv_slots,
+                                          bool has_block_table,
+                                          bool is_sliding,
+                                          int sliding_window,
+                                          int kv_ring_cap,
+                                          int M,
+                                          int prefix_len = 0) noexcept {
+  if (!is_tree || has_cur_kv_slots || has_block_table || !is_sliding || kv_ring_cap <= 0 || M <= 1) {
+    return true;
+  }
+  const int eff_win = (sliding_window > 0) ? sliding_window : std::max(0, prefix_len);
+  const int min_ring = (eff_win > 0) ? (eff_win + M - 1) : M;
+  return kv_ring_cap >= min_ring;
+}
+
 }  // namespace axd::spec

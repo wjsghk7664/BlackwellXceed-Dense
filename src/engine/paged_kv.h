@@ -306,7 +306,14 @@ class PagedKvPool {
           vx::fail("PagedKvPool::attach_shared_prefix_pages: unsealed page {} requires explicit prefix_tokens", i);
         }
         saw_unsealed = true;
-        new_mm_tags.push_back((i < block_mm_tags.size()) ? block_mm_tags[i] : 0ull);
+        uint64_t eff_tag = blk.mm_tag;
+        if (!block_mm_tags.empty() && i < block_mm_tags.size()) {
+          if (blk.mm_tag != 0ull && block_mm_tags[i] != blk.mm_tag) {
+            vx::fail("PagedKvPool::attach_shared_prefix_pages: mm_tag mismatch on unsealed page {}", i);
+          }
+          eff_tag = block_mm_tags[i];
+        }
+        new_mm_tags.push_back(eff_tag);
       }
     }
     if (saw_unsealed) {
@@ -387,6 +394,7 @@ class PagedKvPool {
     }
     // Copy-on-Write: detach from shared/finalized block and allocate fresh private block.
     const int32_t new_pb = alloc_private_block();
+    blocks_[static_cast<size_t>(new_pb)].mm_tag = blk.mm_tag;
     blk.ref_count = std::max(0, blk.ref_count - 1);
     blk.lru_stamp = ++lru_clock_;
     sb[static_cast<size_t>(lb)] = new_pb;
@@ -435,6 +443,7 @@ class PagedKvPool {
         return cur_pb;
       }
       const int32_t new_pb = alloc_private_block();
+      blocks_[static_cast<size_t>(new_pb)].mm_tag = blk.mm_tag;
       try {
         copy_page_fn(new_pb, cur_pb);
         sb[static_cast<size_t>(lb)] = new_pb;
@@ -521,13 +530,21 @@ class PagedKvPool {
     for (size_t i = 0; i < block_mm_tags.size() && i < total_touched; ++i) {
       if (block_mm_tags[i] != 0ull) smm[i] = block_mm_tags[i];
     }
+    // Keep PhysBlock::mm_tag up to date even on unfinalized partial pages so sharing/COW before
+    // finalization never drops multimodal isolation tags!
+    auto& sb = slot_blocks_[s];
+    for (size_t lb = 0; lb < total_touched && lb < sb.size(); ++lb) {
+      const int32_t pb = sb[lb];
+      if (is_valid_block_id(pb) && !blocks_[static_cast<size_t>(pb)].finalized && smm[lb] != 0ull) {
+        blocks_[static_cast<size_t>(pb)].mm_tag = smm[lb];
+      }
+    }
 
     const size_t known_prefix_len =
         std::min<size_t>(stoks.size(), std::min<size_t>(new_len, static_cast<size_t>(first_unhashed)));
     const size_t total_full = known_prefix_len / kKvPageSize;
     const size_t first_touched_blk = static_cast<size_t>(start_pos >> kKvPageShift);
 
-    auto& sb = slot_blocks_[s];
     uint64_t prev_h = 0;
     for (size_t lb = 0; lb < total_full && lb < sb.size(); ++lb) {
       const int32_t pb = sb[lb];

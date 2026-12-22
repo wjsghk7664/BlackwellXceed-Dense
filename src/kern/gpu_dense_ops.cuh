@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <stdexcept>
 
 #include "kern/arch_policy.cuh"
 #include "model/dense_model.h"
@@ -5514,6 +5515,13 @@ inline void launch_flash_paged_splitk_d128(
     const int32_t* d_cur_kv_slots = nullptr,
     const uint32_t* d_tree_mask = nullptr) {
   if (M <= 0 || n_head <= 0 || n_head_kv <= 0 || !d_q || !d_k_cache || !d_v_cache || !d_attn_out) return;
+  if (!axd::spec::paged_attn_swa_tree_ring_safe(
+          d_tree_mask != nullptr, d_cur_kv_slots != nullptr, d_block_table != nullptr,
+          is_sliding, sliding_window, kv_ring_cap, M, prefix_len)) {
+    throw std::invalid_argument(
+        "launch_flash_paged_splitk_d128: tree mode on SWA ring without d_cur_kv_slots requires "
+        "kv_ring_cap >= sliding_window + M - 1 to avoid overwriting live root history");
+  }
   const int eff_ctx = is_sliding && sliding_window > 0 ? std::min(prefix_len, sliding_window) : prefix_len;
   axd::multi::ExecTopologyDesc topo{};
   topo.sm_count = sm_count;

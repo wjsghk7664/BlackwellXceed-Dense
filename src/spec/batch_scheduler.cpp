@@ -5,6 +5,14 @@
 
 namespace axd::spec {
 
+namespace {
+
+inline int blocks_for_tokens(int n_tokens) noexcept {
+  return (n_tokens <= 0) ? 0 : ((n_tokens + engine::kKvPageSize - 1) / engine::kKvPageSize);
+}
+
+}  // namespace
+
 ContinuousBatchSchedulerCore::ContinuousBatchSchedulerCore(const BatchSchedulerConfig& cfg) {
   reset(cfg);
 }
@@ -16,8 +24,10 @@ void ContinuousBatchSchedulerCore::reset(const BatchSchedulerConfig& cfg) {
   kv_pool_.init(cfg_.max_slots, cfg_.max_context, cfg_.total_phys_blocks,
                 cfg_.n_global_layers, cfg_.collapse_2d_bt);
   adaptive_k_.configure(cfg_.adaptive_k);
+  const int eff_max_graph_rows =
+      (cfg_.max_backend_rows > 0) ? std::min(cfg_.max_graph_rows, cfg_.max_backend_rows) : cfg_.max_graph_rows;
   graph_buckets_ = build_vram_aware_graph_buckets(
-      cfg_.max_graph_rows, cfg_.max_slots, cfg_.free_vram_bytes,
+      eff_max_graph_rows, cfg_.max_slots, cfg_.free_vram_bytes,
       /*pow2_above_16=*/false, /*include_r3=*/false, /*include_r5=*/true);
 
   slots_.assign(static_cast<size_t>(cfg_.max_slots), SlotEntry{});
@@ -35,11 +45,10 @@ void ContinuousBatchSchedulerCore::reset(const BatchSchedulerConfig& cfg) {
 
 uint64_t ContinuousBatchSchedulerCore::enqueue(BatchSlotRequest req) {
   const int prompt_len = static_cast<int>(req.prompt_tokens.size());
-  const int need_prompt_blocks = (prompt_len + engine::kKvPageSize - 1) / engine::kKvPageSize;
-  const int cand_decode_reserve =
-      (req.max_new_tokens > 0 && prompt_len < cfg_.max_context && (prompt_len % engine::kKvPageSize) == 0) ? 1 : 0;
+  const int max_final = std::min(cfg_.max_context, prompt_len + std::max(0, req.max_new_tokens));
+  const int need_total_blocks = blocks_for_tokens(max_final);
   if (prompt_len <= 0 || prompt_len > cfg_.max_context ||
-      need_prompt_blocks + cand_decode_reserve > kv_pool_.total_phys_blocks()) {
+      need_total_blocks > kv_pool_.total_phys_blocks()) {
     ++rejected_total_;
     return 0;
   }
@@ -63,11 +72,10 @@ int ContinuousBatchSchedulerCore::admit_pending() {
 
     BatchSlotRequest req = std::move(queue_.front());
     const int prompt_len = static_cast<int>(req.prompt_tokens.size());
-    const int full_prompt_blocks = (prompt_len + engine::kKvPageSize - 1) / engine::kKvPageSize;
-    const int cand_decode_reserve =
-        (req.max_new_tokens > 0 && prompt_len < cfg_.max_context && (prompt_len % engine::kKvPageSize) == 0) ? 1 : 0;
+    const int cand_max_final = std::min(cfg_.max_context, prompt_len + std::max(0, req.max_new_tokens));
+    const int cand_total_blocks = blocks_for_tokens(cand_max_final);
     if (prompt_len <= 0 || prompt_len > cfg_.max_context ||
-        full_prompt_blocks + cand_decode_reserve > kv_pool_.total_phys_blocks()) {
+        cand_total_blocks > kv_pool_.total_phys_blocks()) {
       queue_.pop_front();
       ++rejected_total_;
       continue;
@@ -90,37 +98,24 @@ int ContinuousBatchSchedulerCore::admit_pending() {
       }
     }
 
-    // Reserve decode write pages for already-active slots + incoming candidate so admission cannot deadlock (P1-10).
-    int active_count = 0;
-    int active_decode_reserve = 0;
+    // Reserve full remaining worst-case generation blocks for every active slot + incoming candidate
+    // so multi-step decode across all admitted slots can ALWAYS complete without pool exhaustion!
+    int active_full_reserve = 0;
     for (const auto& s : slots_) {
       if (!s.active) continue;
-      ++active_count;
-      if (s.generated < s.req.max_new_tokens && s.seq_len < cfg_.max_context) {
-        const int want_b = adaptive_k_.target_B(s.slot_id, s.req.prose_hint, s.req.has_grammar);
-        const int step_w = std::clamp(
-            std::min({want_b, std::max(1, s.req.window_size), s.req.max_new_tokens - s.generated,
-                      cfg_.max_context - s.seq_len}),
-            1, 16);
-        active_decode_reserve += kv_pool_.additional_blocks_needed_for_write(s.slot_id, s.seq_len, step_w);
+      const int rem_gen = std::max(0, s.req.max_new_tokens - s.generated);
+      const int max_final = std::min(cfg_.max_context, s.seq_len + rem_gen);
+      const int need_total = blocks_for_tokens(max_final);
+      const int cur_blks = kv_pool_.slot_block_count(s.slot_id);
+      if (need_total > cur_blks) {
+        active_full_reserve += (need_total - cur_blks);
       }
     }
 
-    int eff_cand_decode_reserve = cand_decode_reserve;
-    if (active_count > 0 && req.max_new_tokens > 0 && prompt_len < cfg_.max_context) {
-      const int cand_step_w = std::clamp(
-          std::min({cfg_.adaptive_k.max_block_size, std::max(1, req.window_size), req.max_new_tokens,
-                    cfg_.max_context - prompt_len}),
-          1, 16);
-      eff_cand_decode_reserve =
-          std::max(cand_decode_reserve,
-                   (prompt_len + cand_step_w + engine::kKvPageSize - 1) / engine::kKvPageSize - full_prompt_blocks);
-    }
-
     const int rem_prompt = std::max(0, prompt_len - reused);
-    const int need_new_blocks = (rem_prompt + engine::kKvPageSize - 1) / engine::kKvPageSize;
+    const int cand_need_new_and_gen = std::max(0, cand_total_blocks - static_cast<int>(matched_pages.size()));
     const int avail_after_pin = kv_pool_.available_blocks() - pinned_from_cache;
-    if (avail_after_pin < active_decode_reserve + need_new_blocks + eff_cand_decode_reserve) {
+    if (avail_after_pin < active_full_reserve + cand_need_new_and_gen) {
       queue_.front() = std::move(req);
       break;
     }
@@ -175,6 +170,9 @@ int ContinuousBatchSchedulerCore::select_graph_bucket(int total_rows) const noex
 std::vector<BatchStepCohortPlan> ContinuousBatchSchedulerCore::plan_decode_cohorts() {
   std::vector<SlotDraftBudget> budgets;
   budgets.reserve(static_cast<size_t>(cfg_.max_slots));
+  std::vector<int> slot_eff_b(static_cast<size_t>(cfg_.max_slots), 0);
+  int avail_blocks_budget = kv_pool_.available_blocks();
+
   for (int sid = 0; sid < cfg_.max_slots; ++sid) {
     auto& st = slots_[static_cast<size_t>(sid)];
     if (!st.active) continue;
@@ -186,13 +184,26 @@ std::vector<BatchStepCohortPlan> ContinuousBatchSchedulerCore::plan_decode_cohor
       continue;
     }
     const int want_b = adaptive_k_.target_B(st.slot_id, st.req.prose_hint, st.req.has_grammar);
-    const int eff_b = std::clamp(std::min({want_b, std::max(1, st.req.window_size), rem_gen, rem_ctx}), 1, 16);
+    int eff_b = std::clamp(std::min({want_b, std::max(1, st.req.window_size), rem_gen, rem_ctx}), 1, 16);
+    // Belt-and-suspenders runtime KV block budget check: never schedule more write rows than fit in
+    // available physical pages on this step!
+    int need_blks = kv_pool_.additional_blocks_needed_for_write(sid, st.seq_len, eff_b);
+    while (eff_b > 0 && need_blks > avail_blocks_budget) {
+      --eff_b;
+      need_blks = (eff_b > 0) ? kv_pool_.additional_blocks_needed_for_write(sid, st.seq_len, eff_b) : 0;
+    }
+    if (eff_b <= 0) continue;
+    avail_blocks_budget -= need_blks;
+    slot_eff_b[static_cast<size_t>(sid)] = eff_b;
     budgets.push_back(SlotDraftBudget{st.slot_id, eff_b});
   }
   if (budgets.empty()) return {};
 
   const auto cohorts = partition_mixed_k_cohorts(budgets, cfg_.enable_mixed_k_cohorts, cfg_.min_cohort_spread);
   int max_cohort_rows = (cfg_.max_graph_rows > 0) ? cfg_.max_graph_rows : 128;
+  if (cfg_.max_backend_rows > 0) {
+    max_cohort_rows = std::min(max_cohort_rows, cfg_.max_backend_rows);
+  }
   if (!graph_buckets_.empty()) {
     max_cohort_rows = std::min(max_cohort_rows, graph_buckets_.back());
   }
@@ -217,10 +228,7 @@ std::vector<BatchStepCohortPlan> ContinuousBatchSchedulerCore::plan_decode_cohor
     };
 
     for (int sid : c.slot_indices) {
-      const auto& st = slots_[static_cast<size_t>(sid)];
-      const int rem_gen = st.req.max_new_tokens - st.generated;
-      const int rem_ctx = cfg_.max_context - st.seq_len;
-      const int vsz = std::clamp(std::min({c.block_b, std::max(1, st.req.window_size), rem_gen, rem_ctx}), 1, 16);
+      const int vsz = std::clamp(std::min(c.block_b, slot_eff_b[static_cast<size_t>(sid)]), 1, 16);
       if (!cur.slot_ids.empty() && sub_rows + vsz > max_cohort_rows) {
         flush_cur();
       }

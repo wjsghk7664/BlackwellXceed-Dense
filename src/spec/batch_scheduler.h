@@ -45,6 +45,7 @@ struct BatchSchedulerConfig {
   int n_global_layers = 10;
   bool collapse_2d_bt = true;
   int max_graph_rows = 128;
+  int max_backend_rows = 32;  // Engine speculative batch row ceiling (`engine::kMaxSpecWindow = 32`)
   uint64_t free_vram_bytes = 4ull * 1024ull * 1024ull * 1024ull;
   bool enable_mixed_k_cohorts = true;
   int min_cohort_spread = 4;

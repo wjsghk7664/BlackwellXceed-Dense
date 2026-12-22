@@ -1,16 +1,16 @@
 #pragma once
-// Volta `sm_70` 2-GPU NVLink P2P & Host-Fallback Tensor-Parallel (TP=2) AllReduce Primitives
-// for VoltaXceed-Dense (`vxd`).
+// Cross-Architecture (`sm_70` / `sm_86` / `sm_120a`) Multi-GPU NVLink P2P, PCIe P2P, & Mapped-Host
+// Tensor-Parallel (`world in {2, 3, 4}`) AllReduce & Top-64+LSE Collective Primitives.
 //
 // Two specialized communication regimes:
 //   1. Decode & Speculative Tree Verify (`M <= 32`):
-//      - Zero-Fence 128-bit NVLink LL16 Direct-PUSH (`st.volatile.global.v4.u32` / `ld.volatile.global.v4.u32`):
-//        packs 3 FP32 values + 32-bit monotonic `seq` tag per 16B NVLink transaction, using Push-All-Then-Poll-All
-//        so every packet for a row flies across NVLink in a single RTT.
-//      - Fused Single-Kernel `k_tp2_ll16_allreduce_fused_norm_rot128`: executes LL16 AllReduce -> PostNorm ->
-//        Residual Update -> Optional BF16 Tap Capture -> Next Sublayer RMSNorm -> In-Register FWHT-128/2x64
-//        straight through Volta SMEM (eliminating 104 launches & 104 HBM2 round-trips/step, 100% FP32 exact!).
-//      - Automatic 8-byte mapped-host LL8 fallback (`uint2 {val, seq}` + `__nanosleep(32)`) on non-P2P PCIe links.
+//      - System-Scope Release/Acquire 16-Byte NVLink LL16 (`st.relaxed.sys` payload -> `st.release.sys` seq /
+//        `ld.acquire.sys` seq -> `ld.relaxed.sys` payload): packs 6x FP16 (`USE_BF16=true`, 50% traffic) or
+//        3x FP32 (`USE_BF16=false`, exact) + 32-bit monotonic `seq` tag per 16B packet.
+//      - Fused Single-Kernel `k_tp2_ll16_allreduce_fused_norm_rot128` / `k_tp_ll16_multi_cta_fused_norm_rot128`:
+//        executes LL16 AllReduce -> PostNorm -> Residual Update -> Optional BF16 Tap -> Next RMSNorm -> FWHT-128
+//        straight through SMEM, with general element-wise `k_tp_ll16_elem_allreduce` fallback for unaligned `D`.
+//      - Tear-free 8-byte LL8 P2P (`CTA cap <= 8`) and mapped-host LL8 fallback (`uint2 {val, seq}`) on non-P2P links.
 //   2. Bulk Chunked Prefill (`M > 32`):
 //      - Row-Scaled FP16 (`2.0006 B/elem`, 10-bit mantissa + full FP32 exponent range) bidirectional NVLink DMA
 //        overlapped on a dedicated `comm_stream` with Fused `AddPeer + PostNorm + Res + NextRMSNorm + FWHT`.
@@ -149,6 +149,26 @@ __device__ __forceinline__ float tp2_ld_f32_rlx_gpu(const float* p) {
   asm volatile("ld.volatile.global.f32 %0, [%1];" : "=f"(v) : "l"(p) : "memory");
 #endif
   return v;
+}
+
+__device__ __forceinline__ void tp2_st_f32_rlx_gpu(float* p, float v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  asm volatile("st.relaxed.gpu.global.f32 [%0], %1;" ::"l"(p), "f"(v) : "memory");
+#else
+  asm volatile("st.volatile.global.f32 [%0], %1;" ::"l"(p), "f"(v) : "memory");
+#endif
+}
+
+__device__ __forceinline__ uint32_t tp2_atomic_add_u32_acq_rel_gpu(uint32_t* p, uint32_t inc) {
+  uint32_t old_v;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;" : "=r"(old_v) : "l"(p), "r"(inc) : "memory");
+#else
+  __threadfence();
+  old_v = atomicAdd(p, inc);
+  __threadfence();
+#endif
+  return old_v;
 }
 
 __device__ __forceinline__ void tp2_st_u4_rel(uint4* p, uint4 v) {
@@ -377,12 +397,12 @@ static __global__ void __launch_bounds__(256) k_tp2_ll16_allreduce_bf16(
   }
 }
 
-// MULTI-CTA FUSED Decode/Verify Single-Kernel (`C` CTAs/row, `M * C <= sm_count` -> 13-64 SMs blasting NVLink in parallel!):
+// MULTI-CTA FUSED Decode/Verify Single-Kernel (`C` CTAs/row, `M * C <= min_clique_sm_count`):
 //   - Each CTA owns a disjoint contiguous range `[b0, b1)` of 128-element blocks (`2..6.5 KB` SMEM -> max occupancy!).
-//   - `USE_BF16=true`: 6x BF16/pkt (`50%` NVLink traffic, symmetric `f32(bf16(a))+f32(bf16(b))` bit-exact across both GPUs!).
+//   - `USE_BF16=true`: 6x FP16/pkt (`50%` NVLink traffic, symmetric `f32(f16(a))+f32(f16(b))` bit-exact across both GPUs!).
 //   - `USE_BF16=false`: 3x FP32/pkt (100% IEEE-754 FP32 exact!).
-//   - Deterministic `Tp2RowBar` reduction (sums `partial[0..C-1]` in fixed order -> bit-exact across Rank 0 & Rank 1,
-//     self-resetting before release -> 100% CUDA Graph safe with ZERO `cudaMemset`!).
+//   - Deterministic `Tp2RowBar` reduction with device-scope `atom.acq_rel.gpu` arrival + `st.release.gpu` / `ld.acquire.gpu`
+//     broadcast (sums `partial[0..C-1]` in fixed order -> bit-exact across ranks when launched with consensus `C`!).
 template <bool USE_BF16>
 static __global__ void __launch_bounds__(128) k_tp2_ll16_multi_cta_fused_norm_rot128(
     const float* __restrict__ d_sub,
@@ -574,9 +594,8 @@ static __global__ void __launch_bounds__(128) k_tp2_ll16_multi_cta_fused_norm_ro
       if (C == 1) {
         s_inv_post = rsqrtf(cta_tot / static_cast<float>(D) + post_eps);
       } else {
-        bar.partial_p[cta_id] = cta_tot;
-        __threadfence();
-        const uint32_t arrived = atomicAdd(&bar.cnt_p, 1u) + 1u;
+        tp2_st_f32_rlx_gpu(&bar.partial_p[cta_id], cta_tot);
+        const uint32_t arrived = tp2_atomic_add_u32_acq_rel_gpu(&bar.cnt_p, 1u) + 1u;
         if (arrived == static_cast<uint32_t>(C)) {
           float full_tot = 0.0f;
           for (int c = 0; c < C; ++c) full_tot += tp2_ld_f32_rlx_gpu(&bar.partial_p[c]);
@@ -673,9 +692,8 @@ static __global__ void __launch_bounds__(128) k_tp2_ll16_multi_cta_fused_norm_ro
     if (C == 1) {
       s_inv_next = rsqrtf(cta_tot / static_cast<float>(D) + next_eps);
     } else {
-      bar.partial_n[cta_id] = cta_tot;
-      __threadfence();
-      const uint32_t arrived = atomicAdd(&bar.cnt_n, 1u) + 1u;
+      tp2_st_f32_rlx_gpu(&bar.partial_n[cta_id], cta_tot);
+      const uint32_t arrived = tp2_atomic_add_u32_acq_rel_gpu(&bar.cnt_n, 1u) + 1u;
       if (arrived == static_cast<uint32_t>(C)) {
         float full_tot = 0.0f;
         for (int c = 0; c < C; ++c) full_tot += tp2_ld_f32_rlx_gpu(&bar.partial_n[c]);
@@ -1350,27 +1368,38 @@ inline void launch_tp2_ll16_allreduce_bf16(cudaStream_t stream,
       d_epoch_ptr, sync_id, d_timeout_flag);
 }
 
+// Legacy TP=2 Multi-CTA Fused LL16 Launcher (`D % 128 == 0` required; use `launch_tp_collective_fused` for unaligned `D`).
+// `min_clique_sm_count` MUST be the rank-consensus clique minimum SM count (`topo.effective_collective_sm_count()`),
+// or pass `explicit_row_ctas > 0` from `plan_dense_collective().row_ctas`, so heterogeneous-SM cliques always execute
+// with identical CTA count `C` and bit-identical FP32 RMSNorm reduction order across ranks.
 inline void launch_tp2_ll16_multi_cta_fused_norm_rot128(
     cudaStream_t stream, bool use_bf16,
     const float* d_sub, float* d_res,
-    int M, int D, int sm_count,
+    int M, int D, int min_clique_sm_count,
     uint4* peer_ll16_base, const uint4* my_ll16_base, size_t slot_stride_u4,
     Tp2RowBar* d_row_bars,
     const uint32_t* d_epoch_ptr, int sync_id, uint32_t* d_timeout_flag,
     const float* post_w, float post_eps, const float* layer_scalar,
     bool do_next_rot, const float* next_w, float next_eps, bool add_unit_offset,
     gpu::FitqAct128* xq, float* x_rot_fp32, float* x_sum_fp32, __half* x_rot_f16, bool vtq_r64,
-    uint16_t* d_tap_bf16_opt = nullptr, int tap_slot = -1, int num_taps = 0) {
+    uint16_t* d_tap_bf16_opt = nullptr, int tap_slot = -1, int num_taps = 0,
+    int explicit_row_ctas = 0) {
   if (M <= 0 || D <= 0) return;
+  if ((D & 127) != 0 || D > kTp2MaxFusedSmemDim) {
+    throw std::invalid_argument(
+        "launch_tp2_ll16_multi_cta_fused_norm_rot128 requires D % 128 == 0 and D <= 16384; "
+        "use launch_tp_collective_fused for unaligned/oversized D");
+  }
   const int nb = D >> 7;
-  // Choose `C` CTAs/row so `M * C <= sm_count` (guaranteed simultaneous SM residency, 0 wave deadlock!).
-  const int max_c_hw = std::max(1, std::min({kTp2MaxRowCtas, nb, std::max(1, sm_count) / M}));
-  int C = max_c_hw;
-  if (M == 1 && nb >= 13) C = std::min(max_c_hw, 13);
-  else if (M <= 4) C = std::min(max_c_hw, 13);
-  else if (M <= 16) C = std::min(max_c_hw, 4);
-  else C = std::min(max_c_hw, 2);
-  if (C < 1) C = 1;
+  axd::multi::ExecTopologyDesc cons_topo{};
+  cons_topo.world = 2;
+  cons_topo.link_kind = axd::multi::CommLinkKind::NvLinkMesh;
+  cons_topo.sm_count = std::max(1, min_clique_sm_count);
+  cons_topo.min_clique_sm_count = std::max(1, min_clique_sm_count);
+  const int planned_c = (explicit_row_ctas > 0)
+                            ? explicit_row_ctas
+                            : axd::multi::compute_multi_cta_per_row(cons_topo, M, D);
+  const int C = std::clamp(planned_c, 1, std::min(kTp2MaxRowCtas, std::max(1, nb)));
   const int max_blks_cta = (nb + C - 1) / C;
   const size_t smem_bytes = static_cast<size_t>(max_blks_cta * 128 + 4) * sizeof(float);
   if (smem_bytes > 48 * 1024) ensure_tp2_fused_smem_attr(smem_bytes);
@@ -1499,6 +1528,10 @@ struct TpPeerPtrs4 {
   const uint4* my_ll16[kTpMaxPeers] = {nullptr, nullptr, nullptr};
   uint2* peer_ll8[kTpMaxPeers] = {nullptr, nullptr, nullptr};
   const uint2* my_ll8[kTpMaxPeers] = {nullptr, nullptr, nullptr};
+  // Dedicated Top-64+LSE shard mailboxes (MUST be physically disjoint from `peer_ll8`/`my_ll8`
+  // so Top-64 token IDs stored in `uint2.y` can never alias LL8 sequence tags!).
+  uint2* peer_topk64[kTpMaxPeers] = {nullptr, nullptr, nullptr};
+  const uint2* my_topk64[kTpMaxPeers] = {nullptr, nullptr, nullptr};
 };
 
 __device__ __forceinline__ bool tp_cand_better(float sa, int32_t ia, float sb, int32_t ib) {
@@ -1793,9 +1826,8 @@ static __global__ void __launch_bounds__(128, 4) k_tp_ll16_multi_cta_fused_norm_
       if (C == 1) {
         s_inv_post = rsqrtf(cta_tot / static_cast<float>(D) + post_eps);
       } else {
-        bar.partial_p[cta_id] = cta_tot;
-        __threadfence();
-        const uint32_t arrived = atomicAdd(&bar.cnt_p, 1u) + 1u;
+        tp2_st_f32_rlx_gpu(&bar.partial_p[cta_id], cta_tot);
+        const uint32_t arrived = tp2_atomic_add_u32_acq_rel_gpu(&bar.cnt_p, 1u) + 1u;
         if (arrived == static_cast<uint32_t>(C)) {
           float full_tot = 0.0f;
           for (int c = 0; c < C; ++c) full_tot += tp2_ld_f32_rlx_gpu(&bar.partial_p[c]);
@@ -1891,9 +1923,8 @@ static __global__ void __launch_bounds__(128, 4) k_tp_ll16_multi_cta_fused_norm_
     if (C == 1) {
       s_inv_next = rsqrtf(cta_tot / static_cast<float>(D) + next_eps);
     } else {
-      bar.partial_n[cta_id] = cta_tot;
-      __threadfence();
-      const uint32_t arrived = atomicAdd(&bar.cnt_n, 1u) + 1u;
+      tp2_st_f32_rlx_gpu(&bar.partial_n[cta_id], cta_tot);
+      const uint32_t arrived = tp2_atomic_add_u32_acq_rel_gpu(&bar.cnt_n, 1u) + 1u;
       if (arrived == static_cast<uint32_t>(C)) {
         float full_tot = 0.0f;
         for (int c = 0; c < C; ++c) full_tot += tp2_ld_f32_rlx_gpu(&bar.partial_n[c]);
@@ -2457,7 +2488,7 @@ static __global__ void __launch_bounds__(64) k_tp_push_topk64_lse_shard(
   const uint2 entry = make_uint2(__float_as_uint(sc), gid);
 #pragma unroll
   for (int peer = 0; peer < N_PEERS; ++peer) {
-    tp2_st_u2_rlx_sys(peers.peer_ll8[peer] + row_off + tid, entry);
+    tp2_st_u2_rlx_sys(peers.peer_topk64[peer] + row_off + tid, entry);
   }
   __syncthreads();
   if (tid == 0) {
@@ -2469,21 +2500,21 @@ static __global__ void __launch_bounds__(64) k_tp_push_topk64_lse_shard(
     const uint32_t max_bits = __float_as_uint(d_local_max[m]);
 #pragma unroll
     for (int peer = 0; peer < N_PEERS; ++peer) {
-      tp2_st_u2_rlx_sys(peers.peer_ll8[peer] + row_off + kK, sum_pkt);
-      uint32_t* flag_u = reinterpret_cast<uint32_t*>(peers.peer_ll8[peer] + row_off + kK + 1);
+      tp2_st_u2_rlx_sys(peers.peer_topk64[peer] + row_off + kK, sum_pkt);
+      uint32_t* flag_u = reinterpret_cast<uint32_t*>(peers.peer_topk64[peer] + row_off + kK + 1);
       tp2_st_u32_rlx_sys(flag_u + 1, max_bits);
       tp2_st_u32_rel_sys(flag_u + 0, seq);
     }
   }
 }
 
-static __device__ __forceinline__ const uint2* tp_select_my_ll8(const TpPeerPtrs4& peers, int idx) {
-  return (idx == 0) ? peers.my_ll8[0] : ((idx == 1) ? peers.my_ll8[1] : peers.my_ll8[2]);
+static __device__ __forceinline__ const uint2* tp_select_my_topk64(const TpPeerPtrs4& peers, int idx) {
+  return (idx == 0) ? peers.my_topk64[0] : ((idx == 1) ? peers.my_topk64[1] : peers.my_topk64[2]);
 }
 
 // Pillar 3C: Exact Online FP64 LSE + Top-64 Shard Merger across world in {2, 3, 4} (`0 B` spill).
-// Emits sorted Top-64 `(val, idx)`, exact global FP64 `lse`, `argmax`, captured probability mass,
-// and O(1) `d_out_mass_ok` flag for exact `top_p`/`min_p` sufficiency vs full-vocab fallback!
+// Accumulates shard `(max, sum_exp)` in canonical global rank order `0..N_PEERS` so `g_sum`, `g_lse`,
+// and `d_out_mass_ok` fallback decisions are bit-identical across every rank!
 template <int N_PEERS>
 static __global__ void __launch_bounds__(256) k_tp_merge_topk64_lse_shards(
     const float* __restrict__ d_local_val,
@@ -2491,6 +2522,7 @@ static __global__ void __launch_bounds__(256) k_tp_merge_topk64_lse_shards(
     const float* __restrict__ d_local_max,
     const double* __restrict__ d_local_sum_exp,
     int vocab_offset,
+    int my_rank,
     TpPeerPtrs4 peers,
     const uint32_t* __restrict__ d_epoch_ptr,
     int sync_id,
@@ -2515,6 +2547,7 @@ static __global__ void __launch_bounds__(256) k_tp_merge_topk64_lse_shards(
 
   const int m = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
+  const int r_me = (my_rank < 0) ? 0 : ((my_rank > N_PEERS) ? N_PEERS : my_rank);
   const uint32_t seq = tp2_make_seq(*d_epoch_ptr, sync_id);
   const size_t row_off = static_cast<size_t>(m) * kPktStride;
 
@@ -2522,7 +2555,7 @@ static __global__ void __launch_bounds__(256) k_tp_merge_topk64_lse_shards(
   __syncthreads();
 
   if (tid < N_PEERS) {
-    const uint32_t* flag_seq = reinterpret_cast<const uint32_t*>(tp_select_my_ll8(peers, tid) + row_off + kK + 1);
+    const uint32_t* flag_seq = reinterpret_cast<const uint32_t*>(tp_select_my_topk64(peers, tid) + row_off + kK + 1);
     unsigned long long t_end = 0ull;
     uint32_t spins = 0;
     while (tp2_ld_u32_acq_sys(flag_seq) != seq) {
@@ -2547,7 +2580,7 @@ static __global__ void __launch_bounds__(256) k_tp_merge_topk64_lse_shards(
     s_sc[tid] = valid ? d_local_val[static_cast<size_t>(m) * kK + k] : -1e38f;
     s_id[tid] = valid ? (raw_id + vocab_offset) : 0x7FFFFFFF;
   } else if (shard <= N_PEERS) {
-    const uint2 e = tp2_ld_u2_rlx_sys(tp_select_my_ll8(peers, shard - 1) + row_off + k);
+    const uint2 e = tp2_ld_u2_rlx_sys(tp_select_my_topk64(peers, shard - 1) + row_off + k);
     const int32_t gid = static_cast<int32_t>(e.y);
     const bool valid = (gid >= 0 && gid != 0x7FFFFFFF);
     s_sc[tid] = valid ? __uint_as_float(e.x) : -1e38f;
@@ -2558,27 +2591,30 @@ static __global__ void __launch_bounds__(256) k_tp_merge_topk64_lse_shards(
   }
 
   if (tid == 0) {
+    // Place local + peer shard stats into canonical global rank slots `0..N_PEERS` (assuming `peers.my_topk64`
+    // is ordered in ascending global rank order excluding `my_rank`) so FP64 `g_sum` is rank-invariant!
     double g_max = static_cast<double>(d_local_max[m]);
-    sh_s_max[0] = g_max;
-    sh_s_sum[0] = d_local_sum_exp[m];
+    sh_s_max[r_me] = g_max;
+    sh_s_sum[r_me] = d_local_sum_exp[m];
 #pragma unroll
     for (int peer = 0; peer < N_PEERS; ++peer) {
-      const uint2 sp = tp2_ld_u2_rlx_sys(peers.my_ll8[peer] + row_off + kK);
+      const int g_rank = (peer < r_me) ? peer : (peer + 1);
+      const uint2 sp = tp2_ld_u2_rlx_sys(peers.my_topk64[peer] + row_off + kK);
       const uint32_t max_bits =
-          tp2_ld_u32_rlx_sys(reinterpret_cast<const uint32_t*>(peers.my_ll8[peer] + row_off + kK + 1) + 1);
+          tp2_ld_u32_rlx_sys(reinterpret_cast<const uint32_t*>(peers.my_topk64[peer] + row_off + kK + 1) + 1);
       const unsigned long long sum_bits =
           (static_cast<unsigned long long>(sp.y) << 32) | static_cast<unsigned long long>(sp.x);
       const double pm = static_cast<double>(__uint_as_float(max_bits));
       const double ps = __longlong_as_double(static_cast<long long>(sum_bits));
-      sh_s_max[peer + 1] = pm;
-      sh_s_sum[peer + 1] = ps;
+      sh_s_max[g_rank] = pm;
+      sh_s_sum[g_rank] = ps;
       if (pm > g_max) g_max = pm;
     }
     double g_sum = 0.0;
 #pragma unroll
-    for (int s = 0; s <= N_PEERS; ++s) {
-      if (sh_s_sum[s] > 0.0) {
-        g_sum += sh_s_sum[s] * exp(sh_s_max[s] - g_max);
+    for (int g = 0; g <= N_PEERS; ++g) {
+      if (sh_s_sum[g] > 0.0) {
+        g_sum += sh_s_sum[g] * exp(sh_s_max[g] - g_max);
       }
     }
     s_g_lse = (g_sum > 0.0) ? (g_max + log(g_sum)) : g_max;
@@ -2831,7 +2867,7 @@ inline void launch_tp_collective_fused(
 }
 
 inline void launch_tp_push_and_merge_topk64_lse(
-    cudaStream_t stream, int world, int logit_rows, int vocab_offset,
+    cudaStream_t stream, int world, int my_rank, int logit_rows, int vocab_offset,
     const float* d_local_val, const int32_t* d_local_idx,
     const float* d_local_max, const double* d_local_sum_exp,
     const TpPeerPtrs4& peers_base, size_t pkt_slot_stride_u2,
@@ -2841,32 +2877,42 @@ inline void launch_tp_push_and_merge_topk64_lse(
     int32_t* d_out_argmax, float* d_out_mass, uint8_t* d_out_mass_ok,
     uint32_t* d_timeout_flag) {
   if (logit_rows <= 0 || world < 2 || world > kTpMaxWorld) return;
+  const int r_me = std::clamp(my_rank, 0, world - 1);
   const int slot = sync_id & (kTp2Slots - 1);
   TpPeerPtrs4 ps = peers_base;
   for (int p = 0; p < world - 1; ++p) {
-    ps.peer_ll8[p] = peers_base.peer_ll8[p] + static_cast<size_t>(slot) * pkt_slot_stride_u2;
-    ps.my_ll8[p] = peers_base.my_ll8[p] + static_cast<size_t>(slot) * pkt_slot_stride_u2;
+    if ((peers_base.peer_topk64[p] != nullptr && peers_base.peer_topk64[p] == peers_base.peer_ll8[p]) ||
+        (peers_base.my_topk64[p] != nullptr && peers_base.my_topk64[p] == peers_base.my_ll8[p])) {
+      throw std::invalid_argument(
+          "launch_tp_push_and_merge_topk64_lse: peer_topk64/my_topk64 MUST be physically disjoint from LL8 mailboxes");
+    }
+    if (peers_base.peer_topk64[p]) {
+      ps.peer_topk64[p] = peers_base.peer_topk64[p] + static_cast<size_t>(slot) * pkt_slot_stride_u2;
+    }
+    if (peers_base.my_topk64[p]) {
+      ps.my_topk64[p] = peers_base.my_topk64[p] + static_cast<size_t>(slot) * pkt_slot_stride_u2;
+    }
   }
   const unsigned rows = static_cast<unsigned>(logit_rows);
   if (world == 2) {
     k_tp_push_topk64_lse_shard<1><<<rows, 64, 0, stream>>>(
         d_local_val, d_local_idx, d_local_max, d_local_sum_exp, vocab_offset, ps, d_epoch_ptr, sync_id);
     k_tp_merge_topk64_lse_shards<1><<<rows, 256, 0, stream>>>(
-        d_local_val, d_local_idx, d_local_max, d_local_sum_exp, vocab_offset, ps, d_epoch_ptr, sync_id,
+        d_local_val, d_local_idx, d_local_max, d_local_sum_exp, vocab_offset, r_me, ps, d_epoch_ptr, sync_id,
         min_required_mass, min_p_threshold, d_out_val, d_out_idx, d_out_lse, d_out_argmax,
         d_out_mass, d_out_mass_ok, d_timeout_flag);
   } else if (world == 3) {
     k_tp_push_topk64_lse_shard<2><<<rows, 64, 0, stream>>>(
         d_local_val, d_local_idx, d_local_max, d_local_sum_exp, vocab_offset, ps, d_epoch_ptr, sync_id);
     k_tp_merge_topk64_lse_shards<2><<<rows, 256, 0, stream>>>(
-        d_local_val, d_local_idx, d_local_max, d_local_sum_exp, vocab_offset, ps, d_epoch_ptr, sync_id,
+        d_local_val, d_local_idx, d_local_max, d_local_sum_exp, vocab_offset, r_me, ps, d_epoch_ptr, sync_id,
         min_required_mass, min_p_threshold, d_out_val, d_out_idx, d_out_lse, d_out_argmax,
         d_out_mass, d_out_mass_ok, d_timeout_flag);
   } else {
     k_tp_push_topk64_lse_shard<3><<<rows, 64, 0, stream>>>(
         d_local_val, d_local_idx, d_local_max, d_local_sum_exp, vocab_offset, ps, d_epoch_ptr, sync_id);
     k_tp_merge_topk64_lse_shards<3><<<rows, 256, 0, stream>>>(
-        d_local_val, d_local_idx, d_local_max, d_local_sum_exp, vocab_offset, ps, d_epoch_ptr, sync_id,
+        d_local_val, d_local_idx, d_local_max, d_local_sum_exp, vocab_offset, r_me, ps, d_epoch_ptr, sync_id,
         min_required_mass, min_p_threshold, d_out_val, d_out_idx, d_out_lse, d_out_argmax,
         d_out_mass, d_out_mass_ok, d_timeout_flag);
   }

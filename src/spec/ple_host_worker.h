@@ -132,7 +132,6 @@ class HostRamPleWorker {
     const uint64_t gen = ++submitted_gen_[s];
     pending_gen_[s] = gen;
     pending_[s] = true;
-    prune_completed_locked(s);
     lk.unlock();
     cv_work_.notify_one();
     return gen;
@@ -299,27 +298,14 @@ class HostRamPleWorker {
         completed_[pick][job_gen] = std::move(r);
         running_[pick] = false;
         if (job_gen > done_gen_[pick]) done_gen_[pick] = job_gen;
-        prune_completed_locked(pick);
       }
       cv_done_.notify_all();
     }
   }
 
-  void prune_completed_locked(int s) {
-    constexpr size_t kMaxRetainedCompleted = 64;
-    auto& comp = completed_[s];
-    if (comp.size() <= kMaxRetainedCompleted) return;
-    uint64_t min_wait = std::numeric_limits<uint64_t>::max();
-    for (uint64_t g : active_waiters_[s]) {
-      if (g < min_wait) min_wait = g;
-    }
-    const uint64_t keep_floor = std::min(min_wait, submitted_gen_[s]);
-    while (comp.size() > kMaxRetainedCompleted && !comp.empty()) {
-      auto oldest = comp.begin();
-      if (oldest->first >= keep_floor) break;
-      comp.erase(oldest);
-    }
-  }
+  // Every completed generation is preserved in `completed_[slot]` until explicitly consumed by
+  // `wait_generation(slot, gen)` / `wait_slot(slot)` (or cleared on restart / destruction),
+  // guaranteeing that delayed waits across 65+ queued generations never lose results or exceptions.
 
   mutable std::mutex mu_;
   std::condition_variable cv_work_;
