@@ -1215,6 +1215,86 @@ __global__ void __launch_bounds__(256, 4) k_mxfp8_gemv_sm120(
   }
 }
 
+// Wave 3B (Pillar 2): Zero-Spill NVFP4 DirectPush LL16 Epilogue (`world in {2, 3, 4}`).
+template <bool USE_F16, int N_PEERS>
+static __global__ void __launch_bounds__(128) k_nvfp4_direct_push_ll16_epilogue(
+    const float* __restrict__ d_proj,
+    int D, int C,
+    uint4* peer0, uint4* peer1, uint4* peer2,
+    const uint32_t* __restrict__ d_epoch_ptr,
+    int sync_id) {
+  constexpr int kPktsPerBlk = USE_F16 ? 22 : 43;
+  const int m = static_cast<int>(blockIdx.y);
+  const int cta_id = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int nb = D >> 7;
+  const int b0 = (cta_id * nb) / C;
+  const int b1 = ((cta_id + 1) * nb) / C;
+  const int n_blk = b1 - b0;
+  if (n_blk <= 0) return;
+
+  const int col0 = b0 << 7;
+  const int elems = n_blk << 7;
+  const uint32_t seq = (((*d_epoch_ptr) & 0x3FFFFFu) << 10) | static_cast<uint32_t>((sync_id + 1) & 0x3FF);
+  const size_t pkt_base = (static_cast<size_t>(m) * static_cast<size_t>(nb) + static_cast<size_t>(b0)) * kPktsPerBlk;
+  const float* src = d_proj + static_cast<size_t>(m) * D + col0;
+  uint4* peers[3] = {peer0, peer1, peer2};
+
+  if constexpr (USE_F16) {
+    const int n_pkts = (elems + 5) / 6;
+    for (int p = tid; p < n_pkts; p += 128) {
+      const int loc = p * 6;
+      auto sat = [](float v) { return fminf(fmaxf(v, -65504.0f), 65504.0f); };
+      const __half2 h01 = __floats2half2_rn(sat(src[loc]), sat((loc + 1 < elems) ? src[loc + 1] : 0.0f));
+      const __half2 h23 = __floats2half2_rn(sat((loc + 2 < elems) ? src[loc + 2] : 0.0f),
+                                            sat((loc + 3 < elems) ? src[loc + 3] : 0.0f));
+      const __half2 h45 = __floats2half2_rn(sat((loc + 4 < elems) ? src[loc + 4] : 0.0f),
+                                            sat((loc + 5 < elems) ? src[loc + 5] : 0.0f));
+      const uint4 pkt = make_uint4(*reinterpret_cast<const uint32_t*>(&h01),
+                                   *reinterpret_cast<const uint32_t*>(&h23),
+                                   *reinterpret_cast<const uint32_t*>(&h45), seq);
+#pragma unroll
+      for (int k = 0; k < N_PEERS; ++k) {
+        asm volatile("st.volatile.global.v4.u32 [%0], {%1,%2,%3,%4};"
+                     ::"l"(peers[k] + pkt_base + p), "r"(pkt.x), "r"(pkt.y), "r"(pkt.z), "r"(pkt.w) : "memory");
+      }
+    }
+  } else {
+    const int n_pkts = (elems + 2) / 3;
+    for (int p = tid; p < n_pkts; p += 128) {
+      const int loc = p * 3;
+      const uint4 pkt = make_uint4(__float_as_uint(src[loc]),
+                                   __float_as_uint((loc + 1 < elems) ? src[loc + 1] : 0.0f),
+                                   __float_as_uint((loc + 2 < elems) ? src[loc + 2] : 0.0f), seq);
+#pragma unroll
+      for (int k = 0; k < N_PEERS; ++k) {
+        asm volatile("st.volatile.global.v4.u32 [%0], {%1,%2,%3,%4};"
+                     ::"l"(peers[k] + pkt_base + p), "r"(pkt.x), "r"(pkt.y), "r"(pkt.z), "r"(pkt.w) : "memory");
+      }
+    }
+  }
+}
+
+inline void launch_nvfp4_direct_push_ll16_epilogue(
+    cudaStream_t stream, bool use_f16, int world,
+    const float* d_proj, int M, int D, int cta_per_row,
+    uint4* peer0, uint4* peer1, uint4* peer2,
+    const uint32_t* d_epoch_ptr, int sync_id) {
+  if (M <= 0 || D <= 0 || world < 2 || world > 4) return;
+  const int C = (cta_per_row < 1) ? 1 : ((cta_per_row > 16) ? 16 : cta_per_row);
+  const dim3 grid(static_cast<unsigned>(C), static_cast<unsigned>(M));
+  if (world == 2) {
+    if (use_f16) k_nvfp4_direct_push_ll16_epilogue<true, 1><<<grid, 128, 0, stream>>>(d_proj, D, C, peer0, peer1, peer2, d_epoch_ptr, sync_id);
+    else k_nvfp4_direct_push_ll16_epilogue<false, 1><<<grid, 128, 0, stream>>>(d_proj, D, C, peer0, peer1, peer2, d_epoch_ptr, sync_id);
+  } else if (world == 3) {
+    if (use_f16) k_nvfp4_direct_push_ll16_epilogue<true, 2><<<grid, 128, 0, stream>>>(d_proj, D, C, peer0, peer1, peer2, d_epoch_ptr, sync_id);
+    else k_nvfp4_direct_push_ll16_epilogue<false, 2><<<grid, 128, 0, stream>>>(d_proj, D, C, peer0, peer1, peer2, d_epoch_ptr, sync_id);
+  } else {
+    if (use_f16) k_nvfp4_direct_push_ll16_epilogue<true, 3><<<grid, 128, 0, stream>>>(d_proj, D, C, peer0, peer1, peer2, d_epoch_ptr, sync_id);
+    else k_nvfp4_direct_push_ll16_epilogue<false, 3><<<grid, 128, 0, stream>>>(d_proj, D, C, peer0, peer1, peer2, d_epoch_ptr, sync_id);
+  }
+}
+
 #endif  // defined(__CUDACC__)
 
 }  // namespace axd::kern::nvfp4_gpu

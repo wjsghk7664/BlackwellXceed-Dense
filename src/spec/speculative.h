@@ -137,6 +137,7 @@ struct DFlashTreeBuildInput {
   double ema_pred_p0 = 0.78;
   double ema_true_hit0 = 0.78;
   int cal_obs = 0;
+  int adapt_target_B = 16;
 };
 
 // Builds the verification tree from a `DFlashProposal` (`DFlash-1` or `DFlash-2`).

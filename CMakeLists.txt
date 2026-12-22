@@ -7,6 +7,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(BXD_CUDA "Enable CUDA Blackwell sm_120a (RTX 50xx/PRO 6000) / sm_121a (DGX Spark GB10)" ON)
 option(BXD_WERROR "Treat compiler warnings as errors" OFF)
+option(BXD_PTXAS_AUDIT "Emit single-threaded -Xptxas=-v register/spill logs for zero-spill CI audit" OFF)
 
 if(DEFINED VXD_CUDA AND NOT DEFINED BXD_CUDA_EXPLICIT)
   set(BXD_CUDA "${VXD_CUDA}")
@@ -60,6 +61,9 @@ else()
   if(BXD_WERROR)
     add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-Werror>")
   endif()
+endif()
+if(BXD_PTXAS_AUDIT)
+  add_compile_options("$<$<COMPILE_LANGUAGE:CUDA>:--threads;1;-Xptxas=-v>")
 endif()
 
 if(BXD_CUDA)
@@ -163,6 +167,7 @@ add_library(bxdhost STATIC
   src/kern/cpu_fitq_avx2.cpp
   src/spec/json_grammar.cpp
   src/spec/prose.cpp
+  src/spec/batch_scheduler.cpp
   src/server/openai_server.cpp
   src/ref/dense_ref.cpp
   src/vision/vision_image.cpp
@@ -222,3 +227,17 @@ else()
   target_link_libraries(bxd-host-tests PRIVATE bxdhost)
 endif()
 add_test(NAME bxd-host-tests COMMAND bxd-host-tests)
+
+add_executable(bxd-hyper-w3-policy-fixture tests/hyper_w3_policy_fixture.cpp ${_BXD_WIN_MANIFEST})
+target_link_libraries(bxd-hyper-w3-policy-fixture PRIVATE bxdhost)
+add_test(NAME bxd-hyper-w3-policy-fixture COMMAND bxd-hyper-w3-policy-fixture)
+
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+  add_test(
+    NAME bxd-ptxas-audit-selftest
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audit_ptxas_spills.py
+      --script ${CMAKE_CURRENT_SOURCE_DIR}/scripts/audit_ptxas_spills.py
+  )
+endif()

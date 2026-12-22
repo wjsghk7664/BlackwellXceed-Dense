@@ -17,18 +17,18 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install CUDA 12.8 Compiler & Runtime Dev
+      - name: Install CUDA 12.9 Compiler & Runtime Dev
         run: |
           set -euo pipefail
           wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
           sudo apt-get update -qq
-          sudo apt-get install -y -qq ninja-build cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-cccl-12-8
-          echo "/usr/local/cuda-12.8/bin" >> "$GITHUB_PATH"
-          echo "CUDA_PATH=/usr/local/cuda-12.8" >> "$GITHUB_ENV"
-          echo "CUDAToolkit_ROOT=/usr/local/cuda-12.8" >> "$GITHUB_ENV"
+          sudo apt-get install -y -qq ninja-build cuda-nvcc-12-9 cuda-cudart-dev-12-9 cuda-cccl-12-9
+          echo "/usr/local/cuda-12.9/bin" >> "$GITHUB_PATH"
+          echo "CUDA_PATH=/usr/local/cuda-12.9" >> "$GITHUB_ENV"
+          echo "CUDAToolkit_ROOT=/usr/local/cuda-12.9" >> "$GITHUB_ENV"
 
-      - name: Configure & Build Blackwell sm_120a (-Werror)
+      - name: Configure & Build Blackwell sm_120a (-Werror + PTXAS Audit)
         run: |
           set -euo pipefail
           nvcc --version
@@ -37,11 +37,19 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DBXD_CUDA=ON \
             -DBXD_CUDA_ARCH=120a-real \
-            -DBXD_WERROR=ON
-          cmake --build build-cuda --target bxd bxd-host-tests -j
+            -DBXD_WERROR=ON \
+            -DBXD_PTXAS_AUDIT=ON
+          cmake --build build-cuda --target bxd bxd-host-tests bxd-hyper-w3-policy-fixture -j 2>&1 | tee build-cuda/ptxas_build.log
 
       - name: Run Unit Tests
-        run: ./build-cuda/bxd-host-tests
+        run: ctest --test-dir build-cuda --output-on-failure
+
+      - name: Enforce PTXAS Zero-Spill Gate
+        run: |
+          python3 scripts/audit_ptxas_spills.py build-cuda/ptxas_build.log \
+            --allowlist scripts/ptxas_spill_allowlist.json \
+            --require-kernels \
+            --summary
 
   build-linux-arm64-sm121a:
     runs-on: ubuntu-24.04-arm
@@ -70,10 +78,10 @@ jobs:
             -DBXD_CUDA=ON \
             -DBXD_CUDA_ARCH=121a-real \
             -DBXD_WERROR=ON
-          cmake --build build-cuda --target bxd bxd-host-tests -j
+          cmake --build build-cuda --target bxd bxd-host-tests bxd-hyper-w3-policy-fixture -j
 
       - name: Run Unit Tests
-        run: ./build-cuda/bxd-host-tests
+        run: ctest --test-dir build-cuda --output-on-failure
 
   build-windows-sm120a:
     runs-on: windows-2022
@@ -108,12 +116,12 @@ jobs:
             -DBXD_CUDA_ARCH=120a-real `
             -DBXD_WERROR=ON
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake --build build-cuda --config Release --target bxd bxd-host-tests -j
+          cmake --build build-cuda --config Release --target bxd bxd-host-tests bxd-hyper-w3-policy-fixture -j
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run Unit Tests
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          .\build-cuda\Release\bxd-host-tests.exe
+          ctest --test-dir build-cuda -C Release --output-on-failure
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

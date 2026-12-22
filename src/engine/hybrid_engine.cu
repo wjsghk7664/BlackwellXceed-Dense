@@ -1,4 +1,5 @@
 #include "engine/hybrid_engine.h"
+#include "engine/paged_kv.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -27,6 +28,7 @@
 #include "quant/nvfp4.h"
 #include "quant/vtq.h"
 #include "quant/vtq_encoder_sm70.h"
+#include "spec/ple_host_worker.h"
 
 namespace axd::engine {
 
@@ -394,6 +396,9 @@ struct HybridDenseEngine::Impl {
   bool use_wmma_fp16 = false;
   int seq_len = 0;
   int max_seq_since_reset = 0;
+  PagedKvPool paged_kv_pool;
+  spec::HostRamPleWorker ple_worker;
+  uint32_t ple_epoch = 0;
 
   // Host embedding lookup copy (`[n_vocab, n_embd]`) + optional Unified-Memory zero-copy / Full-VRAM device view
   uint32_t embd_type = 0;
@@ -1499,6 +1504,7 @@ struct HybridDenseEngine::Impl {
     if (dma_stream) (void)cudaStreamSynchronize(dma_stream);
     kern::gpu::sync_prefill_overlap_stream(cfg.device);
     clear_decode_graphs();
+    ple_worker.stop();
     if (cpu_pool) {
       cpu_pool->wait();
       cpu_pool.reset();

@@ -17,6 +17,7 @@
 #include "kern/gpu_dense_ops.cuh"
 #include "kern/gpu_fitq_sm86.cuh"
 #include "kern/gpu_nvfp4_sm120.cuh"
+#include "kern/gpu_tp2_nvlink.cuh"
 #include "kern/gpu_vtq_sm70.cuh"
 #include "plan/dense_planner.h"
 #include "quant/dequant.h"
@@ -2321,6 +2322,45 @@ int run_gpu_kcheck(int device) {
   std::printf(" kcheck summary: %d failure(s)\n", failures);
   std::printf("================================================================================\n");
   return failures == 0 ? 0 : 1;
+}
+
+// Wave 3B: Force real CUDA 12.9 SASS compilation of all new/modified kernels for ptxas zero-spill auditing.
+[[maybe_unused]] void axd_hyper_w3_link_verify_kernels(cudaStream_t stream) {
+  if (stream != reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(1))) return;
+  axd::multi::ExecTopologyDesc topo{};
+  topo.world = 4;
+  topo.sm_count = 170;
+  topo.link_kind = axd::multi::CommLinkKind::NvLinkMesh;
+  axd::kern::tp2::TpPeerPtrs4 peers{};
+  axd::kern::tp2::launch_tp_direct_push_ll16_epilogue(stream, true, 2, nullptr, 1, 128, 1, peers, 0, nullptr, 0);
+  axd::kern::tp2::launch_tp_direct_push_ll16_epilogue(stream, false, 3, nullptr, 1, 128, 1, peers, 0, nullptr, 0);
+  axd::kern::tp2::launch_tp_direct_push_ll16_epilogue(stream, true, 4, nullptr, 1, 128, 1, peers, 0, nullptr, 0);
+  axd::kern::tp2::launch_tp_collective_fused(
+      stream, topo, false, false, nullptr, nullptr, 1, 128, peers, 0, nullptr, 0,
+      nullptr, nullptr, 0, nullptr, nullptr, 1e-6f, nullptr, true, nullptr, 1e-6f, false,
+      nullptr, nullptr, nullptr, nullptr, false);
+  axd::kern::tp2::launch_tp_collective_fused(
+      stream, topo, true, true, nullptr, nullptr, 1, 128, peers, 0, nullptr, 0,
+      nullptr, nullptr, 0, nullptr, nullptr, 1e-6f, nullptr, true, nullptr, 1e-6f, false,
+      nullptr, nullptr, nullptr, nullptr, false);
+  axd::kern::tp2::launch_tp_push_and_merge_topk64_lse(
+      stream, 2, 1, 0, nullptr, nullptr, nullptr, nullptr, peers, 0, nullptr, 0,
+      0.95f, 0.0f, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+  axd::kern::tp2::launch_tp_push_and_merge_topk64_lse(
+      stream, 3, 1, 0, nullptr, nullptr, nullptr, nullptr, peers, 0, nullptr, 0,
+      0.95f, 0.0f, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+  axd::kern::tp2::launch_tp_push_and_merge_topk64_lse(
+      stream, 4, 1, 0, nullptr, nullptr, nullptr, nullptr, peers, 0, nullptr, 0,
+      0.95f, 0.0f, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+  axd::kern::nvfp4_gpu::launch_nvfp4_direct_push_ll16_epilogue(stream, true, 2, nullptr, 1, 128, 1, nullptr, nullptr, nullptr, nullptr, 0);
+  axd::kern::nvfp4_gpu::launch_nvfp4_direct_push_ll16_epilogue(stream, false, 4, nullptr, 1, 128, 1, nullptr, nullptr, nullptr, nullptr, 0);
+  axd::kern::gpu::launch_logit_softcap_and_topk64_lse(
+      stream, nullptr, 1, 1024, 0.0f, 1.0f, false,
+      nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+  axd::kern::gpu::launch_flash_paged_splitk_d128(
+      stream, 170, nullptr, nullptr, nullptr, 4, 1024, 8, 2, 0.088f, 0.0f,
+      false, 0, 0, nullptr, nullptr, 16, 0, 2, nullptr, nullptr, nullptr, nullptr, nullptr, false);
+  axd::kern::gpu::launch_dcp_merge_lse_shards(stream, nullptr, nullptr, 3, 1, 8, 128, nullptr);
 }
 
 }  // namespace axd::cli
