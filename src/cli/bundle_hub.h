@@ -104,6 +104,13 @@ std::vector<std::string> expand_and_validate_split_selection(
     const std::vector<std::string>& all_repo_files,
     const std::vector<std::string>& initial_selected);
 
+// Resolves the expected 64-hex SHA-256 from `SHA256SUMS.txt` and HuggingFace Git LFS `lfs.oid`.
+// Throws immediately if both sources are present and disagree (preventing mixed-revision reuse).
+std::string resolve_verified_expected_sha(std::string_view sha256sums_hex,
+                                          std::string_view lfs_oid_hex,
+                                          bool verify_enabled,
+                                          std::string_view filename);
+
 // Loads flat/sectioned `.json` or `.toml` config file into normalized lowercase snake_case keys
 // (e.g., `ctx`, `parallel`, `kv_mode`, `host`, `port`, `api_key`, `model`, `drafter`, `mmproj`, ...).
 std::unordered_map<std::string, std::string> load_bxd_config_file(const std::filesystem::path& path);

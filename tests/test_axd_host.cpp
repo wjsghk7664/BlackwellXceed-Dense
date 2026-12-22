@@ -4719,8 +4719,15 @@ void test_v040_usability_hub_protocols_and_webui() {
       catch (const std::exception&) { threw_local_inc = true; }
       AXD_EXPECT(threw_local_inc, "R4 P1-4: local/offline bundle discovery rejects incomplete split GGUF (missing shard 2)");
 
-      // R4 P1-3: Explicit split filter `m-Q4-00001-of-00002.gguf` selects split model even when a LARGER `m-Q4_K_M.gguf` coexists!
+      // R4 P1-3 + R5 P1-3: Explicit split filter selects exact (base_stem, shard_total) even when BOTH a larger
+      // `m-Q4_K_M.gguf` AND a 3-shard V2 (`00001..00003-of-00003`) with the same `m-Q4` stem coexist!
       write_meta_gguf(sp2, "llama", 32, 4096, false);
+      const fs::path sp3_1 = split_dir / "m-Q4-00001-of-00003.gguf";
+      const fs::path sp3_2 = split_dir / "m-Q4-00002-of-00003.gguf";
+      const fs::path sp3_3 = split_dir / "m-Q4-00003-of-00003.gguf";
+      write_meta_gguf(sp3_1, "llama", 32, 4096, true);
+      write_meta_gguf(sp3_2, "llama", 32, 4096, false);
+      write_meta_gguf(sp3_3, "llama", 32, 4096, false);
       const fs::path bigger_other = split_dir / "m-Q4_K_M.gguf";
       write_meta_gguf(bigger_other, "llama", 32, 4096, true);
       {
@@ -4729,11 +4736,26 @@ void test_v040_usability_hub_protocols_and_webui() {
         pad.write(extra.data(), static_cast<std::streamsize>(extra.size()));
       }
       const auto picked_split = axd::cli::discover_model_bundle(split_dir, 0, "m-Q4-00001-of-00002.gguf");
-      AXD_EXPECT(picked_split.main_path == sp1 && picked_split.num_shards == 2,
-                 "R4 P1-3: explicit split filter matches exact (base_stem, shard_total), never larger m-Q4_K_M.gguf");
+      const auto picked_split3 = axd::cli::discover_model_bundle(split_dir, 0, "m-Q4-00001-of-00003.gguf");
+      AXD_EXPECT(picked_split.main_path == sp1 && picked_split.num_shards == 2 &&
+                     picked_split3.main_path == sp3_1 && picked_split3.num_shards == 3,
+                 "R4/R5 P1-3: coexisting 2-shard & 3-shard groups with same stem remain distinct and match exact shard_total");
+
+      // R5 P0-2: Checksum source disagreement between SHA256SUMS.txt and LFS OID throws immediately!
+      const std::string sha_v1(64, 'a');
+      const std::string sha_v2(64, 'b');
+      AXD_EXPECT(axd::cli::resolve_verified_expected_sha(sha_v2, sha_v2, true, "m.gguf") == sha_v2 &&
+                     axd::cli::resolve_verified_expected_sha("", sha_v2, true, "m.gguf") == sha_v2 &&
+                     axd::cli::resolve_verified_expected_sha(sha_v1, sha_v2, false, "m.gguf").empty(),
+                 "R5 P0-2: resolve_verified_expected_sha resolves matching SHA256SUMS / LFS OID cleanly");
+      bool threw_sha_conflict = false;
+      try { (void)axd::cli::resolve_verified_expected_sha(sha_v1, sha_v2, true, "m.gguf"); }
+      catch (const std::exception&) { threw_sha_conflict = true; }
+      AXD_EXPECT(threw_sha_conflict,
+                 "R5 P0-2: resolve_verified_expected_sha rejects mismatch between SHA256SUMS.txt and LFS OID");
     }
 
-    // R4 P0-1: Disambiguated `/` model ID (`org/m`) vs repo dir (`org__m`) conflict guard AND non-conflicting `/` model deletion!
+    // R4/R5 P0-1: Disambiguated `/` model ID (`org/m`) vs repo dir (`org__m`) conflict guard EVEN AFTER `rm m`!
     {
       const fs::path rm_cache = reg_dir / "rm_slash_cache";
       const fs::path sub_org = rm_cache / "org";
@@ -4747,21 +4769,23 @@ void test_v040_usability_hub_protocols_and_webui() {
       write_meta_gguf(org_m, "llama", 32, 4096, true);
       write_meta_gguf(repo_other, "llama", 32, 4096, true);
 
+      // Step 1: Delete root `m` FIRST (so `org/m.gguf`'s display ID changes to `m`!), then try `rm org/m`:
+      AXD_EXPECT(axd::cli::remove_cached_bundle("m", rm_cache) && !fs::exists(root_m, ec) && fs::exists(org_m, ec),
+                 "R5 P0-1: removing root 'm' leaves 'org/m.gguf' intact");
       bool threw_slash_conflict = false;
       try { (void)axd::cli::remove_cached_bundle("org/m", rm_cache); }
       catch (const std::exception&) { threw_slash_conflict = true; }
       AXD_EXPECT(threw_slash_conflict && fs::exists(org_m, ec) && fs::exists(repo_other, ec),
-                 "R4 P0-1: bxd rm 'org/m' refuses conflict when both model ID 'org/m' and repo dir 'org__m' exist");
+                 "R5 P0-1: bxd rm 'org/m' STILL refuses conflict with 'org__m' even after 'm' was deleted first");
 
-      // Explicit `hf:org/m` deletes ONLY repo dir `org__m`, leaving `org/m.gguf` intact!
+      // Step 2: Explicit `hf:org/m` deletes ONLY repo dir `org__m`, leaving `org/m.gguf` intact!
       AXD_EXPECT(axd::cli::remove_cached_bundle("hf:org/m", rm_cache) &&
                      !fs::exists(repo_org_m, ec) && fs::exists(org_m, ec),
                  "R4 P0-1: explicit 'hf:org/m' deletes repo dir 'org__m' cleanly without touching 'org/m.gguf'");
 
-      // Now that `org__m` is gone, `bxd rm org/m` deletes ONLY disambiguated model ID `org/m.gguf`, leaving `m.gguf` intact!
-      AXD_EXPECT(axd::cli::remove_cached_bundle("org/m", rm_cache) &&
-                     !fs::exists(org_m, ec) && fs::exists(root_m, ec),
-                 "R4 P0-1: non-conflicting disambiguated model ID 'org/m' deletes 'org/m.gguf' cleanly");
+      // Step 3: Now that `org__m` is gone, `bxd rm org/m` deletes `org/m.gguf` via physical qualified ID cleanly!
+      AXD_EXPECT(axd::cli::remove_cached_bundle("org/m", rm_cache) && !fs::exists(org_m, ec),
+                 "R5 P0-1: non-conflicting qualified path 'org/m' deletes 'org/m.gguf' cleanly");
     }
 
     // R2 P1-5: Merged LoRA MainModel (even with `.bxd_dl` staged suffix) classifies as MainModel via GGUF header!
