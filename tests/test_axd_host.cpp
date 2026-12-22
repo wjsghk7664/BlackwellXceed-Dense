@@ -4690,7 +4690,7 @@ void test_v040_usability_hub_protocols_and_webui() {
                  "R3 P0-1: explicit 'hf:org/demo' removes repository directory cleanly");
     }
 
-    // R3 P0-2: Split shard filter expansion & completeness validation!
+    // R3 P0-2 + R4 P1-3 + R4 P1-4: Split shard expansion, exact split-filename selection, and incomplete local split rejection!
     {
       const std::vector<std::string> all_shards = {
           "m-Q4-00001-of-00002.gguf", "m-Q4-00002-of-00002.gguf", "mmproj-vision.gguf"};
@@ -4707,6 +4707,61 @@ void test_v040_usability_hub_protocols_and_webui() {
         threw_incomplete = true;
       }
       AXD_EXPECT(threw_incomplete, "R3 P0-2: incomplete split GGUF group is rejected before downloading");
+
+      // R4 P1-4: Local/offline scan rejects incomplete split group (`00001-of-00002` missing shard 2)!
+      const fs::path split_dir = reg_dir / "split_local_check";
+      fs::create_directories(split_dir, ec);
+      const fs::path sp1 = split_dir / "m-Q4-00001-of-00002.gguf";
+      const fs::path sp2 = split_dir / "m-Q4-00002-of-00002.gguf";
+      write_meta_gguf(sp1, "llama", 32, 4096, true);
+      bool threw_local_inc = false;
+      try { (void)axd::cli::discover_model_bundle(split_dir, 0, "m-Q4-00002-of-00002.gguf"); }
+      catch (const std::exception&) { threw_local_inc = true; }
+      AXD_EXPECT(threw_local_inc, "R4 P1-4: local/offline bundle discovery rejects incomplete split GGUF (missing shard 2)");
+
+      // R4 P1-3: Explicit split filter `m-Q4-00001-of-00002.gguf` selects split model even when a LARGER `m-Q4_K_M.gguf` coexists!
+      write_meta_gguf(sp2, "llama", 32, 4096, false);
+      const fs::path bigger_other = split_dir / "m-Q4_K_M.gguf";
+      write_meta_gguf(bigger_other, "llama", 32, 4096, true);
+      {
+        std::ofstream pad(bigger_other, std::ios::binary | std::ios::app);
+        std::string extra(65536, '\0');
+        pad.write(extra.data(), static_cast<std::streamsize>(extra.size()));
+      }
+      const auto picked_split = axd::cli::discover_model_bundle(split_dir, 0, "m-Q4-00001-of-00002.gguf");
+      AXD_EXPECT(picked_split.main_path == sp1 && picked_split.num_shards == 2,
+                 "R4 P1-3: explicit split filter matches exact (base_stem, shard_total), never larger m-Q4_K_M.gguf");
+    }
+
+    // R4 P0-1: Disambiguated `/` model ID (`org/m`) vs repo dir (`org__m`) conflict guard AND non-conflicting `/` model deletion!
+    {
+      const fs::path rm_cache = reg_dir / "rm_slash_cache";
+      const fs::path sub_org = rm_cache / "org";
+      const fs::path repo_org_m = rm_cache / "org__m";
+      fs::create_directories(sub_org, ec);
+      fs::create_directories(repo_org_m, ec);
+      const fs::path root_m = rm_cache / "m.gguf";
+      const fs::path org_m = sub_org / "m.gguf";
+      const fs::path repo_other = repo_org_m / "other.gguf";
+      write_meta_gguf(root_m, "llama", 32, 4096, true);
+      write_meta_gguf(org_m, "llama", 32, 4096, true);
+      write_meta_gguf(repo_other, "llama", 32, 4096, true);
+
+      bool threw_slash_conflict = false;
+      try { (void)axd::cli::remove_cached_bundle("org/m", rm_cache); }
+      catch (const std::exception&) { threw_slash_conflict = true; }
+      AXD_EXPECT(threw_slash_conflict && fs::exists(org_m, ec) && fs::exists(repo_other, ec),
+                 "R4 P0-1: bxd rm 'org/m' refuses conflict when both model ID 'org/m' and repo dir 'org__m' exist");
+
+      // Explicit `hf:org/m` deletes ONLY repo dir `org__m`, leaving `org/m.gguf` intact!
+      AXD_EXPECT(axd::cli::remove_cached_bundle("hf:org/m", rm_cache) &&
+                     !fs::exists(repo_org_m, ec) && fs::exists(org_m, ec),
+                 "R4 P0-1: explicit 'hf:org/m' deletes repo dir 'org__m' cleanly without touching 'org/m.gguf'");
+
+      // Now that `org__m` is gone, `bxd rm org/m` deletes ONLY disambiguated model ID `org/m.gguf`, leaving `m.gguf` intact!
+      AXD_EXPECT(axd::cli::remove_cached_bundle("org/m", rm_cache) &&
+                     !fs::exists(org_m, ec) && fs::exists(root_m, ec),
+                 "R4 P0-1: non-conflicting disambiguated model ID 'org/m' deletes 'org/m.gguf' cleanly");
     }
 
     // R2 P1-5: Merged LoRA MainModel (even with `.bxd_dl` staged suffix) classifies as MainModel via GGUF header!

@@ -409,6 +409,7 @@ struct ScannedGgufEntry {
   int text_hidden_size = 0;     // Vision mmproj projected text hidden size
   uint64_t total_bytes = 0;
   int num_shards = 1;
+  bool is_split = false;
 };
 
 std::string normalize_family_token(std::string_view arch, std::string_view name_or_stem) {
@@ -491,11 +492,10 @@ std::vector<ScannedGgufEntry> scan_gguf_entries_in_dir(const fs::path& dir) {
 
   struct SplitGroup {
     fs::path shard1_path;
-    fs::path fallback_path;
-    int min_shard = 999999;
-    int expected_shards = 1;
+    int expected_shards = 0;
     uint64_t total_bytes = 0;
-    int found_shards = 0;
+    std::set<int> seen_shards;
+    bool inconsistent = false;
   };
   std::map<std::string, SplitGroup> split_groups;
   std::vector<fs::path> single_files;
@@ -508,14 +508,18 @@ std::vector<ScannedGgufEntry> scan_gguf_entries_in_dir(const fs::path& dir) {
     const uint64_t fsz = ent.file_size(ec);
     if (si.is_split) {
       auto& g = split_groups[si.base_stem];
-      g.expected_shards = si.shard_total;
-      g.total_bytes += fsz;
-      ++g.found_shards;
-      if (si.shard_no == 1) g.shard1_path = ent.path();
-      if (si.shard_no < g.min_shard) {
-        g.min_shard = si.shard_no;
-        g.fallback_path = ent.path();
+      if (g.expected_shards == 0) {
+        g.expected_shards = si.shard_total;
+      } else if (g.expected_shards != si.shard_total) {
+        g.inconsistent = true;
       }
+      if (si.shard_no < 1 || si.shard_no > si.shard_total) {
+        g.inconsistent = true;
+      } else {
+        g.seen_shards.insert(si.shard_no);
+      }
+      g.total_bytes += fsz;
+      if (si.shard_no == 1) g.shard1_path = ent.path();
     } else {
       single_files.push_back(ent.path());
     }
@@ -528,19 +532,25 @@ std::vector<ScannedGgufEntry> scan_gguf_entries_in_dir(const fs::path& dir) {
     e.base_name = vx::platform::path_to_utf8(p.stem());
     e.total_bytes = fs::file_size(p, ec);
     e.num_shards = 1;
+    e.is_split = false;
     e.role = classify_gguf_role(p, &e.arch, &e.quant_hint);
     populate_gguf_compat_metadata(e);
     out.push_back(std::move(e));
   }
   for (const auto& [stem, g] : split_groups) {
-    const fs::path p = !g.shard1_path.empty() ? g.shard1_path : g.fallback_path;
-    if (p.empty()) continue;
+    // Reject incomplete or inconsistent split GGUF groups (must have exact shards `1..expected_shards` on disk!).
+    if (g.inconsistent || g.expected_shards < 1 || g.shard1_path.empty()) continue;
+    if (static_cast<int>(g.seen_shards.size()) != g.expected_shards ||
+        *g.seen_shards.begin() != 1 || *g.seen_shards.rbegin() != g.expected_shards) {
+      continue;
+    }
     ScannedGgufEntry e;
-    e.path = p;
+    e.path = g.shard1_path;
     e.base_name = stem;
     e.total_bytes = g.total_bytes;
-    e.num_shards = std::max(g.found_shards, g.expected_shards);
-    e.role = classify_gguf_role(p, &e.arch, &e.quant_hint);
+    e.num_shards = g.expected_shards;
+    e.is_split = true;
+    e.role = classify_gguf_role(g.shard1_path, &e.arch, &e.quant_hint);
     populate_gguf_compat_metadata(e);
     out.push_back(std::move(e));
   }
@@ -662,12 +672,32 @@ const ScannedGgufEntry* pick_best_main_model(const std::vector<ScannedGgufEntry>
 
   if (!preferred_filter.empty()) {
     const SplitNameInfo fsi = parse_split_gguf_name(std::string(preferred_filter));
-    const std::string fl = to_lower_ascii(fsi.is_split ? fsi.base_stem : std::string(preferred_filter));
     std::vector<const ScannedGgufEntry*> matched;
-    for (const auto* e : mains) {
-      const std::string fn_low = to_lower_ascii(vx::platform::path_to_utf8(e->path.filename()));
-      if (to_lower_ascii(e->base_name).find(fl) != std::string::npos || fn_low.find(fl) != std::string::npos) {
-        matched.push_back(e);
+    if (fsi.is_split) {
+      // Explicit split filename filter (`m-Q4-00001-of-00002.gguf`): match EXACT `(base_stem, shard_total)`
+      // so it can NEVER accidentally match a larger unrelated model like `m-Q4_K_M.gguf`!
+      const std::string stem_low = to_lower_ascii(fsi.base_stem);
+      for (const auto* e : mains) {
+        if (e->is_split && to_lower_ascii(e->base_name) == stem_low && e->num_shards == fsi.shard_total) {
+          matched.push_back(e);
+        }
+      }
+    } else {
+      const std::string fl = to_lower_ascii(preferred_filter);
+      // Prefer exact filename / base_name match before substring fallback:
+      for (const auto* e : mains) {
+        const std::string fn_low = to_lower_ascii(vx::platform::path_to_utf8(e->path.filename()));
+        if (to_lower_ascii(e->base_name) == fl || fn_low == fl) {
+          matched.push_back(e);
+        }
+      }
+      if (matched.empty()) {
+        for (const auto* e : mains) {
+          const std::string fn_low = to_lower_ascii(vx::platform::path_to_utf8(e->path.filename()));
+          if (to_lower_ascii(e->base_name).find(fl) != std::string::npos || fn_low.find(fl) != std::string::npos) {
+            matched.push_back(e);
+          }
+        }
       }
     }
     if (matched.empty()) {
@@ -1244,6 +1274,55 @@ std::vector<std::string> expand_and_validate_split_selection(
   return out;
 }
 
+namespace {
+
+bool is_hex_str_of_len(std::string_view s, size_t expected_len) {
+  if (s.size() != expected_len) return false;
+  for (char c : s) {
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return false;
+  }
+  return true;
+}
+
+DiscoveredBundle discover_model_bundle_in_subset(const fs::path& dir,
+                                                 std::string_view preferred_filter,
+                                                 const std::set<std::string>& allowed_filenames) {
+  const auto all_entries = scan_gguf_entries_in_dir(dir);
+  std::vector<ScannedGgufEntry> entries;
+  entries.reserve(all_entries.size());
+  for (const auto& e : all_entries) {
+    const std::string fn = vx::platform::path_to_utf8(e.path.filename());
+    if (allowed_filenames.empty() || allowed_filenames.count(fn) > 0) {
+      entries.push_back(e);
+    }
+  }
+  const ScannedGgufEntry* main_e = pick_best_main_model(entries, 0, preferred_filter);
+  if (!main_e) {
+    if (!preferred_filter.empty()) {
+      vx::fail("No runnable MainModel GGUF matching ':{}' found in '{}'",
+               preferred_filter, vx::platform::path_to_utf8(dir));
+    }
+    vx::fail("No runnable MainModel GGUF found in '{}'", vx::platform::path_to_utf8(dir));
+  }
+  const ScannedGgufEntry* dr = pick_best_drafter(entries, *main_e, 0);
+  const ScannedGgufEntry* vi = pick_best_vision(entries, *main_e);
+
+  DiscoveredBundle b;
+  b.id = main_e->base_name;
+  b.display_name = main_e->base_name;
+  b.main_path = main_e->path;
+  b.main_bytes = main_e->total_bytes;
+  b.num_shards = main_e->num_shards;
+  b.family = main_e->arch;
+  b.quant_hint = main_e->quant_hint;
+  b.source_dir = vx::platform::path_to_utf8(dir);
+  if (dr) { b.drafter_path = dr->path; b.drafter_bytes = dr->total_bytes; }
+  if (vi) { b.mmproj_path = vi->path; b.mmproj_bytes = vi->total_bytes; }
+  return b;
+}
+
+}  // namespace
+
 DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) {
   if (!spec.valid) vx::fail("pull_hf_model: invalid HuggingFace repo spec");
   const fs::path cache_root = opts.cache_dir.empty() ? default_bxd_cache_dir() : opts.cache_dir;
@@ -1257,18 +1336,44 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
   if (token.empty()) token = getenv_str("HUGGING_FACE_HUB_TOKEN");
   const std::string auth_cfg = build_curl_auth_stdin(token);
 
-  const std::string api_url = "https://huggingface.co/api/models/" + spec.repo_id() + "/tree/main";
-  std::vector<std::string> api_args = {"-fsSL", "--retry", "3", "--connect-timeout", "15", "-A", "BlackwellXceed-Dense/0.4"};
-  if (!auth_cfg.empty()) {
-    api_args.push_back("-K");
-    api_args.push_back("-");
-  }
-  api_args.push_back(api_url);
+  auto run_hf_get = [&](const std::string& url, std::string& out_body) -> int {
+    std::vector<std::string> args = {"-fsSL", "--retry", "3", "--connect-timeout", "15", "-A", "BlackwellXceed-Dense/0.4"};
+    if (!auth_cfg.empty()) {
+      args.push_back("-K");
+      args.push_back("-");
+    }
+    args.push_back(url);
+    out_body.clear();
+    return run_curl_process(args, auth_cfg, &out_body, /*inherit_stderr=*/false);
+  };
 
+  // Pin an immutable Git commit SHA (`revision`) before listing or fetching ANY shard so all shards of a
+  // split model come from the EXACT same immutable revision and cannot mix across concurrent upstream pushes!
+  std::string pinned_rev = "main";
+  bool has_immutable_rev = false;
+  {
+    const std::string meta_url = "https://huggingface.co/api/models/" + spec.repo_id();
+    std::string meta_json;
+    const int mrc = run_hf_get(meta_url, meta_json);
+    if (mrc == 0 && !meta_json.empty()) {
+      try {
+        const auto mobj = axd::server::JsonValue::parse(meta_json);
+        if (mobj.is_object()) {
+          if (const auto* sv = mobj.find("sha"); sv && sv->is_string() && is_hex_str_of_len(sv->str, 40)) {
+            pinned_rev = to_lower_ascii(sv->str);
+            has_immutable_rev = true;
+          }
+        }
+      } catch (const std::exception&) {
+      }
+    }
+  }
+
+  const std::string api_url = "https://huggingface.co/api/models/" + spec.repo_id() + "/tree/" + pinned_rev;
   std::string api_json;
-  const int rc = run_curl_process(api_args, auth_cfg, &api_json, /*inherit_stderr=*/false);
+  const int rc = run_hf_get(api_url, api_json);
   if (rc != 0 || api_json.empty()) {
-    // Read-only safe offline fallback: if repo is already cached locally, serve directly without writing!
+    // Read-only safe offline fallback: if repo is already cached locally with complete shards, serve without writing!
     if (fs::is_directory(repo_dir, ec)) {
       const auto existing = scan_gguf_entries_in_dir(repo_dir);
       if (!existing.empty()) {
@@ -1292,6 +1397,8 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
     std::string rpath;
     std::string local_name;
     uint64_t size = 0;
+    std::string lfs_sha256;  // Exact 64-hex SHA-256 from HF Git LFS `lfs.oid` (available even without SHA256SUMS.txt!)
+    std::string git_oid;     // Fallback 40/64-hex object OID from HF tree API
   };
   std::vector<RemoteFile> gguf_files;
   bool has_sha_file = false;
@@ -1307,8 +1414,18 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
     if (!is_safe_remote_filename(rp) || rp.find('/') != std::string::npos) continue;
 
     uint64_t sz = 0;
+    std::string lfs_sha;
+    std::string git_oid;
+    if (const auto* ov = item.find("oid"); ov && ov->is_string()) {
+      git_oid = to_lower_ascii(ov->str);
+    }
     if (const auto* lfs = item.find("lfs"); lfs && lfs->is_object()) {
-      if (const auto* lsz = lfs->find("size"); lsz && lsz->is_number()) sz = static_cast<uint64_t>(std::max<int64_t>(0, lsz->as_int64()));
+      if (const auto* lsz = lfs->find("size"); lsz && lsz->is_number()) {
+        sz = static_cast<uint64_t>(std::max<int64_t>(0, lsz->as_int64()));
+      }
+      if (const auto* loid = lfs->find("oid"); loid && loid->is_string() && is_hex_str_of_len(loid->str, 64)) {
+        lfs_sha = to_lower_ascii(loid->str);
+      }
     }
     if (sz == 0) {
       if (const auto* s = item.find("size"); s && s->is_number()) sz = static_cast<uint64_t>(std::max<int64_t>(0, s->as_int64()));
@@ -1317,9 +1434,9 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
     const std::string low = to_lower_ascii(rp);
     if (low == "sha256sums.txt") {
       has_sha_file = true;
-      sha_file = {rp, rp, sz};
+      sha_file = {rp, rp, sz, lfs_sha, git_oid};
     } else if (low.ends_with(".gguf")) {
-      gguf_files.push_back({rp, rp, sz});
+      gguf_files.push_back({rp, rp, sz, lfs_sha, git_oid});
     }
   }
 
@@ -1340,13 +1457,22 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
   std::vector<std::string> initial_sel_names;
   std::set<std::string> filter_matched_names;
   if (!spec.filter.empty()) {
+    const SplitNameInfo fsi = parse_split_gguf_name(spec.filter);
     const std::string fl = to_lower_ascii(spec.filter);
+    const std::string fstem_low = to_lower_ascii(fsi.base_stem);
     std::string avail_files;
     for (const auto& rf : gguf_files) {
       if (!avail_files.empty()) avail_files += ", ";
       avail_files += rf.local_name;
       const std::string low = to_lower_ascii(rf.local_name);
-      const bool matches_filter = (low.find(fl) != std::string::npos);
+      bool matches_filter = false;
+      if (fsi.is_split) {
+        const SplitNameInfo rsi = parse_split_gguf_name(rf.local_name);
+        matches_filter = rsi.is_split && to_lower_ascii(rsi.base_stem) == fstem_low &&
+                         rsi.shard_total == fsi.shard_total;
+      } else {
+        matches_filter = (low.find(fl) != std::string::npos);
+      }
       const bool is_main_preset =
           (low.find("win16g-dflash") != std::string::npos || low.find("win12g-dflash") != std::string::npos ||
            low.find("win16g_dflash") != std::string::npos || low.find("win12g_dflash") != std::string::npos);
@@ -1371,12 +1497,13 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
 
   const std::vector<std::string> expanded_names = expand_and_validate_split_selection(all_gguf_names, initial_sel_names);
   std::vector<RemoteFile> selected;
+  std::set<std::string> selected_name_set(expanded_names.begin(), expanded_names.end());
   selected.reserve(expanded_names.size());
   for (const auto& fn : expanded_names) {
     selected.push_back(by_name.at(fn));
   }
-  // If `:filter` matched any split shard (e.g. shard 2), include shard 1 of that stem in `filter_matched_names`
-  // so GGUF metadata header verification checks the primary shard carrying `tokenizer.ggml.tokens` / `general.architecture`!
+  // If `:filter` matched any split shard, include all shards of that stem in `filter_matched_names`
+  // so GGUF metadata header verification checks shard 1 carrying `tokenizer.ggml.tokens` / `general.architecture`!
   if (!filter_matched_names.empty()) {
     std::set<std::string> matched_stems;
     for (const auto& fn : filter_matched_names) {
@@ -1391,18 +1518,12 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
     }
   }
 
-  // Fetch SHA256SUMS.txt into memory (zero disk writes!) so read-only caches can verify & reuse without lock/write!
+  // Fetch SHA256SUMS.txt from the SAME immutable revision into memory (zero disk writes for read-only caches!):
   std::string sha_text;
   std::unordered_map<std::string, std::string> expected_sha;
   if (has_sha_file) {
-    const std::string sha_url = "https://huggingface.co/" + spec.repo_id() + "/resolve/main/" + sha_file.rpath;
-    std::vector<std::string> sargs = {"-fsSL", "--retry", "3", "--connect-timeout", "15", "-A", "BlackwellXceed-Dense/0.4"};
-    if (!auth_cfg.empty()) {
-      sargs.push_back("-K");
-      sargs.push_back("-");
-    }
-    sargs.push_back(sha_url);
-    const int src = run_curl_process(sargs, auth_cfg, &sha_text, /*inherit_stderr=*/false);
+    const std::string sha_url = "https://huggingface.co/" + spec.repo_id() + "/resolve/" + pinned_rev + "/" + sha_file.rpath;
+    const int src = run_hf_get(sha_url, sha_text);
     if (src != 0) {
       vx::fail("bxd pull: failed downloading '{}' (curl rc={})", sha_url, src);
     }
@@ -1412,6 +1533,7 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
       const std::string t = trim_ws(line);
       if (t.size() < 66) continue;
       const std::string hex = to_lower_ascii(t.substr(0, 64));
+      if (!is_hex_str_of_len(hex, 64)) continue;
       std::string fname = trim_ws(t.substr(64));
       if (!fname.empty() && fname.front() == '*') fname.erase(fname.begin());
       if (fname.starts_with("./")) fname = fname.substr(2);
@@ -1419,17 +1541,30 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
     }
   }
 
+  // Effective cryptographic SHA-256 for any file: prefer SHA256SUMS.txt, else HF Git LFS `lfs.oid` SHA-256!
+  auto expected_sha_for = [&](const RemoteFile& rf) -> std::string {
+    if (!opts.verify_sha256) return {};
+    if (const auto it = expected_sha.find(rf.local_name); it != expected_sha.end()) return it->second;
+    if (!rf.lfs_sha256.empty()) return rf.lfs_sha256;
+    return {};
+  };
+
+  auto resume_identity_token = [&](const RemoteFile& rf, const std::string& exp_sha) -> std::string {
+    const std::string content_id = !exp_sha.empty() ? exp_sha : (!rf.lfs_sha256.empty() ? rf.lfs_sha256 : rf.git_oid);
+    if (!has_immutable_rev || content_id.empty() || rf.size == 0) return {};
+    return pinned_rev + "|" + content_id + "|" + std::to_string(rf.size);
+  };
+
   auto is_live_file_valid = [&](const RemoteFile& rf, bool announce) -> bool {
     const fs::path dst = repo_dir / vx::platform::utf8_path(rf.local_name);
     if (!fs::is_regular_file(dst, ec) || rf.size == 0 || fs::file_size(dst, ec) != rf.size) return false;
-    const auto sha_it = expected_sha.find(rf.local_name);
-    const bool has_expected_sha = opts.verify_sha256 && (sha_it != expected_sha.end());
-    if (has_expected_sha) {
+    const std::string exp = expected_sha_for(rf);
+    if (!exp.empty()) {
       if (announce && !opts.quiet) {
         std::printf("[HUB] Verifying cached SHA-256: %s...\n", rf.local_name.c_str());
         std::fflush(stdout);
       }
-      if (sha256_file_hex(dst) != sha_it->second) return false;
+      if (sha256_file_hex(dst) != exp) return false;
     }
     return true;
   };
@@ -1444,7 +1579,8 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
     return false;
   };
 
-  // Read-only fast path: if every selected file is ALREADY valid on disk, skip creating lockfile/writing anything!
+  // Read-only fast path: if every selected file is ALREADY cryptographically/size-verified on disk,
+  // return directly from `selected_name_set` WITHOUT creating lockfiles or writing anything to disk!
   if (fs::is_directory(repo_dir, ec)) {
     bool all_cached = true;
     std::unordered_map<std::string, fs::path> cached_paths;
@@ -1465,7 +1601,7 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
           std::printf("[HUB] Cached: %s (%.2f MiB)\n", rf.local_name.c_str(), static_cast<double>(rf.size) / 1048576.0);
         }
       }
-      return discover_model_bundle(repo_dir, 0, spec.filter);
+      return discover_model_bundle_in_subset(repo_dir, spec.filter, selected_name_set);
     }
   }
 
@@ -1478,7 +1614,7 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
 
   auto fetch_to_temp = [&](const RemoteFile& rf, const fs::path& dl_tmp, bool allow_resume) {
     if (!allow_resume && fs::exists(dl_tmp, ec)) fs::remove(dl_tmp, ec);
-    const std::string url = "https://huggingface.co/" + spec.repo_id() + "/resolve/main/" + rf.rpath;
+    const std::string url = "https://huggingface.co/" + spec.repo_id() + "/resolve/" + pinned_rev + "/" + rf.rpath;
     if (!opts.quiet) {
       std::printf("[HUB] Downloading %s (%.2f MiB)...\n", rf.local_name.c_str(), static_cast<double>(rf.size) / 1048576.0);
       std::fflush(stdout);
@@ -1505,8 +1641,8 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
   };
 
   // Pre-evaluate under lock which files need downloading; for any split GGUF group where ANY shard
-  // needs updating AND cryptographic SHA-256 verification does not cover all shards in that group,
-  // force re-downloading the ENTIRE split group so same-sized stale shards can NEVER mix with new shards!
+  // needs updating AND cryptographic SHA-256 does not cover every shard in that group, force
+  // re-downloading the ENTIRE split group from the immutable revision so stale shards can NEVER mix!
   std::unordered_map<std::string, bool> file_valid;
   std::set<std::string> split_groups_needing_update;
   std::set<std::string> split_groups_missing_sha;
@@ -1516,8 +1652,7 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
     const SplitNameInfo si = parse_split_gguf_name(rf.local_name);
     if (si.is_split) {
       if (!ok) split_groups_needing_update.insert(si.base_stem);
-      const bool has_sha = opts.verify_sha256 && (expected_sha.find(rf.local_name) != expected_sha.end());
-      if (!has_sha) split_groups_missing_sha.insert(si.base_stem);
+      if (expected_sha_for(rf).empty()) split_groups_missing_sha.insert(si.base_stem);
     }
   }
   for (const auto& rf : selected) {
@@ -1529,6 +1664,7 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
   }
 
   std::vector<std::pair<fs::path, fs::path>> staged_swaps;
+  std::vector<fs::path> temp_meta_files;
   std::unordered_map<std::string, fs::path> staged_or_live_path;
 
   if (has_sha_file) {
@@ -1545,8 +1681,8 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
   // Stage & verify EVERY selected file (including all split shards) BEFORE mutating any live cached file!
   for (const auto& rf : selected) {
     const fs::path dst = repo_dir / vx::platform::utf8_path(rf.local_name);
-    const auto sha_it = expected_sha.find(rf.local_name);
-    const bool has_expected_sha = opts.verify_sha256 && (sha_it != expected_sha.end());
+    const std::string exp_sha = expected_sha_for(rf);
+    const bool has_expected_sha = !exp_sha.empty();
 
     if (file_valid[rf.local_name]) {
       if (!opts.quiet) {
@@ -1557,34 +1693,65 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
     }
 
     const fs::path dl_tmp = repo_dir / vx::platform::utf8_path(rf.local_name + ".bxd_dl");
+    const fs::path dl_meta = repo_dir / vx::platform::utf8_path(rf.local_name + ".bxd_dl.meta");
+    const std::string want_id = resume_identity_token(rf, exp_sha);
+
+    // NEVER resume an unverified partial `.bxd_dl` from a different/unknown revision!
+    // Resume ONLY when immutable revision + content OID + size sidecar matches AND final SHA-256 will be verified.
+    bool meta_matches = false;
+    if (!want_id.empty() && fs::is_regular_file(dl_meta, ec)) {
+      std::ifstream mf(dl_meta);
+      std::string saved_id;
+      std::getline(mf, saved_id);
+      meta_matches = (trim_ws(saved_id) == want_id);
+    }
+
     bool already_staged_ok = false;
-    if (fs::is_regular_file(dl_tmp, ec) && rf.size > 0) {
+    bool can_resume = false;
+    if (fs::is_regular_file(dl_tmp, ec)) {
       const uint64_t tmp_sz = fs::file_size(dl_tmp, ec);
-      if (tmp_sz > rf.size) {
+      if (rf.size > 0 && tmp_sz == rf.size && has_expected_sha && sha256_file_hex(dl_tmp) == exp_sha) {
+        already_staged_ok = true;
+      } else if (meta_matches && has_expected_sha && rf.size > 0 && tmp_sz > 0 && tmp_sz < rf.size) {
+        can_resume = true;
+      } else {
         fs::remove(dl_tmp, ec);
-      } else if (tmp_sz == rf.size) {
-        if (has_expected_sha && sha256_file_hex(dl_tmp) == sha_it->second) {
-          already_staged_ok = true;
-        } else {
-          fs::remove(dl_tmp, ec);
-        }
+        fs::remove(dl_meta, ec);
       }
     }
+
     if (!already_staged_ok) {
-      fetch_to_temp(rf, dl_tmp, /*allow_resume=*/true);
+      if (!want_id.empty()) {
+        std::ofstream mf(dl_meta, std::ios::binary | std::ios::trunc);
+        if (mf) mf << want_id << "\n";
+      } else {
+        fs::remove(dl_meta, ec);
+      }
+      fetch_to_temp(rf, dl_tmp, /*allow_resume=*/can_resume);
+      if (rf.size > 0) {
+        const uint64_t got_sz = fs::file_size(dl_tmp, ec);
+        if (ec || got_sz != rf.size) {
+          fs::remove(dl_tmp, ec);
+          fs::remove(dl_meta, ec);
+          vx::fail("bxd pull: size mismatch on '{}' (expected {} bytes, got {}); previous cached files preserved",
+                   rf.local_name, rf.size, got_sz);
+        }
+      }
       if (has_expected_sha) {
         if (!opts.quiet) {
           std::printf("[HUB] Verifying SHA-256: %s...\n", rf.local_name.c_str());
           std::fflush(stdout);
         }
         const std::string got = sha256_file_hex(dl_tmp);
-        if (got != sha_it->second) {
+        if (got != exp_sha) {
           fs::remove(dl_tmp, ec);
+          fs::remove(dl_meta, ec);
           vx::fail("bxd pull: SHA-256 mismatch on '{}' (expected {}, got {}); previous cached files preserved",
-                   rf.local_name, sha_it->second, got);
+                   rf.local_name, exp_sha, got);
         }
       }
     }
+    temp_meta_files.push_back(dl_meta);
     staged_swaps.emplace_back(dl_tmp, dst);
     staged_or_live_path[rf.local_name] = dl_tmp;
   }
@@ -1595,14 +1762,16 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
       (void)dst_p;
       fs::remove(tmp_p, ec);
     }
+    for (const auto& mp : temp_meta_files) fs::remove(mp, ec);
     vx::fail("bxd pull: files matching ':{}' in '{}' do not include a main GGUF model (GGUF header check failed)",
              spec.filter, spec.repo_id());
   }
 
   // Atomically commit all verified staged files (all split shards + companions + SHA256SUMS.txt) together!
   commit_staged_files_atomic(staged_swaps);
+  for (const auto& mp : temp_meta_files) fs::remove(mp, ec);
 
-  return discover_model_bundle(repo_dir, 0, spec.filter);
+  return discover_model_bundle_in_subset(repo_dir, spec.filter, selected_name_set);
 }
 
 std::vector<DiscoveredBundle> list_cached_bundles(const std::filesystem::path& cache_dir) {
@@ -1621,10 +1790,6 @@ bool remove_cached_bundle(std::string_view query, const std::filesystem::path& c
   if (q.starts_with("hf://")) { q = q.substr(5); is_hf_prefix = true; }
   else if (q.starts_with("hf:")) { q = q.substr(3); is_hf_prefix = true; }
 
-  // Unambiguous repository specifiers (`hf:org/repo` or `org/repo`) contain `/` or an `hf:` prefix
-  // and cannot collide with a plain GGUF stem model ID: remove the matching repo directory cleanly.
-  const bool unambiguous_repo_query = is_hf_prefix || (q.find('/') != std::string::npos);
-
   std::string q_slug = q;
   if (const size_t sl = q_slug.find('/'); sl != std::string::npos) {
     q_slug.replace(sl, 1, "__");
@@ -1632,26 +1797,42 @@ bool remove_cached_bundle(std::string_view query, const std::filesystem::path& c
   const std::string q_low = to_lower_ascii(q);
   const std::string q_slug_low = to_lower_ascii(q_slug);
 
-  fs::path matching_repo_dir;
-  if (unambiguous_repo_query || q.find("__") != std::string::npos) {
+  // Resolve matching top-level repository directories in `root` ONLY when query has explicit `hf:` prefix,
+  // `/` (`org/repo`), or `__` (`org__repo`), preferring exact case-sensitive directory names before CI match!
+  std::vector<fs::path> repo_exact_matches;
+  std::vector<fs::path> repo_ci_matches;
+  if (is_hf_prefix || q.find('/') != std::string::npos || q.find("__") != std::string::npos) {
     for (const auto& ent : fs::directory_iterator(root, ec)) {
       if (!ent.is_directory(ec)) continue;
-      const std::string dn = to_lower_ascii(vx::platform::path_to_utf8(ent.path().filename()));
-      if (dn == q_low || dn == q_slug_low) {
-        matching_repo_dir = ent.path();
-        break;
-      }
+      const std::string dn_exact = vx::platform::path_to_utf8(ent.path().filename());
+      const std::string dn_low = to_lower_ascii(dn_exact);
+      if (dn_exact == q || dn_exact == q_slug) repo_exact_matches.push_back(ent.path());
+      if (dn_low == q_low || dn_low == q_slug_low) repo_ci_matches.push_back(ent.path());
     }
   }
+  auto resolve_unique_repo_dir = [&]() -> fs::path {
+    if (repo_exact_matches.size() == 1) return repo_exact_matches[0];
+    if (repo_exact_matches.size() > 1) {
+      vx::fail("bxd rm: ambiguous repository specifier '{}' matches multiple directories", query);
+    }
+    if (repo_ci_matches.size() == 1) return repo_ci_matches[0];
+    if (repo_ci_matches.size() > 1) {
+      vx::fail("bxd rm: ambiguous repository specifier '{}' matches {} directories with different casing; specify exact case",
+               query, repo_ci_matches.size());
+    }
+    return {};
+  };
 
-  if (unambiguous_repo_query) {
-    if (matching_repo_dir.empty()) return false;
-    fs::remove_all(matching_repo_dir, ec);
+  // ONLY an explicit `hf:` / `hf://` prefix unambiguously targets repository directory deletion!
+  // Bare `org/m` can also be a disambiguated model ID emitted by `bxd list` (`parent_name/model_name`),
+  // so non-`hf:` queries ALWAYS check both model IDs and repository directories and reject conflicts!
+  if (is_hf_prefix) {
+    const fs::path rd = resolve_unique_repo_dir();
+    if (rd.empty()) return false;
+    fs::remove_all(rd, ec);
     return !ec;
   }
 
-  // Model-ID resolution: prefer exact case-sensitive ID match, allow case-insensitive ONLY when unique,
-  // and REFUSE ambiguous collisions (both multiple matching model IDs and slug-vs-model-ID conflicts!).
   const auto bundles = discover_all_models_in_dirs({root}, 0);
   std::vector<const DiscoveredBundle*> exact_matches;
   std::vector<const DiscoveredBundle*> ci_matches;
@@ -1660,7 +1841,9 @@ bool remove_cached_bundle(std::string_view query, const std::filesystem::path& c
     if (to_lower_ascii(b.id) == q_low) ci_matches.push_back(&b);
   }
 
-  if (!matching_repo_dir.empty() && (!exact_matches.empty() || !ci_matches.empty())) {
+  const bool has_repo_candidate = (!repo_exact_matches.empty() || !repo_ci_matches.empty());
+  const bool has_model_candidate = (!exact_matches.empty() || !ci_matches.empty());
+  if (has_repo_candidate && has_model_candidate) {
     vx::fail("bxd rm: '{}' matches both a cached repository directory and a model ID; "
              "use explicit 'hf:org/repo' to delete the entire repository",
              query);
@@ -1705,9 +1888,11 @@ bool remove_cached_bundle(std::string_view query, const std::filesystem::path& c
     return removed_any;
   }
 
-  // Unambiguous `org__repo` slug with zero colliding model IDs:
-  if (!matching_repo_dir.empty()) {
-    fs::remove_all(matching_repo_dir, ec);
+  // Unambiguous `org/repo` or `org__repo` directory with ZERO colliding model IDs:
+  if (has_repo_candidate) {
+    const fs::path rd = resolve_unique_repo_dir();
+    if (rd.empty()) return false;
+    fs::remove_all(rd, ec);
     return !ec;
   }
   return false;
