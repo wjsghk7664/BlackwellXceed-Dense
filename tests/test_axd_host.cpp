@@ -4960,6 +4960,8 @@ void test_v040_usability_hub_protocols_and_webui() {
         std::error_code eq_ec1, eq_ec2;
         const bool os_is_real = fs::equivalent(via_symlink, real_cache, eq_ec1) && !eq_ec1;
         const bool os_is_wrong = fs::equivalent(via_symlink, wrong_cache, eq_ec2) && !eq_ec2;
+        AXD_EXPECT(os_is_real != os_is_wrong,
+                   "R7 P0-3 / R8 P1-2: via_symlink must resolve to exactly one of real_cache (POSIX) or wrong_cache (Win32)");
 #if !defined(_WIN32)
         AXD_EXPECT(os_is_real && !os_is_wrong,
                    "R7 P0-3 / R8 P1-2 (POSIX): OS resolves symlink + '..' to real_cache");
@@ -4968,12 +4970,83 @@ void test_v040_usability_hub_protocols_and_webui() {
           AXD_EXPECT(axd::cli::remove_cached_bundle("hf:org/demo", via_symlink) &&
                          !fs::exists(real_repo, ec) && fs::exists(wrong_repo, ec),
                      "R7 P0-3: remove_cached_bundle matches OS canonical symlink target (real_cache)");
-        } else if (os_is_wrong) {
+        } else {
           AXD_EXPECT(axd::cli::remove_cached_bundle("hf:org/demo", via_symlink) &&
                          !fs::exists(wrong_repo, ec) && fs::exists(real_repo, ec),
                      "R8 P1-2: remove_cached_bundle matches OS Win32 path target (wrong_cache)");
         }
       }
+    }
+
+    // R9 P0-1, P0-2, P0-3: Duplicate split repo-slug guard, CI ambiguity across split+single, and Linux case-ext files!
+    {
+      // R9 P0-1: Duplicate split models sharing `org__demo` base_name STILL block bare `bxd rm org__demo` repo deletion!
+      const fs::path dup_slug_cache = reg_dir / "rm_r9_dup_slug";
+      const fs::path dup_slug_repo = dup_slug_cache / "org__demo";
+      fs::create_directories(dup_slug_repo, ec);
+      const fs::path r2_1 = dup_slug_cache / "org__demo-00001-of-00002.gguf";
+      const fs::path r2_2 = dup_slug_cache / "org__demo-00002-of-00002.gguf";
+      const fs::path s3_1 = dup_slug_repo / "org__demo-00001-of-00003.gguf";
+      const fs::path s3_2 = dup_slug_repo / "org__demo-00002-of-00003.gguf";
+      const fs::path s3_3 = dup_slug_repo / "org__demo-00003-of-00003.gguf";
+      const fs::path sibling_q8 = dup_slug_repo / "demo-Q8.gguf";
+      write_meta_gguf(r2_1, "llama", 32, 4096, true);
+      write_meta_gguf(r2_2, "llama", 32, 4096, false);
+      write_meta_gguf(s3_1, "llama", 32, 4096, true);
+      write_meta_gguf(s3_2, "llama", 32, 4096, false);
+      write_meta_gguf(s3_3, "llama", 32, 4096, false);
+      write_meta_gguf(sibling_q8, "llama", 32, 4096, true);
+      bool threw_dup_slug = false;
+      try { (void)axd::cli::remove_cached_bundle("org__demo", dup_slug_cache); }
+      catch (const std::exception&) { threw_dup_slug = true; }
+      AXD_EXPECT(threw_dup_slug && fs::exists(sibling_q8, ec) && fs::exists(r2_1, ec) && fs::exists(s3_1, ec),
+                 "R9 P0-1: duplicate split models with base_name 'org__demo' block silent repo deletion of org__demo/");
+
+      // R9 P0-2: Case-insensitive `GEMMA4` across split `Gemma4` + single `gemma4` MUST fail as ambiguous!
+      const fs::path ci_ambig_cache = reg_dir / "rm_r9_ci_ambig";
+      const fs::path dir_a = ci_ambig_cache / "a__demo";
+      const fs::path dir_b = ci_ambig_cache / "b__demo";
+      fs::create_directories(dir_a, ec);
+      fs::create_directories(dir_b, ec);
+      const fs::path g_sp1 = dir_a / "Gemma4-00001-of-00002.gguf";
+      const fs::path g_sp2 = dir_a / "Gemma4-00002-of-00002.gguf";
+      const fs::path g_sng = dir_b / "gemma4.gguf";
+      write_meta_gguf(g_sp1, "gemma4", 32, 4096, true);
+      write_meta_gguf(g_sp2, "gemma4", 32, 4096, false);
+      write_meta_gguf(g_sng, "gemma4", 32, 4096, true);
+      bool threw_ci_ambig = false;
+      try { (void)axd::cli::remove_cached_bundle("GEMMA4", ci_ambig_cache); }
+      catch (const std::exception&) { threw_ci_ambig = true; }
+      AXD_EXPECT(threw_ci_ambig && fs::exists(g_sp1, ec) && fs::exists(g_sng, ec),
+                 "R9 P0-2: ambiguous CI query 'GEMMA4' refuses to delete when 'Gemma4' split & 'gemma4' single coexist");
+      AXD_EXPECT(axd::cli::remove_cached_bundle("Gemma4", ci_ambig_cache) &&
+                     !fs::exists(g_sp1, ec) && fs::exists(g_sng, ec),
+                 "R9 P0-2: exact-case 'Gemma4' deletes ONLY the split model");
+      AXD_EXPECT(axd::cli::remove_cached_bundle("gemma4", ci_ambig_cache) && !fs::exists(g_sng, ec),
+                 "R9 P0-2: exact-case 'gemma4' deletes ONLY the single model");
+
+#if !defined(_WIN32)
+      // R9 P0-3 (Linux case-sensitive FS): `m.GGUF` and `m.gguf` in the same dir BOTH get full filename IDs
+      // and reserve bare `m` so `bxd rm m.GGUF` deletes ONLY `m.GGUF` (never `m.gguf`!).
+      const fs::path ext_case_cache = reg_dir / "rm_r9_ext_case";
+      const fs::path ext_sub = ext_case_cache / "org__repo";
+      fs::create_directories(ext_sub, ec);
+      const fs::path m_up = ext_case_cache / "m.GGUF";
+      const fs::path m_lo = ext_case_cache / "m.gguf";
+      const fs::path m_sub = ext_sub / "m.gguf";
+      write_meta_gguf(m_up, "llama", 32, 4096, true);
+      write_meta_gguf(m_lo, "llama", 32, 4096, true);
+      write_meta_gguf(m_sub, "llama", 32, 4096, true);
+      if (fs::exists(m_up, ec) && fs::exists(m_lo, ec) && !fs::equivalent(m_up, m_lo, ec)) {
+        const auto ext_list = axd::cli::list_cached_bundles(ext_case_cache);
+        AXD_EXPECT(ext_list.size() == 3 && ext_list[0].id == "m.GGUF" && ext_list[1].id == "m.gguf" &&
+                       ext_list[2].id == "org__repo/m",
+                   "R9 P0-3: case-distinct extension singles get full filenames & reserve bare stem");
+        AXD_EXPECT(axd::cli::remove_cached_bundle("m.GGUF", ext_case_cache) &&
+                       !fs::exists(m_up, ec) && fs::exists(m_lo, ec) && fs::exists(m_sub, ec),
+                   "R9 P0-3: 'bxd rm m.GGUF' deletes ONLY 'm.GGUF', leaving 'm.gguf' intact");
+      }
+#endif
     }
 
     // R2 P1-5: Merged LoRA MainModel (even with `.bxd_dl` staged suffix) classifies as MainModel via GGUF header!
