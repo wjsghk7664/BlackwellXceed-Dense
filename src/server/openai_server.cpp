@@ -3546,10 +3546,8 @@ class AsyncSseStream {
   }
 
   void mark_producer_done() {
-    {
-      std::lock_guard<std::mutex> lk(mu_);
-      producer_done_ = true;
-    }
+    std::lock_guard<std::mutex> lk(mu_);
+    producer_done_ = true;
     cv_.notify_all();
   }
 
@@ -3594,6 +3592,19 @@ class AsyncSseStream {
   bool producer_done_ = false;
   bool write_failed_ = false;
   bool finished_ = false;
+};
+
+// Shared-lifetime completion synchronization latch so a scheduler worker callback can never race
+// against destruction of a stack-local mutex/condition_variable on the HTTP connection thread.
+struct CompletionDoneLatch {
+  std::mutex mu;
+  std::condition_variable cv;
+  size_t done_count = 0;
+
+  void wait_all(size_t expected) {
+    std::unique_lock<std::mutex> lk(mu);
+    cv.wait(lk, [&]() { return done_count >= expected; });
+  }
 };
 
 void write_usage_and_telemetry(vx::JsonWriter& jw,
@@ -6197,9 +6208,7 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
   }
 
   if (scheduler_) {
-    std::mutex done_mu;
-    std::condition_variable done_cv;
-    int done_cnt = 0;
+    auto done_latch = std::make_shared<CompletionDoneLatch>();
     use_async_sse = stream;
 
     spec::BatchRequestSpec breq;
@@ -6214,17 +6223,15 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
       breq.make_grammar_switcher = make_switcher_for_comp;
     }
     breq.on_completion_token = on_comp_tok;
-    breq.on_completion_done = [&](int comp_idx, spec::SpecResult&& r) {
-      bool all_done = false;
-      {
-        std::lock_guard<std::mutex> dlk(done_mu);
-        boxes[static_cast<size_t>(comp_idx)]->res = std::move(r);
-        boxes[static_cast<size_t>(comp_idx)]->done = true;
-        ++done_cnt;
-        all_done = (done_cnt >= n_completions);
+    breq.on_completion_done = [&, done_latch](int comp_idx, spec::SpecResult&& r) {
+      std::lock_guard<std::mutex> dlk(done_latch->mu);
+      boxes[static_cast<size_t>(comp_idx)]->res = std::move(r);
+      boxes[static_cast<size_t>(comp_idx)]->done = true;
+      ++done_latch->done_count;
+      if (done_latch->done_count >= static_cast<size_t>(n_completions) && stream) {
+        async_sse.mark_producer_done();
       }
-      if (all_done && stream) async_sse.mark_producer_done();
-      done_cv.notify_all();
+      done_latch->cv.notify_all();
     };
     scheduler_->enqueue_request(std::move(breq));
 
@@ -6233,10 +6240,7 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
         scheduler_->notify_work();
       }
     }
-    {
-      std::unique_lock<std::mutex> dlk(done_mu);
-      done_cv.wait(dlk, [&]() { return done_cnt >= n_completions; });
-    }
+    done_latch->wait_all(static_cast<size_t>(n_completions));
     use_async_sse = false;
   } else {
     std::lock_guard<std::mutex> lock(engine_mu_);
@@ -6779,9 +6783,7 @@ bool OpenAIServer::handle_text_completions(uintptr_t sock_handle, const std::str
   }
 
   if (scheduler_) {
-    std::mutex done_mu;
-    std::condition_variable done_cv;
-    size_t done_cnt = 0;
+    auto done_latch = std::make_shared<CompletionDoneLatch>();
     use_async_text_sse = stream;
 
     for (size_t p = 0; p < prompts.size(); ++p) {
@@ -6797,18 +6799,16 @@ bool OpenAIServer::handle_text_completions(uintptr_t sock_handle, const std::str
                                      int comp_idx, int32_t tid, const spec::TokenLogprob* lp) {
         return on_choice_tok(static_cast<int>(p) * n_completions + comp_idx, tid, lp);
       };
-      breq.on_completion_done = [&, p, n_completions](int comp_idx, spec::SpecResult&& r) {
+      breq.on_completion_done = [&, p, n_completions, done_latch](int comp_idx, spec::SpecResult&& r) {
         const size_t cidx = p * static_cast<size_t>(n_completions) + static_cast<size_t>(comp_idx);
-        bool all_done = false;
-        {
-          std::lock_guard<std::mutex> dlk(done_mu);
-          choices[cidx]->res = std::move(r);
-          choices[cidx]->done = true;
-          ++done_cnt;
-          all_done = (done_cnt >= total_choices);
+        std::lock_guard<std::mutex> dlk(done_latch->mu);
+        choices[cidx]->res = std::move(r);
+        choices[cidx]->done = true;
+        ++done_latch->done_count;
+        if (done_latch->done_count >= total_choices && stream) {
+          async_text_sse.mark_producer_done();
         }
-        if (all_done && stream) async_text_sse.mark_producer_done();
-        done_cv.notify_all();
+        done_latch->cv.notify_all();
       };
       scheduler_->enqueue_request(std::move(breq));
     }
@@ -6818,10 +6818,7 @@ bool OpenAIServer::handle_text_completions(uintptr_t sock_handle, const std::str
         scheduler_->notify_work();
       }
     }
-    {
-      std::unique_lock<std::mutex> dlk(done_mu);
-      done_cv.wait(dlk, [&]() { return done_cnt >= total_choices; });
-    }
+    done_latch->wait_all(total_choices);
     use_async_text_sse = false;
   } else {
     std::lock_guard<std::mutex> lock(engine_mu_);

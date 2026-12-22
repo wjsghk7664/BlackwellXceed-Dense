@@ -1656,11 +1656,24 @@ int cmd_run(int argc, char** argv) {
         sched_cfg.max_parallel_slots = batch_slots;
         sched_cfg.prefill_chunk_tokens = prefill_chunk;
 
+        auto check_batch_summary_or_fail = [&](const axd::spec::BatchRunSummary& sum, const char* phase) {
+          for (size_t i = 0; i < sum.results.size(); ++i) {
+            const auto& sr = sum.results[i];
+            if (sr.failed) {
+              vx::fail("bxd run ({} {}): batch request #{} failed{}: {}",
+                       c.label, phase, i,
+                       sr.kv_exhausted ? " [KV pool exhausted]" : "",
+                       sr.error_message.empty() ? "unknown error" : sr.error_message);
+            }
+          }
+        };
+
         if (reps > 1) {
           target_eng.reset_kv();
           if (dflash_eng) dflash_eng->reset_kv();
-          (void)axd::spec::run_batch_speculative(
+          const auto warm_sum = axd::spec::run_batch_speculative(
               target_eng, dflash_eng.get(), make_batch_specs(std::min(16, max_tokens), 999), sched_cfg);
+          check_batch_summary_or_fail(warm_sum, "warmup");
         }
 
         axd::spec::BatchRunSummary best_sum;
@@ -1671,6 +1684,7 @@ int cmd_run(int argc, char** argv) {
           if (dflash_eng) dflash_eng->reset_kv();
           auto sum = axd::spec::run_batch_speculative(
               target_eng, dflash_eng.get(), make_batch_specs(max_tokens, 42 + static_cast<uint64_t>(r) * 1000), sched_cfg);
+          check_batch_summary_or_fail(sum, "measure");
           if (sum.aggregate_tok_per_sec() > best_agg_tps) {
             best_agg_tps = sum.aggregate_tok_per_sec();
             best_sum = std::move(sum);
@@ -1749,8 +1763,13 @@ int cmd_run(int argc, char** argv) {
 
         if (reps > 1) {
           scfg.seed = 999;
-          (void)axd::spec::generate_speculative(
+          const auto warm_res = axd::spec::generate_speculative(
               target_eng, draft_eng.get(), prompt_ids, std::min(16, eff_max_tokens), tok.eos_id(), scfg, dflash_eng.get());
+          if (warm_res.failed) {
+            vx::fail("bxd run ({} warmup): inference failed{}: {}",
+                     item_label, warm_res.kv_exhausted ? " [KV pool exhausted]" : "",
+                     warm_res.error_message.empty() ? "unknown error" : warm_res.error_message);
+          }
         }
 
         axd::spec::SpecResult best_res;
@@ -1760,6 +1779,11 @@ int cmd_run(int argc, char** argv) {
           scfg.seed = 42 + static_cast<uint64_t>(r);
           auto res = axd::spec::generate_speculative(
               target_eng, draft_eng.get(), prompt_ids, eff_max_tokens, tok.eos_id(), scfg, dflash_eng.get());
+          if (res.failed) {
+            vx::fail("bxd run ({} measure): inference failed{}: {}",
+                     item_label, res.kv_exhausted ? " [KV pool exhausted]" : "",
+                     res.error_message.empty() ? "unknown error" : res.error_message);
+          }
           if (res.tok_per_sec() > best_tps) {
             best_tps = res.tok_per_sec();
             best_res = std::move(res);

@@ -279,6 +279,35 @@ inline size_t plan_prefill_chunk_size(model::Family family,
   return chunk_sz;
 }
 
+// Moves a proposed prefix/snapshot boundary `pos` downward (aligned to `align_step`, e.g. 1 or `kKvPageTokens`)
+// until `pos` does NOT strictly split ANY Gemma 4 bidirectional vision span `[token_offset, token_offset + num_tokens)`.
+// Iterates to a fixed point so snapping past image `k` can never land inside an earlier image `j < k`.
+inline int clamp_gemma4_boundary_outside_mm_spans(model::Family family,
+                                                  int pos,
+                                                  int align_step,
+                                                  std::span<const MultimodalEmbedSpan> mm_spans) {
+  if (pos <= 0) return 0;
+  const int step = std::max(1, align_step);
+  int cur = (pos / step) * step;
+  if (family != model::Family::Gemma4 || mm_spans.empty()) return std::max(0, cur);
+  bool moved = true;
+  while (moved && cur > 0) {
+    moved = false;
+    for (const auto& sp : mm_spans) {
+      if (sp.num_tokens <= 0) continue;
+      const int lo = sp.token_offset;
+      const int hi = sp.token_offset + sp.num_tokens;
+      if (lo < cur && cur < hi) {
+        const int next = (lo / step) * step;
+        cur = (next < cur) ? next : 0;
+        moved = true;
+        break;
+      }
+    }
+  }
+  return std::max(0, cur);
+}
+
 using PrefillTapCallback = std::function<void(const uint16_t* d_taps_bf16, int start_pos, int num_tokens)>;
 
 class HybridDenseEngine {

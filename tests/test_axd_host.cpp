@@ -3993,7 +3993,128 @@ void test_v040_host_paged_kv_nvfp4_ple_lora_split_and_ssrf() {
     for (const auto& p : v2_paths) fs::remove(p, ec);
   }
 
-  std::printf(" [PASS] v0.3.1 Host Suite (Paged KV Radix CoW/Fork/LRU/SWA-SubSlice, Atomic Batch Commit, Split GGUF Rollback, NVFP4+FWHT KV, SSRF Blocker, Gemma4 PLE+LoRA)\n");
+  // 10) PR #7 R2 P1-2: Consecutive Gemma 4 images fixed-point boundary clamping never splits an earlier image
+  {
+    const std::array<axd::engine::MultimodalEmbedSpan, 2> consec_imgs = {{
+        {10, 256, nullptr, 128, 0},
+        {268, 256, nullptr, 128, 0},
+    }};
+    // Exact repro: 536-tok prompt -> initial 64-aligned snap_b=512 inside img2 [268,524) -> floor(268/64)*64=256 inside
+    // img1 [10,266) -> must keep iterating to fixed point `0`!
+    const int sb0 = axd::engine::clamp_gemma4_boundary_outside_mm_spans(
+        axd::model::Family::Gemma4, /*pos=*/512, /*align_step=*/axd::engine::kKvPageTokens, consec_imgs);
+    AXD_EXPECT(sb0 == 0, "P1-2: consecutive Gemma 4 images [10,266)+[268,524) snap_b=512 clamps to fixed-point 0");
+
+    const std::array<axd::engine::MultimodalEmbedSpan, 2> aligned_imgs = {{
+        {64, 256, nullptr, 128, 0},
+        {322, 256, nullptr, 128, 0},
+    }};
+    // Image 1 ends exactly at 320, so snapping past image 2 `[322,578)` lands cleanly at 320 (outside both images!).
+    const int sb1 = axd::engine::clamp_gemma4_boundary_outside_mm_spans(
+        axd::model::Family::Gemma4, /*pos=*/576, /*align_step=*/axd::engine::kKvPageTokens, aligned_imgs);
+    AXD_EXPECT(sb1 == 320, "P1-2: consecutive Gemma 4 images [64,320)+[322,578) snap_b=576 clamps cleanly to 320");
+
+    const std::array<axd::engine::MultimodalEmbedSpan, 2> cascade_imgs = {{
+        {65, 256, nullptr, 128, 0},
+        {322, 256, nullptr, 128, 0},
+    }};
+    // Image 1 `[65,321)` straddles 320, so snapping past image 2 -> 320 must cascade again to 64!
+    const int sb2 = axd::engine::clamp_gemma4_boundary_outside_mm_spans(
+        axd::model::Family::Gemma4, /*pos=*/576, /*align_step=*/axd::engine::kKvPageTokens, cascade_imgs);
+    AXD_EXPECT(sb2 == 64, "P1-2: cascading Gemma 4 images [65,321)+[322,578) snap_b=576 cascades cleanly to 64");
+
+    // Walk full prefill chunks across `[0, 536)` with `phys_cap=512` and verify NEITHER image is ever split!
+    bool no_split = true;
+    size_t off = 0;
+    const size_t total_len = 536;
+    while (off < total_len) {
+      const size_t csz = axd::engine::plan_prefill_chunk_size(
+          axd::model::Family::Gemma4, off, total_len, static_cast<int>(off), /*pf_chunk_cap=*/512,
+          /*l2_adaptive=*/false, consec_imgs);
+      if (csz == 0) {
+        no_split = false;
+        break;
+      }
+      const int c_lo = static_cast<int>(off);
+      const int c_hi = static_cast<int>(off + csz);
+      for (const auto& sp : consec_imgs) {
+        const int sp_lo = sp.token_offset;
+        const int sp_hi = sp.token_offset + sp.num_tokens;
+        if (std::max(c_lo, sp_lo) < std::min(c_hi, sp_hi) && (c_lo > sp_lo || c_hi < sp_hi)) {
+          no_split = false;
+        }
+      }
+      off += csz;
+    }
+    AXD_EXPECT(no_split && off == total_len,
+               "P1-2: chunk walk over consecutive Gemma 4 images never splits any bidirectional image block");
+  }
+
+  // 11) PR #7 R2 P1-5: GGUF writer rejects existing directory target (single & multi-shard) without renaming/moving it
+  {
+    std::error_code ec;
+    const fs::path test_root = fs::temp_directory_path() /
+                               vx::platform::utf8_path("bxd_dir_reject_" + std::to_string(vx::platform::now_ns()));
+    const fs::path existing_dir = test_root / "out";
+    fs::create_directories(existing_dir, ec);
+    const fs::path sentinel = existing_dir / "keep_model.gguf";
+    {
+      std::ofstream sf(sentinel, std::ios::binary);
+      sf << "preserve-me";
+    }
+    vx::gguf::Value arch_val{};
+    arch_val.type = vx::gguf::ValueType::STRING;
+    arch_val.s = "llama";
+    std::vector<std::pair<std::string, vx::gguf::Value>> kvs = {{"general.architecture", arch_val}};
+    std::vector<uint8_t> tdata(1024, 0x55);
+    std::vector<vx::gguf::OutTensorSlice> tensors = {
+        {"blk.0.w", {256}, static_cast<uint32_t>(vx::GgmlType::F32), 1024, tdata.data(), {}},
+    };
+    bool threw_dir = false;
+    try {
+      (void)vx::gguf::write_gguf_file_or_shards(existing_dir, kvs, tensors, /*split_max_bytes=*/0);
+    } catch (const std::exception&) {
+      threw_dir = true;
+    }
+    bool bak_created = false;
+    for (const auto& entry : fs::directory_iterator(test_root, ec)) {
+      if (vx::platform::path_to_utf8(entry.path().filename()).find(".bxd_bak_") != std::string::npos) {
+        bak_created = true;
+      }
+    }
+    AXD_EXPECT(threw_dir && fs::is_directory(existing_dir) && fs::exists(sentinel) && !bak_created,
+               "P1-5: single-file GGUF rejects existing directory output without moving it to .bxd_bak_*");
+
+    // Multi-shard: shard 2 path is an existing directory while shard 1 is an existing regular file
+    const fs::path ms_base = test_root / "multi.gguf";
+    const fs::path ms_s1 = test_root / "multi-00001-of-00002.gguf";
+    const fs::path ms_s2_dir = test_root / "multi-00002-of-00002.gguf";
+    fs::create_directories(ms_s2_dir, ec);
+    {
+      std::ofstream s1f(ms_s1, std::ios::binary);
+      s1f << "orig-shard-1";
+    }
+    std::vector<vx::gguf::OutTensorSlice> ms_tensors = {
+        {"blk.0.w", {256}, static_cast<uint32_t>(vx::GgmlType::F32), 1024, tdata.data(), {}},
+        {"blk.1.w", {256}, static_cast<uint32_t>(vx::GgmlType::F32), 1024, tdata.data(), {}},
+    };
+    bool threw_ms_dir = false;
+    try {
+      (void)vx::gguf::write_gguf_file_or_shards(ms_base, kvs, ms_tensors, /*split_max_bytes=*/1200);
+    } catch (const std::exception&) {
+      threw_ms_dir = true;
+    }
+    std::string s1_after;
+    {
+      std::ifstream s1r(ms_s1, std::ios::binary);
+      s1r >> s1_after;
+    }
+    AXD_EXPECT(threw_ms_dir && fs::is_directory(ms_s2_dir) && s1_after == "orig-shard-1",
+               "P1-5: multi-shard GGUF rejects directory collision on later shard before touching shard 1");
+    fs::remove_all(test_root, ec);
+  }
+
+  std::printf(" [PASS] v0.3.1 Host Suite (Paged KV Radix CoW/Fork/LRU/SWA-SubSlice, Atomic Batch Commit, Split GGUF Rollback/DirGuard, Gemma4 Multi-Image Clamp, NVFP4+FWHT KV, SSRF Blocker, Gemma4 PLE+LoRA)\n");
 }
 
 #if defined(AXD_HAVE_CUDA)
@@ -4613,6 +4734,66 @@ void test_v040_live_gpu_batching_tp2_pp2_and_server() {
         }
         AXD_EXPECT(!r_t1.failed && !r_t2.failed && r_t2.reused_prefix_tokens == 24 && r_t2.prefilled_tokens == 2,
                    "P1 #10: Single-slot non-paged scheduler preserves and reuses exact 24-token LCP prefix");
+
+        // PR #7 R2 P1-1: Long multi-tick prefill KV reservation vs concurrent decode growth (never kills BOTH slots!)
+        {
+          axd::engine::EngineConfig res_cfg;
+          res_cfg.device = 0;
+          res_cfg.max_context = 512;  // 8 + 2 = 10 physical pages
+          res_cfg.max_slots = 2;
+          res_cfg.enable_paged_kv = true;
+          res_cfg.kv_mode = vx::KvMode::F16;
+          axd::engine::HybridDenseEngine res_eng(syn_ple, plan_f16, res_cfg);
+
+          axd::spec::MultiSlotSchedulerConfig sc_res;
+          sc_res.max_parallel_slots = 2;
+          sc_res.prefill_chunk_tokens = 4;  // 448-tok prompt takes 112 ticks while slot A decodes >64 tokens!
+          axd::spec::MultiSlotSpecScheduler res_sched(res_eng, nullptr, sc_res);
+
+          std::vector<int32_t> p_a(128), p_b(448);
+          for (int i = 0; i < 128; ++i) p_a[static_cast<size_t>(i)] = 5 + (i % 25);
+          for (int i = 0; i < 448; ++i) p_b[static_cast<size_t>(i)] = 35 + ((i * 7) % 25);
+
+          axd::spec::SpecResult res_a{}, res_b{};
+          bool done_a = false, done_b = false;
+          {
+            axd::spec::BatchRequestSpec req_a;
+            req_a.request_id = 901;
+            req_a.prompt = p_a;
+            req_a.max_new_tokens = 96;
+            req_a.eos_id = -1;
+            req_a.cfg.window_size = 1;
+            req_a.on_completion_done = [&](int, axd::spec::SpecResult&& r) {
+              res_a = std::move(r);
+              done_a = true;
+            };
+            res_sched.enqueue_request(std::move(req_a));
+            // Let request A finish prefill and enter Decoding (occupying 2 of 10 pages, leaving 8 free).
+            for (int t = 0; t < 40 && res_eng.slot_seq_len(0) < 128; ++t) {
+              (void)res_sched.step_tick();
+            }
+          }
+          {
+            axd::spec::BatchRequestSpec req_b;
+            req_b.request_id = 902;
+            req_b.prompt = p_b;
+            req_b.max_new_tokens = 4;
+            req_b.eos_id = -1;
+            req_b.cfg.window_size = 1;
+            req_b.on_completion_done = [&](int, axd::spec::SpecResult&& r) {
+              res_b = std::move(r);
+              done_b = true;
+            };
+            res_sched.enqueue_request(std::move(req_b));
+          }
+          while (res_sched.has_active_work()) {
+            (void)res_sched.step_tick();
+          }
+          AXD_EXPECT(done_a && done_b &&
+                         !res_b.failed && res_b.tokens.size() == 4 &&
+                         (!res_a.failed || res_a.kv_exhausted),
+                     "P1-1: Long multi-tick prefill preserves reserved KV pages; concurrent decode eviction isolates victim without failing prefilling peer");
+        }
       }
     }
 
@@ -4928,6 +5109,43 @@ void test_v040_live_gpu_batching_tp2_pp2_and_server() {
                        b_met.find("bxd_requests_cancelled_total ") != std::string::npos &&
                        b_met.find("bxd_requests_cancelled_total 0\n") == std::string::npos,
                    "Concurrent c=4 requests complete cleanly while disconnected SSE client is cancelled immediately & counted in /metrics");
+
+        // PR #7 R2 P1-3: Rapid back-to-back streaming SSE completions on BOTH endpoints (CompletionDoneLatch safety)
+        int sse_ok_cnt = 0;
+        for (int it = 0; it < 12; ++it) {
+          const bool is_chat = ((it & 1) == 0);
+          const std::string ep = is_chat ? "/v1/chat/completions" : "/v1/completions";
+          const std::string payload =
+              is_chat
+                  ? R"({"model":"synthetic","messages":[{"role":"user","content":"hi"}],"max_tokens":3,"temperature":0.0,"stream":true})"
+                  : R"({"model":"synthetic","prompt":"hi","max_tokens":3,"temperature":0.0,"stream":true})";
+          TstSock ss = connect_loopback();
+          if (ss == kBadSock) continue;
+          const std::string sreq = "POST " + ep + " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: " +
+                                   std::to_string(payload.size()) + "\r\nConnection: close\r\n\r\n" + payload;
+#ifdef _WIN32
+          (void)::send(ss, sreq.data(), static_cast<int>(sreq.size()), 0);
+#else
+          (void)::send(ss, sreq.data(), sreq.size(), 0);
+#endif
+          std::string resp;
+          char rbuf[1024];
+          while (true) {
+#ifdef _WIN32
+            const int n = ::recv(ss, rbuf, static_cast<int>(sizeof(rbuf)), 0);
+#else
+            const ssize_t n = ::recv(ss, rbuf, sizeof(rbuf), 0);
+#endif
+            if (n <= 0) break;
+            resp.append(rbuf, static_cast<size_t>(n));
+          }
+          close_s(ss);
+          if (resp.find("200 OK") != std::string::npos && resp.find("data: [DONE]") != std::string::npos) {
+            ++sse_ok_cnt;
+          }
+        }
+        AXD_EXPECT(sse_ok_cnt == 12,
+                   "P1-3: 12 rapid back-to-back streaming SSE completions on /v1/chat/completions and /v1/completions finish cleanly");
 
         close_s(ka_sock);
       }

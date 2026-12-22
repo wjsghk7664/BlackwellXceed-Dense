@@ -662,13 +662,27 @@ def main():
         shard_ranges.append((cur_t0, len(plan)))
 
     n_shards = len(shard_ranges)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
     stem = out_path.name[:-5] if out_path.name.lower().endswith(".gguf") else out_path.name
     final_paths = (
         [out_path]
         if n_shards == 1
         else [out_path.with_name(f"{stem}-{s + 1:05d}-of-{n_shards:05d}.gguf") for s in range(n_shards)]
     )
+
+    def _validate_final_output_paths(paths):
+        import stat as _stat
+        for fp in paths:
+            try:
+                st = os.lstat(fp)
+            except FileNotFoundError:
+                continue
+            if _stat.S_ISDIR(st.st_mode):
+                raise IsADirectoryError(f"Output path '{fp}' is an existing directory")
+            if not _stat.S_ISREG(st.st_mode):
+                raise RuntimeError(f"Output path '{fp}' is not a regular file")
+
+    _validate_final_output_paths(final_paths)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_paths = [fp.with_name(f"{fp.name}.tmp.{os.getpid()}") for fp in final_paths]
     t0 = time.time()
     file_cache = {}
@@ -805,13 +819,15 @@ def main():
                             f"| nvfp4_copy={nvfp4_copied} nvfp4_q={nvfp4_quantized} vtq={vtq_count} (SQNR={mean_sqnr:.2f} dB)",
                             flush=True,
                         )
-        # Atomic backup-and-swap across all shards so a mid-swap failure restores any prior shard set intact.
+        # Re-validate all final paths right before backup-and-swap so an existing directory or non-regular file
+        # is never renamed to `.bxd_bak_*`.
+        _validate_final_output_paths(final_paths)
         bak_tag = f".bxd_bak_{os.getpid()}_{int(time.time() * 1e6)}"
         backup_paths = [None] * len(final_paths)
         placed_new = [False] * len(final_paths)
         try:
             for s_idx, fp in enumerate(final_paths):
-                if fp.exists():
+                if fp.exists() or fp.is_symlink():
                     bp = fp.with_name(fp.name + f"{bak_tag}_{s_idx}")
                     os.replace(fp, bp)
                     backup_paths[s_idx] = bp

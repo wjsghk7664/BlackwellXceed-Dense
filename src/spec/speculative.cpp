@@ -413,7 +413,6 @@ int32_t sample_categorical(const std::vector<float>& probs, std::mt19937_64& rng
 //   Blackwell `NVFP4` W4A4 evaluates wide multi-slot speculative trees up to `M_total = 256` in ONE weight read!
 struct TargetBucketEwma {
   static constexpr int kNB = 11;
-  static constexpr std::array<int, kNB> kBucketRows = {2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048};
   std::array<double, kNB> prior_ms = {30.0, 30.0, 30.0, 31.2, 32.8, 36.0, 42.0, 54.0, 74.0, 108.0, 170.0};
   std::array<double, kNB> cur_ms = {30.0, 30.0, 30.0, 31.2, 32.8, 36.0, 42.0, 54.0, 74.0, 108.0, 170.0};
   std::array<uint32_t, kNB> count = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
@@ -1553,14 +1552,8 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
   SpecResult res;
   if (max_new_tokens <= 0) return res;
 
-  int cand_reuse = cfg.reuse_prefix_len;
-  if (cand_reuse > 0 && target.spec().family == model::Family::Gemma4) {
-    for (const auto& sp : cfg.mm_spans) {
-      if (sp.num_tokens > 0 && sp.token_offset < cand_reuse && cand_reuse < sp.token_offset + sp.num_tokens) {
-        cand_reuse = sp.token_offset;
-      }
-    }
-  }
+  const int cand_reuse = engine::clamp_gemma4_boundary_outside_mm_spans(
+      target.spec().family, cfg.reuse_prefix_len, /*align_step=*/1, cfg.mm_spans);
   int reuse_n = 0;
   if (cand_reuse > 0 &&
       cand_reuse < static_cast<int>(prompt.size()) &&
@@ -3074,6 +3067,27 @@ struct MultiSlotSpecScheduler::Impl {
     }
   }
 
+  int reserved_prefill_pages_for_pool(const engine::KvPagePool* pool, int exclude_slot = -1) const {
+    if (!pool) return 0;
+    int total = 0;
+    for (int p = 0; p < max_slots; ++p) {
+      if (p == exclude_slot) continue;
+      const auto& act = slots[static_cast<size_t>(p)];
+      if (act.phase != SlotRunPhase::Prefilling || !act.req) continue;
+      const int rem = pool->pages_needed_for_capacity(p, static_cast<int>(act.req->prompt.size()));
+      if (rem > 0) total += rem;
+    }
+    return total;
+  }
+
+  bool has_any_decoding_slot(int exclude_slot = -1) const {
+    for (int p = 0; p < max_slots; ++p) {
+      if (p == exclude_slot) continue;
+      if (slots[static_cast<size_t>(p)].phase == SlotRunPhase::Decoding) return true;
+    }
+    return false;
+  }
+
   void admit_pending_requests() {
     auto shares_inflight_leader_prefix = [&](const PendingItem& cand) -> bool {
       if (!target.uses_paged_kv() || !cand.req ||
@@ -3245,14 +3259,8 @@ struct MultiSlotSpecScheduler::Impl {
       auto& sl = slots[static_cast<size_t>(s)];
       init_slot_common_state(sl, item.req, item.comp_idx, item.fork_count);
 
-      int max_match = std::max(0, prompt_len - 1);
-      if (target.spec().family == model::Family::Gemma4) {
-        for (const auto& sp : sl.cfg.mm_spans) {
-          if (sp.num_tokens > 0 && sp.token_offset < max_match && max_match < sp.token_offset + sp.num_tokens) {
-            max_match = sp.token_offset;
-          }
-        }
-      }
+      const int max_match = engine::clamp_gemma4_boundary_outside_mm_spans(
+          target.spec().family, std::max(0, prompt_len - 1), /*align_step=*/1, sl.cfg.mm_spans);
       int reuse_n = 0;
       if (target.uses_paged_kv() && max_match >= engine::kKvPageTokens) {
         const auto pm = target.match_and_bind_slot_prefix(s, item.req->prompt, sl.cfg.pos_mm_hashes, max_match);
@@ -3329,13 +3337,8 @@ struct MultiSlotSpecScheduler::Impl {
           snap_b = (prompt_len / engine::kKvPageTokens) * engine::kKvPageTokens;
         }
       }
-      if (target.spec().family == model::Family::Gemma4) {
-        for (const auto& sp : sl.cfg.mm_spans) {
-          if (sp.num_tokens > 0 && sp.token_offset < snap_b && snap_b < sp.token_offset + sp.num_tokens) {
-            snap_b = (sp.token_offset / engine::kKvPageTokens) * engine::kKvPageTokens;
-          }
-        }
-      }
+      snap_b = engine::clamp_gemma4_boundary_outside_mm_spans(
+          target.spec().family, snap_b, engine::kKvPageTokens, sl.cfg.mm_spans);
 
       sl.phase = SlotRunPhase::Prefilling;
       sl.pf_cursor = reuse_n;
@@ -3371,17 +3374,25 @@ struct MultiSlotSpecScheduler::Impl {
     sl.fork_count = 1;
 
     std::vector<int> forked_slots;
+    const engine::KvPagePool* tpool = target.uses_paged_kv() ? target.kv_pool() : nullptr;
+    const engine::KvPagePool* dfpool = (dflash != nullptr) ? dflash->kv_pool() : nullptr;
+    const int fork_cow_pages = ((prompt_len % engine::kKvPageTokens) != 0) ? 1 : 0;
     for (int fk = 1; fk < total_forks; ++fk) {
       const int child_comp = base_comp + fk;
       int dst_slot = -1;
-      for (int cand = 0; cand < max_slots; ++cand) {
-        if (cand != sid && slots[static_cast<size_t>(cand)].phase == SlotRunPhase::Idle) {
-          if (target.fork_slot(sid, cand)) {
-            if (!dflash || dflash->fork_slot(sid, cand)) {
-              dst_slot = cand;
-              break;
+      const bool fork_fits_reserved =
+          (!tpool || fork_cow_pages + reserved_prefill_pages_for_pool(tpool, sid) <= tpool->available_allocatable_pages()) &&
+          (!dfpool || fork_cow_pages + reserved_prefill_pages_for_pool(dfpool, sid) <= dfpool->available_allocatable_pages());
+      if (fork_fits_reserved) {
+        for (int cand = 0; cand < max_slots; ++cand) {
+          if (cand != sid && slots[static_cast<size_t>(cand)].phase == SlotRunPhase::Idle) {
+            if (target.fork_slot(sid, cand)) {
+              if (!dflash || dflash->fork_slot(sid, cand)) {
+                dst_slot = cand;
+                break;
+              }
+              target.release_slot(cand);
             }
-            target.release_slot(cand);
           }
         }
       }
@@ -3406,13 +3417,20 @@ struct MultiSlotSpecScheduler::Impl {
     }
   }
 
-  void run_single_slot_prefill_chunk(int chosen, int token_budget) {
+  // Returns `true` if `chosen` made progress or terminated, or `false` if deferred due to transient KV pressure
+  // while another decoding slot is active.
+  bool run_single_slot_prefill_chunk(int chosen, int token_budget) {
     sync_dflash_if_pending();
     auto& sl = slots[static_cast<size_t>(chosen)];
     const auto& prompt = sl.req->prompt;
     const int prompt_len = static_cast<int>(prompt.size());
     const int cur_off = sl.pf_cursor;
-    const int limit_pos = (sl.swa_snap_boundary > cur_off) ? sl.swa_snap_boundary : prompt_len;
+    int limit_pos = (sl.swa_snap_boundary > cur_off) ? sl.swa_snap_boundary : prompt_len;
+    if (limit_pos < prompt_len && target.spec().family == model::Family::Gemma4 && !sl.cfg.mm_spans.empty()) {
+      const int safe_lim = engine::clamp_gemma4_boundary_outside_mm_spans(
+          target.spec().family, limit_pos, engine::kKvPageTokens, sl.cfg.mm_spans);
+      limit_pos = (safe_lim > cur_off) ? safe_lim : prompt_len;
+    }
     const size_t phys_cap = static_cast<size_t>(std::max(
         1, target.uses_paged_kv() ? target.max_per_slot_prefill_chunk() : target.stats().max_batch));
     size_t step_cap = std::min(phys_cap, static_cast<size_t>(std::max(1, token_budget)));
@@ -3456,6 +3474,37 @@ struct MultiSlotSpecScheduler::Impl {
 
     const int chunk_end = cur_off + static_cast<int>(chunk_sz);
     const bool is_final_chunk = (chunk_end >= prompt_len);
+
+    // Post-condition check: never emit a chunk that partially slices ANY Gemma 4 bidirectional vision block!
+    if (target.spec().family == model::Family::Gemma4 && !sl.cfg.mm_spans.empty()) {
+      for (const auto& sp : sl.cfg.mm_spans) {
+        if (sp.num_tokens <= 0) continue;
+        const int sp_lo = sp.token_offset;
+        const int sp_hi = sp.token_offset + sp.num_tokens;
+        const bool overlaps = (std::max(cur_off, sp_lo) < std::min(chunk_end, sp_hi));
+        if (overlaps && (cur_off > sp_lo || chunk_end < sp_hi)) {
+          vx::fail("MultiSlotSpecScheduler: Gemma 4 image span [{}, {}) would be split by prefill chunk [{}, {})",
+                   sp_lo, sp_hi, cur_off, chunk_end);
+        }
+      }
+    }
+
+    // Per-slot KV page pre-flight check so recoverable KV exhaustion never kills innocent active peer slots:
+    const engine::KvPagePool* tpool = target.uses_paged_kv() ? target.kv_pool() : nullptr;
+    const engine::KvPagePool* dfpool = (dflash != nullptr) ? dflash->kv_pool() : nullptr;
+    if (tpool || dfpool) {
+      const int t_need = tpool ? tpool->pages_needed_for_capacity(chosen, chunk_end) : 0;
+      const int df_need = dfpool ? dfpool->pages_needed_for_capacity(chosen, chunk_end) : 0;
+      const bool t_ok = (!tpool) || (t_need >= 0 && t_need <= tpool->available_allocatable_pages());
+      const bool df_ok = (!dfpool) || (df_need >= 0 && df_need <= dfpool->available_allocatable_pages());
+      if (!t_ok || !df_ok) {
+        if (t_need >= 0 && df_need >= 0 && has_any_decoding_slot(chosen)) {
+          return false;
+        }
+        fail_slot(chosen, "Paged KV pool exhausted during prefill", /*kv_exh=*/true);
+        return true;
+      }
+    }
     const auto chunk_toks = std::span<const int32_t>(prompt.data() + cur_off, chunk_sz);
 
     std::vector<engine::MultimodalEmbedSpan> chunk_mm;
@@ -3515,15 +3564,28 @@ struct MultiSlotSpecScheduler::Impl {
     std::vector<float> first_logits(need_host_logits ? static_cast<size_t>(V) : 0);
     engine::Top20Row first_top20{};
 
-    int32_t raw_first_tok = target.prefill_slot_chunk(
-        chosen,
-        chunk_toks,
-        /*compute_last_logits=*/is_final_chunk,
-        need_host_logits ? first_logits.data() : nullptr,
-        want_top20 ? &first_top20 : nullptr,
-        want_top20,
-        chunk_mm,
-        chunk_hashes);
+    int32_t raw_first_tok = 0;
+    try {
+      raw_first_tok = target.prefill_slot_chunk(
+          chosen,
+          chunk_toks,
+          /*compute_last_logits=*/is_final_chunk,
+          need_host_logits ? first_logits.data() : nullptr,
+          want_top20 ? &first_top20 : nullptr,
+          want_top20,
+          chunk_mm,
+          chunk_hashes);
+    } catch (const std::exception& e) {
+      if (dflash) {
+        target.configure_target_taps(dflash->spec().target_layer_ids, {}, 0);
+      }
+      const std::string_view emsg(e.what());
+      if (emsg.find("Paged KV pool") != std::string_view::npos) {
+        fail_slot(chosen, e.what(), /*kv_exh=*/true);
+        return true;
+      }
+      throw;
+    }
 
     if (dflash) {
       target.configure_target_taps(dflash->spec().target_layer_ids, {}, 0);
@@ -3558,7 +3620,7 @@ struct MultiSlotSpecScheduler::Impl {
     if (!is_final_chunk) {
       std::lock_guard<std::mutex> lk(mu);
       refresh_locked_snapshots();
-      return;
+      return true;
     }
 
     finish_prefilled_slot(chosen, raw_first_tok, first_logits, first_top20, need_host_logits, want_top20);
@@ -3566,6 +3628,7 @@ struct MultiSlotSpecScheduler::Impl {
       std::lock_guard<std::mutex> lk(mu);
       refresh_locked_snapshots();
     }
+    return true;
   }
 
   // Runs one bounded prefill step when `any_dec == true`, OR drains burst prefills when `any_dec == false`
@@ -3595,8 +3658,11 @@ struct MultiSlotSpecScheduler::Impl {
         const bool was_leader_snap =
             (slots[static_cast<size_t>(special_slot)].swa_snap_boundary >
              slots[static_cast<size_t>(special_slot)].pf_cursor);
-        run_single_slot_prefill_chunk(special_slot, token_budget);
+        if (!run_single_slot_prefill_chunk(special_slot, token_budget)) {
+          return;
+        }
         if (was_leader_snap &&
+            slots[static_cast<size_t>(special_slot)].phase == SlotRunPhase::Prefilling &&
             slots[static_cast<size_t>(special_slot)].pf_cursor >=
                 slots[static_cast<size_t>(special_slot)].swa_snap_boundary) {
           // Immediately admit waiting followers so their short suffixes pack into the next pass!
@@ -3632,7 +3698,9 @@ struct MultiSlotSpecScheduler::Impl {
       if (cand_slots.size() == 1 || (unique_prefix_toks > 32768 && max_rem_chunk > 128)) {
         const int chosen = cand_slots[0];
         rr_prefill_cursor = (chosen + 1) % max_slots;
-        run_single_slot_prefill_chunk(chosen, token_budget);
+        if (!run_single_slot_prefill_chunk(chosen, token_budget)) {
+          return;
+        }
         if (any_dec) return;
         continue;
       }
@@ -3708,10 +3776,44 @@ struct MultiSlotSpecScheduler::Impl {
         used_tokens += sub;
       }
 
+      // Trim packed prefill batch to fit available physical KV pages without throwing across sibling slots:
+      const engine::KvPagePool* tpool_pf = target.uses_paged_kv() ? target.kv_pool() : nullptr;
+      const engine::KvPagePool* dfpool_pf = (dflash != nullptr) ? dflash->kv_pool() : nullptr;
+      if (tpool_pf || dfpool_pf) {
+        const int t_avail = tpool_pf ? tpool_pf->available_allocatable_pages() : 0;
+        const int df_avail = dfpool_pf ? dfpool_pf->available_allocatable_pages() : 0;
+        int t_sum = 0;
+        int df_sum = 0;
+        size_t keep_n = 0;
+        for (; keep_n < entries.size(); ++keep_n) {
+          const auto& pe = entries[keep_n];
+          const int tn = tpool_pf ? tpool_pf->pages_needed_for_capacity(pe.slot_id, pe.chunk_end) : 0;
+          const int dn = dfpool_pf ? dfpool_pf->pages_needed_for_capacity(pe.slot_id, pe.chunk_end) : 0;
+          if ((tpool_pf && (tn < 0 || t_sum + tn > t_avail)) ||
+              (dfpool_pf && (dn < 0 || df_sum + dn > df_avail))) {
+            break;
+          }
+          t_sum += tn;
+          df_sum += dn;
+        }
+        if (keep_n < entries.size()) {
+          entries.resize(keep_n);
+          batch_chunks.resize(keep_n);
+          host_logit_rows = 0;
+          any_want_top20 = false;
+          for (const auto& pe : entries) {
+            if (pe.need_host_logits) ++host_logit_rows;
+            if (pe.want_top20) any_want_top20 = true;
+          }
+        }
+      }
+
       if (entries.size() <= 1) {
         const int chosen = cand_slots[0];
         rr_prefill_cursor = (chosen + 1) % max_slots;
-        run_single_slot_prefill_chunk(chosen, token_budget);
+        if (!run_single_slot_prefill_chunk(chosen, token_budget)) {
+          return;
+        }
         if (any_dec) return;
         continue;
       }
@@ -4512,15 +4614,70 @@ struct MultiSlotSpecScheduler::Impl {
     }
 
     // 5) Atomic commit of accepted KV across all `B` slots + 1-pass batched DFlash tap ingestion:
-    // Because `commit_batched_trees` uses an atomic read-only pre-flight check, a `false` return guarantees ZERO
-    // partial KV mutations; evict the longest-KV victim slot, drop it from `commits`, and retry so remaining slots
-    // commit their accepted tokens atomically with zero KV/token desync!
+    // Preserve reserved remaining prefill pages for any concurrently prefilling slots (`F >= R`) so decode
+    // commits never steal pages already promised to an in-flight prefill. Because `commit_batched_trees` uses
+    // an atomic read-only pre-flight check, a `false` return guarantees ZERO partial KV mutations.
     std::vector<uint8_t> slot_evicted(static_cast<size_t>(B), 0);
-    while (!commits.empty() && !target.commit_batched_trees(commits)) {
+    std::vector<uint8_t> slot_commit_dropped(static_cast<size_t>(B), 0);
+    auto decode_commits_respect_reservations = [&]() -> bool {
+      const engine::KvPagePool* tpool = target.uses_paged_kv() ? target.kv_pool() : nullptr;
+      const engine::KvPagePool* dfpool = (dflash != nullptr) ? dflash->kv_pool() : nullptr;
+      if (tpool) {
+        const int pf_res = reserved_prefill_pages_for_pool(tpool);
+        int dec_need = 0;
+        for (const auto& cm : commits) {
+          const int n = tpool->pages_needed_for_capacity(
+              cm.slot_id, target.slot_seq_len(cm.slot_id) + static_cast<int>(cm.accepted_local_nodes.size()));
+          if (n < 0) return false;
+          dec_need += n;
+        }
+        if (dec_need + pf_res > tpool->available_allocatable_pages()) return false;
+      }
+      if (dfpool) {
+        const int df_pf_res = reserved_prefill_pages_for_pool(dfpool);
+        int df_dec_need = 0;
+        for (int b = 0; b < B; ++b) {
+          if (slot_evicted[static_cast<size_t>(b)] || slot_commit_dropped[static_cast<size_t>(b)]) continue;
+          const int sid = dec_slots[static_cast<size_t>(b)];
+          const auto& sl = slots[static_cast<size_t>(sid)];
+          if (slot_keep_going[static_cast<size_t>(b)] || (sl.cfg.preserve_kv_on_exit && max_slots == 1)) {
+            const int n = dfpool->pages_needed_for_capacity(
+                sid, plans[static_cast<size_t>(b)].prev_seq_len +
+                         static_cast<int>(slot_accepted_global[static_cast<size_t>(b)].size()));
+            if (n < 0) return false;
+            df_dec_need += n;
+          }
+        }
+        if (df_dec_need + df_pf_res > dfpool->available_allocatable_pages()) return false;
+      }
+      return true;
+    };
+
+    while (!commits.empty() && (!decode_commits_respect_reservations() || !target.commit_batched_trees(commits))) {
+      // First release any already-finished non-preserved slots whose KV is about to be discarded anyway.
+      bool dropped_finishing = false;
+      for (int b = 0; b < B; ++b) {
+        if (slot_evicted[static_cast<size_t>(b)] || slot_commit_dropped[static_cast<size_t>(b)]) continue;
+        const int sid = dec_slots[static_cast<size_t>(b)];
+        const auto& sl = slots[static_cast<size_t>(sid)];
+        if (!slot_keep_going[static_cast<size_t>(b)] && !(sl.cfg.preserve_kv_on_exit && max_slots == 1)) {
+          slot_commit_dropped[static_cast<size_t>(b)] = 1;
+          commits.erase(
+              std::remove_if(commits.begin(), commits.end(),
+                             [&](const engine::BatchedSlotCommit& cm) { return cm.slot_id == sid; }),
+              commits.end());
+          const bool was_canc = (sl.cfg.is_cancelled && sl.cfg.is_cancelled());
+          retire_slot(sid, was_canc);
+          dropped_finishing = true;
+          break;
+        }
+      }
+      if (dropped_finishing) continue;
+
       int victim_b = -1;
       int max_len = -1;
       for (int b = 0; b < B; ++b) {
-        if (slot_evicted[static_cast<size_t>(b)]) continue;
+        if (slot_evicted[static_cast<size_t>(b)] || slot_commit_dropped[static_cast<size_t>(b)]) continue;
         const int sid = dec_slots[static_cast<size_t>(b)];
         const int slen = target.slot_seq_len(sid);
         if (slen > max_len) {
@@ -4544,7 +4701,7 @@ struct MultiSlotSpecScheduler::Impl {
       tap_spans.reserve(static_cast<size_t>(B));
       bool any_continuing = false;
       for (int b = 0; b < B; ++b) {
-        if (slot_evicted[static_cast<size_t>(b)]) continue;
+        if (slot_evicted[static_cast<size_t>(b)] || slot_commit_dropped[static_cast<size_t>(b)]) continue;
         const int sid = dec_slots[static_cast<size_t>(b)];
         const auto& sl = slots[static_cast<size_t>(sid)];
         if (slot_keep_going[static_cast<size_t>(b)]) any_continuing = true;
@@ -4571,7 +4728,8 @@ struct MultiSlotSpecScheduler::Impl {
     }
 
     for (int b = 0; b < B; ++b) {
-      if (!slot_evicted[static_cast<size_t>(b)] && !slot_keep_going[static_cast<size_t>(b)]) {
+      if (!slot_evicted[static_cast<size_t>(b)] && !slot_commit_dropped[static_cast<size_t>(b)] &&
+          !slot_keep_going[static_cast<size_t>(b)]) {
         const int sid = dec_slots[static_cast<size_t>(b)];
         const auto& sl = slots[static_cast<size_t>(sid)];
         const bool was_canc = (sl.cfg.is_cancelled && sl.cfg.is_cancelled());

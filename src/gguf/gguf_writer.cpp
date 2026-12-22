@@ -222,22 +222,47 @@ std::vector<fs::path> write_gguf_file_or_shards(
   const int n_shards = static_cast<int>(shard_ranges.size());
   if (n_shards > 65535) fail("write_gguf_file_or_shards: shard count {} exceeds GGUF uint16 limit", n_shards);
 
+  std::vector<fs::path> final_paths;
+  std::vector<fs::path> tmp_paths;
+  final_paths.reserve(static_cast<size_t>(n_shards));
+  tmp_paths.reserve(static_cast<size_t>(n_shards));
+  for (int s = 0; s < n_shards; ++s) {
+    const fs::path dst_p = (n_shards == 1) ? out_path : format_split_shard_path(out_path, s + 1, n_shards);
+    const fs::path tmp_p = platform::utf8_path(platform::path_to_utf8(dst_p) + ".tmp");
+    final_paths.push_back(dst_p);
+    tmp_paths.push_back(tmp_p);
+  }
+
+  auto validate_final_output_paths = [&]() {
+    for (const auto& fp : final_paths) {
+      std::error_code ec;
+      const auto st = fs::symlink_status(fp, ec);
+      if (ec && ec != std::errc::no_such_file_or_directory) {
+        fail("write_gguf_file_or_shards: cannot inspect output path '{}': {}",
+             platform::path_to_utf8(fp), ec.message());
+      }
+      if (fs::exists(st)) {
+        if (fs::is_directory(st)) {
+          fail("write_gguf_file_or_shards: output path '{}' is an existing directory",
+               platform::path_to_utf8(fp));
+        }
+        if (!fs::is_regular_file(st)) {
+          fail("write_gguf_file_or_shards: output path '{}' is not a regular file",
+               platform::path_to_utf8(fp));
+        }
+      }
+    }
+  };
+  validate_final_output_paths();
+
   if (out_path.has_parent_path()) {
     std::error_code ec;
     fs::create_directories(out_path.parent_path(), ec);
   }
 
-  std::vector<fs::path> final_paths;
-  std::vector<fs::path> tmp_paths;
-  final_paths.reserve(static_cast<size_t>(n_shards));
-  tmp_paths.reserve(static_cast<size_t>(n_shards));
-
   try {
     for (int s = 0; s < n_shards; ++s) {
-      const fs::path dst_p = (n_shards == 1) ? out_path : format_split_shard_path(out_path, s + 1, n_shards);
-      const fs::path tmp_p = platform::utf8_path(platform::path_to_utf8(dst_p) + ".tmp");
-      final_paths.push_back(dst_p);
-      tmp_paths.push_back(tmp_p);
+      const fs::path& tmp_p = tmp_paths[static_cast<size_t>(s)];
 
       const auto [t_begin, t_end] = shard_ranges[static_cast<size_t>(s)];
       const size_t shard_n_tensors = t_end - t_begin;
@@ -350,10 +375,23 @@ std::vector<fs::path> write_gguf_file_or_shards(
       }
     };
 
+    // Re-validate every final path right before touching existing targets so a directory or non-regular file
+    // is never renamed into a `.bxd_bak_*` backup path.
+    validate_final_output_paths();
+
     try {
       for (size_t s = 0; s < final_paths.size(); ++s) {
         std::error_code ec;
-        if (fs::exists(final_paths[s], ec)) {
+        const auto st = fs::symlink_status(final_paths[s], ec);
+        if (ec && ec != std::errc::no_such_file_or_directory) {
+          fail("write_gguf_file_or_shards: cannot inspect '{}' before backup: {}",
+               platform::path_to_utf8(final_paths[s]), ec.message());
+        }
+        if (fs::exists(st)) {
+          if (!fs::is_regular_file(st)) {
+            fail("write_gguf_file_or_shards: output path '{}' is not a regular file",
+                 platform::path_to_utf8(final_paths[s]));
+          }
           fs::path bp = final_paths[s];
           bp += platform::utf8_path(bak_tag + "_" + std::to_string(s));
           fs::rename(final_paths[s], bp, ec);
