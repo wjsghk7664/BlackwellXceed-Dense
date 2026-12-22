@@ -2024,12 +2024,19 @@ bool remove_cached_bundle(std::string_view query, const std::filesystem::path& c
   std::set<std::string> all_display_ids_ci;
   std::unordered_map<std::string, int> global_stem_counts_exact;
   std::unordered_map<std::string, int> global_stem_counts_ci;
+  std::unordered_map<std::string, int> single_filename_counts_exact;
+  std::unordered_map<std::string, int> single_filename_counts_ci;
   std::map<std::pair<std::string, std::string>, int> dir_stem_counts;
   for (const auto& b : bundles) {
     all_display_ids_exact.insert(b.id);
     all_display_ids_ci.insert(to_lower_ascii(b.id));
     global_stem_counts_exact[b.display_name]++;
     global_stem_counts_ci[to_lower_ascii(b.display_name)]++;
+    if (b.num_shards == 1) {
+      const std::string fn = vx::platform::path_to_utf8(b.main_path.filename());
+      single_filename_counts_exact[fn]++;
+      single_filename_counts_ci[to_lower_ascii(fn)]++;
+    }
     dir_stem_counts[{b.source_dir, b.display_name}]++;
   }
 
@@ -2073,6 +2080,11 @@ bool remove_cached_bundle(std::string_view query, const std::filesystem::path& c
       }
       if (b.num_shards == 1) {
         add_exact_only_alias(dir_lbl + "/" + raw_filename);
+        // Preserve exact-only bare `raw_filename` alias for unique non-dup-ext subdir singles (`bxd rm m.gguf`),
+        // without granting bare `raw_filename` to subdir dup-ext singles (whose `b.id` is `<dir>/<filename>`).
+        if (b.id.find('/') == std::string::npos && single_filename_counts_exact[raw_filename] == 1) {
+          add_exact_only_alias(raw_filename);
+        }
       }
     } else if (b.num_shards == 1) {
       // Cache-root single file preserves bare `raw_filename` (`m.gguf`) as an exact-only deletion alias after
@@ -2080,9 +2092,13 @@ bool remove_cached_bundle(std::string_view query, const std::filesystem::path& c
       add_exact_only_alias(raw_filename);
     }
     if (b.num_shards > 1) {
-      // Short `base_name` alias for split models ONLY when globally unique across the entire cache!
-      const bool glob_exact = (global_stem_counts_exact[b.display_name] == 1);
-      const bool glob_ci = (global_stem_counts_ci[to_lower_ascii(b.display_name)] == 1);
+      // Short `base_name` alias for split models ONLY when globally unique across stems AND NOT colliding
+      // with any single model's actual filename (e.g. `m.gguf` vs `m.gguf-00001-of-00002.gguf`)!
+      const std::string low_dn = to_lower_ascii(b.display_name);
+      const bool glob_exact = (global_stem_counts_exact[b.display_name] == 1) &&
+                              (single_filename_counts_exact.count(b.display_name) == 0);
+      const bool glob_ci = (global_stem_counts_ci[low_dn] == 1) &&
+                           (single_filename_counts_ci.count(low_dn) == 0);
       add_alias(b.display_name, glob_exact, glob_ci);
     }
 
@@ -2146,7 +2162,23 @@ bool remove_cached_bundle(std::string_view query, const std::filesystem::path& c
     vx::fail("bxd rm: ambiguous model ID '{}' matches {} cached models; use the exact listed ID or 'hf:org/repo'",
              query, display_exact_matches.size());
   } else if (alias_exact_matches.size() == 1) {
-    target = alias_exact_matches[0];
+    // Guard bare exact alias (e.g. single filename `m.gguf`) against colliding with a split model's gated-off
+    // short stem (`m.gguf-00001-of-00002.gguf` -> `display_name == "m.gguf"`), while keeping qualified
+    // `<dir>/<stem>` (`org/m`) unambiguous when a single `org/m.gguf` coexists with `org/m-00001-of-00002.gguf`!
+    const DiscoveredBundle* cand = alias_exact_matches[0];
+    if (q.find('/') == std::string::npos) {
+      size_t split_stem_conflicts = 0;
+      for (const auto& other : bundles) {
+        if (&other != cand && other.num_shards > 1 && other.display_name == q) {
+          ++split_stem_conflicts;
+        }
+      }
+      if (split_stem_conflicts > 0) {
+        vx::fail("bxd rm: ambiguous model ID '{}' matches {} cached models; use the exact listed ID or 'hf:org/repo'",
+                 query, split_stem_conflicts + 1);
+      }
+    }
+    target = cand;
   } else if (alias_exact_matches.size() > 1) {
     vx::fail("bxd rm: ambiguous model ID '{}' matches {} cached models; use the exact listed ID or 'hf:org/repo'",
              query, alias_exact_matches.size());

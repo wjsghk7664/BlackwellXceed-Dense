@@ -5,6 +5,7 @@
 #include <fstream>
 #include <limits>
 #include <random>
+#include <set>
 #include <thread>
 #include <vector>
 
@@ -5050,6 +5051,27 @@ void test_v040_usability_hub_protocols_and_webui() {
       AXD_EXPECT(axd::cli::remove_cached_bundle("gemma4", dup_sp_ci) && !fs::exists(ds_single, ec),
                  "R10 P0-1: exact-case 'gemma4' still deletes ONLY 'gemma4.gguf'");
 
+      // R12 P0-1: Single `m.gguf` coexisting with split `m.gguf-00001-of-00002.gguf`..`00002` in subdir:
+      // `bxd rm m.gguf` MUST reject as ambiguous (preserving BOTH models!), while sole `solo.gguf` still deletes via `solo.gguf`!
+      const fs::path r12_cache = reg_dir / "rm_r12_split_vs_fn";
+      const fs::path r12_sub = r12_cache / "org__repo";
+      fs::create_directories(r12_sub, ec);
+      const fs::path r12_sng = r12_sub / "m.gguf";
+      const fs::path r12_sp1 = r12_sub / "m.gguf-00001-of-00002.gguf";
+      const fs::path r12_sp2 = r12_sub / "m.gguf-00002-of-00002.gguf";
+      const fs::path r12_solo = r12_sub / "solo.gguf";
+      write_meta_gguf(r12_sng, "llama", 32, 4096, true);
+      write_meta_gguf(r12_sp1, "llama", 32, 4096, true);
+      write_meta_gguf(r12_sp2, "llama", 32, 4096, false);
+      write_meta_gguf(r12_solo, "llama", 32, 4096, true);
+      bool threw_r12_fn_split = false;
+      try { (void)axd::cli::remove_cached_bundle("m.gguf", r12_cache); }
+      catch (const std::exception&) { threw_r12_fn_split = true; }
+      AXD_EXPECT(threw_r12_fn_split && fs::exists(r12_sng, ec) && fs::exists(r12_sp1, ec) && fs::exists(r12_sp2, ec),
+                 "R12 P0-1: 'bxd rm m.gguf' rejects ambiguity between single 'm.gguf' and split 'm.gguf-00001-of-00002.gguf'");
+      AXD_EXPECT(axd::cli::remove_cached_bundle("solo.gguf", r12_cache) && !fs::exists(r12_solo, ec),
+                 "R12 P0-1: non-colliding subdir single 'solo.gguf' remains deletable by full filename");
+
 #if !defined(_WIN32)
       // R9 P0-3 + R10 P0-1/P0-2 + R11 P0-1/P0-2 (Linux case-sensitive FS):
       // 1) Subdir dup-ext singles (`org__repo/m.GGUF`, `org__repo/m.gguf`) ALWAYS get `<dir>/<filename>` from
@@ -5070,16 +5092,19 @@ void test_v040_usability_hub_protocols_and_webui() {
       write_meta_gguf(m_sub_up, "llama", 32, 4096, true);
       write_meta_gguf(m_sub_lo, "llama", 32, 4096, true);
       if (fs::exists(m_sub_up, ec) && fs::exists(m_sub_lo, ec) && !fs::equivalent(m_sub_up, m_sub_lo, ec)) {
-        // R11 P0-1: List subdir-only dup-ext files BEFORE adding root `m.gguf`, then add root `m.gguf` and reuse listed ID!
+        // R11 P0-1 + R12 P1-2: List subdir-only dup-ext files BEFORE adding root `m.gguf`, guarding `[1]` bounds!
         const auto sub_only_list = axd::cli::list_cached_bundles(ext_case_cache);
-        AXD_EXPECT(sub_only_list.size() == 2 && sub_only_list[0].id == "org__repo/m.GGUF" &&
-                       sub_only_list[1].id == "org__repo/m.gguf",
+        const bool sub_only_ok = (sub_only_list.size() == 2 && sub_only_list[0].id == "org__repo/m.GGUF" &&
+                                  sub_only_list[1].id == "org__repo/m.gguf");
+        AXD_EXPECT(sub_only_ok,
                    "R11 P0-1: subdir dup-ext singles immediately receive qualified '<dir>/<filename>' display IDs");
-        const std::string saved_sub_lo_id = sub_only_list[1].id;
-        write_meta_gguf(m_lo, "llama", 32, 4096, true);
-        AXD_EXPECT(axd::cli::remove_cached_bundle(saved_sub_lo_id, ext_case_cache) &&
-                       !fs::exists(m_sub_lo, ec) && fs::exists(m_lo, ec) && fs::exists(m_sub_up, ec),
-                   "R11 P0-1: adding root 'm.gguf' never redirects saved subdir ID to the new root file");
+        if (sub_only_ok) {
+          const std::string saved_sub_lo_id = sub_only_list[1].id;
+          write_meta_gguf(m_lo, "llama", 32, 4096, true);
+          AXD_EXPECT(axd::cli::remove_cached_bundle(saved_sub_lo_id, ext_case_cache) &&
+                         !fs::exists(m_sub_lo, ec) && fs::exists(m_lo, ec) && fs::exists(m_sub_up, ec),
+                     "R11 P0-1: adding root 'm.gguf' never redirects saved subdir ID to the new root file");
+        }
 
         // Now populate full 4-file `m.*` + 3-file `Gemma4.*` matrix, verify `list_cached_bundles` IDs, and delete sequentially!
         write_meta_gguf(m_sub_lo, "llama", 32, 4096, true);
