@@ -5,13 +5,18 @@
 #include <fstream>
 #include <limits>
 #include <random>
+#include <thread>
 #include <vector>
 
 #include "core/ggml_types.h"
+#include "core/kv_mode.h"
 #include "engine/hybrid_engine.h"
+#include "engine/kv_page_pool.h"
 #include "gguf/gguf.h"
+#include "gguf/gguf_writer.h"
 #include "kern/cpu_fitq_avx2.h"
 #include "model/dense_model.h"
+#include "model/lora.h"
 #include "plan/dense_planner.h"
 #include "platform/platform.h"
 #include "quant/dequant.h"
@@ -29,6 +34,15 @@
 #include "tokenizer/tokenizer.h"
 #include "vision/vision_image.h"
 #if defined(AXD_HAVE_CUDA)
+#if defined(_WIN32)
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 #include <cuda_runtime.h>
 #include "spec/dflash_drafter.h"
 #include "spec/speculative.h"
@@ -3554,6 +3568,1699 @@ void test_v030_pr5_p1_regressions() {
   std::printf(" [PASS] v0.3.0 PR #5 P1 Regressions (Gemma 4 Image Chunk Boundaries, DFlash T>0 Unbiasedness, CUDA Graph Key)\n");
 }
 
+void test_v040_host_paged_kv_nvfp4_ple_lora_split_and_ssrf() {
+  namespace fs = std::filesystem;
+
+  // 1) Paged KV + Radix CoW Shared-Prefix Cache + SWA Snapshots + fork_slot + LRU Eviction
+  {
+    axd::engine::KvPagePool pool(/*max_slots=*/4, /*total_pages=*/16, /*max_pages_per_slot=*/16,
+                                 /*has_swa_layers=*/false, /*num_swa_snapshots=*/0);
+    AXD_EXPECT(pool.total_pages() == 16 && pool.max_slots() == 4, "KvPagePool initialized 16x64-tok pages across 4 slots");
+
+    std::vector<int32_t> sys_prompt(150);
+    for (int i = 0; i < 150; ++i) sys_prompt[static_cast<size_t>(i)] = 100 + i;
+
+    std::vector<axd::engine::KvPageCopyOp> copies;
+    AXD_EXPECT(pool.ensure_capacity(0, 150, &copies) && copies.empty(), "Slot 0 allocates 3 fresh pages for 150 tokens");
+    pool.commit_tokens(0, sys_prompt);
+    pool.release_slot(0);
+
+    const auto st_after_rel = pool.stats();
+    AXD_EXPECT(st_after_rel.active_pinned_pages == 0 && st_after_rel.cached_evictable_pages == 2,
+               "Released Slot 0 keeps 2 completed 64-token pages in evictable Radix prefix cache");
+
+    // Two concurrent requests sharing the first 140 tokens of `sys_prompt`:
+    std::vector<int32_t> req1 = sys_prompt;
+    req1.resize(140);
+    req1.push_back(901);
+    req1.push_back(902);
+    std::vector<int32_t> req2 = sys_prompt;
+    req2.resize(140);
+    req2.push_back(903);
+    req2.push_back(904);
+
+    const auto m1 = pool.match_and_bind_prefix(1, req1);
+    const auto m2 = pool.match_and_bind_prefix(2, req2);
+    AXD_EXPECT(m1.matched_tokens == 128 && m2.matched_tokens == 128,
+               "Concurrent Slots 1 & 2 both reuse 2 full 64-token Radix pages with zero duplicate Global KV");
+
+    // Append tokens onto Slot 1 & Slot 2 (isolates mutated tail page [2] per slot while sharing full pages [0,1]!)
+    AXD_EXPECT(pool.ensure_capacity(1, static_cast<int>(req1.size()), &copies), "Slot 1 extends capacity");
+    pool.commit_tokens(1, std::span<const int32_t>(req1).subspan(static_cast<size_t>(m1.matched_tokens)));
+    AXD_EXPECT(pool.ensure_capacity(2, static_cast<int>(req2.size()), &copies), "Slot 2 extends capacity");
+    pool.commit_tokens(2, std::span<const int32_t>(req2).subspan(static_cast<size_t>(m2.matched_tokens)));
+    AXD_EXPECT(pool.slot_page_table(1)[0] == pool.slot_page_table(2)[0] &&
+                   pool.slot_page_table(1)[1] == pool.slot_page_table(2)[1] &&
+                   pool.slot_page_table(1)[2] != pool.slot_page_table(2)[2],
+               "CoW shares full pages [0,1] across concurrent slots while isolating mutated tail page [2]");
+
+    // Fork Slot 1 -> Slot 3 (`n > 1` multi-completion sharing):
+    std::vector<axd::engine::KvPageCopyOp> fork_copies;
+    AXD_EXPECT(pool.fork_slot(1, 3, &fork_copies), "fork_slot(1 -> 3) succeeds");
+    AXD_EXPECT(pool.slot_seq_len(3) == pool.slot_seq_len(1) &&
+                   pool.slot_page_table(3)[0] == pool.slot_page_table(1)[0] &&
+                   pool.slot_page_table(3)[2] != pool.slot_page_table(1)[2] &&
+                   fork_copies.size() == 1,
+               "fork_slot shares full pages zero-copy and CoW-copies only the 1 partial tail page");
+
+    pool.release_slot(1);
+    pool.release_slot(2);
+    pool.release_slot(3);
+
+    // Trigger LRU Radix eviction by allocating all 16 pages for a brand-new 1024-token sequence in a 16-page pool:
+    std::vector<int32_t> big_seq(1024, 777);
+    AXD_EXPECT(pool.ensure_capacity(0, 1024, &copies), "LRU eviction reclaims cached Radix pages on demand");
+    pool.commit_tokens(0, big_seq);
+    AXD_EXPECT(pool.stats().radix_evictions >= 2, "KvPagePool records LRU Radix evictions accurately");
+    pool.release_slot(0);
+
+    // Hybrid SWA Radix snapshot matching (`has_swa_layers = true`):
+    axd::engine::KvPagePool swa_pool(/*max_slots=*/4, /*total_pages=*/16, /*max_pages_per_slot=*/16,
+                                     /*has_swa_layers=*/true, /*num_swa_snapshots=*/4);
+    std::vector<int32_t> pfx128(sys_prompt.begin(), sys_prompt.begin() + 128);
+    AXD_EXPECT(swa_pool.ensure_capacity(0, 128, nullptr), "SWA pool Slot 0 allocates 2 pages");
+    swa_pool.commit_tokens(0, pfx128);
+    const int snap_idx = swa_pool.allocate_or_update_swa_snapshot(0);
+    swa_pool.release_slot(0);
+    const auto m_swa = swa_pool.match_and_bind_prefix(1, req1);
+    AXD_EXPECT(snap_idx >= 0 && m_swa.matched_tokens == 128 && m_swa.swa_snapshot_idx == snap_idx,
+               "Hybrid SWA Radix match binds 128-tok pages and restores matching SWA ring snapshot slot");
+    swa_pool.release_slot(1);
+  }
+
+  // 2) 4-Bit NVFP4 & NVFP4+FWHT-128 KV Mode Parsing, Planner Footprint (-44.6% vs INT8), & GoldenCpuReference
+  {
+    AXD_EXPECT(vx::parse_kv_mode_str("nvfp4") == vx::KvMode::NvFp4 &&
+                   vx::parse_kv_mode_str("nvfp4_fwht") == vx::KvMode::NvFp4Fwht &&
+                   vx::parse_kv_mode_str("int8") == vx::KvMode::Int8 &&
+                   vx::parse_kv_mode_str("f16") == vx::KvMode::F16,
+               "parse_kv_mode_str parses all 4 KV cache modes");
+
+    const auto muse_spec = axd::model::make_preset_spec(
+        "muse-glimmer-30b",
+        static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4),
+        static_cast<uint32_t>(vx::GgmlType::VTQ_T3P5),
+        static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4));
+    const auto card = axd::plan::make_preset_card("rtx5080-16g");
+    axd::plan::PlanOptions p_i8;
+    p_i8.max_context = 262144;
+    p_i8.drafter_vram_bytes = 0;
+    p_i8.set_kv_mode(vx::KvMode::Int8);
+    axd::plan::PlanOptions p_fp4 = p_i8;
+    p_fp4.set_kv_mode(vx::KvMode::NvFp4Fwht);
+
+    const auto sp_i8 = axd::plan::build_split_plan(muse_spec, card, p_i8);
+    const auto sp_fp4 = axd::plan::build_split_plan(muse_spec, card, p_fp4);
+    const double ratio = static_cast<double>(sp_fp4.kv_cache_vram_bytes) /
+                         static_cast<double>(std::max<uint64_t>(1, sp_i8.kv_cache_vram_bytes));
+    AXD_EXPECT(ratio > 0.50 && ratio < 0.58,
+               "256K NVFP4+FWHT KV cache shrinks KV VRAM by ~44.6% vs INT8 KV");
+
+    const auto syn = axd::ref::make_synthetic_gemma4_fitq(
+        2, 256, 512, 64, static_cast<uint32_t>(vx::GgmlType::FITQ_T4), 32, false);
+    axd::ref::GoldenCpuReference ref_f16(syn, 64, vx::KvMode::F16);
+    axd::ref::GoldenCpuReference ref_fwht(syn, 64, vx::KvMode::NvFp4Fwht);
+    std::vector<float> l16(64), l4(64);
+    for (int32_t tk : {1, 9, 17, 25, 33, 41}) {
+      ref_f16.forward_token(tk, l16.data());
+      ref_fwht.forward_token(tk, l4.data());
+    }
+    double dot = 0.0, n1 = 0.0, n2 = 0.0;
+    for (int i = 0; i < 64; ++i) {
+      dot += static_cast<double>(l16[i]) * l4[i];
+      n1 += static_cast<double>(l16[i]) * l16[i];
+      n2 += static_cast<double>(l4[i]) * l4[i];
+    }
+    const double cos_sim = dot / std::max(1e-12, std::sqrt(n1 * n2));
+    AXD_EXPECT(cos_sim > 0.985, "GoldenCpuReference NVFP4+FWHT-128 KV maintains >0.985 cosine parity vs FP16 KV");
+  }
+
+  // 3) Vision Remote URL SSRF IP/Protocol Blocker & base64_encode Roundtrip
+  {
+    for (size_t len = 0; len <= 19; ++len) {
+      std::vector<uint8_t> src(len);
+      for (size_t i = 0; i < len; ++i) src[i] = static_cast<uint8_t>((i * 73 + 19) & 0xFFu);
+      const std::string b64 = axd::vision::base64_encode(src);
+      const auto dec = axd::vision::base64_decode(b64);
+      AXD_EXPECT(dec == src, "base64_encode <-> base64_decode exact roundtrip across padding lengths");
+    }
+
+    for (const char* blocked_ip : {
+             "0.0.0.0", "0.1.2.3", "127.0.0.1", "127.255.255.254",
+             "10.0.0.1", "10.255.255.255", "172.16.0.1", "172.31.255.254",
+             "192.168.0.1", "192.168.255.254", "169.254.169.254", "169.254.0.1",
+             "100.64.0.1", "100.127.255.254", "192.0.0.1", "192.0.2.1",
+             "198.18.0.1", "198.51.100.1", "203.0.113.1", "224.0.0.1", "255.255.255.255",
+             "::", "::1", "[::1]", "[::ffff:127.0.0.1]", "[::ffff:169.254.169.254]",
+             "[::ffff:10.0.0.1]", "[64:ff9b::a9fe:a9fe]", "[64:ff9b::8.8.8.8]",
+             "[2002:7f00:0001::1]", "[2001:0000:4136:e378:8000:63bf:3fff:fdd2]",
+             "[2001:db8::1]", "[100::1]", "[fc00::1]", "[fd12:3456::1]",
+             "[fe80::1]", "[fe80::1%eth0]", "[fec0::1]", "[ff02::1]"}) {
+      AXD_EXPECT(!axd::vision::is_public_unicast_ip_literal(blocked_ip),
+                 "SSRF IP classifier blocks private/loopback/IMDS/NAT64/ULA/link-local/multicast literal");
+    }
+    for (const char* public_ip : {
+             "1.1.1.1", "8.8.8.8", "93.184.216.34",
+             "2606:4700:4700::1111", "[2001:4860:4860::8888]", "[::ffff:93.184.216.34]"}) {
+      AXD_EXPECT(axd::vision::is_public_unicast_ip_literal(public_ip),
+                 "SSRF IP classifier allows public global unicast IPv4/IPv6 literal");
+    }
+
+    bool blocked_policy = false;
+    try {
+      (void)axd::vision::load_image_from_source("http://93.184.216.34/test.png", true, /*allow_remote_urls=*/false);
+    } catch (const std::exception& e) {
+      blocked_policy = (std::string(e.what()).find("disabled by server policy") != std::string::npos);
+    }
+    AXD_EXPECT(blocked_policy, "Remote HTTP(S) image URLs are disabled by default unless allow_remote_urls=true");
+
+    bool blocked_imds = false;
+    try {
+      (void)axd::vision::load_image_from_source("http://169.254.169.254/latest/meta-data/", true, /*allow_remote_urls=*/true);
+    } catch (const std::exception& e) {
+      blocked_imds = (std::string(e.what()).find("SSRF protection blocked") != std::string::npos);
+    }
+    AXD_EXPECT(blocked_imds, "Cloud metadata 169.254.169.254 URL blocked immediately before TCP connect");
+  }
+
+  // 4) Gemma 4 Edge (`E2B` / `E4B`) Per-Layer Embeddings (`PLE`) + Upper KV-Shared Layers + Runtime GGUF `--lora`
+  {
+    const auto syn_ple = axd::ref::make_synthetic_gemma4_ple_fitq(
+        /*n_layer=*/6, /*n_embd=*/256, /*n_ff=*/512, /*n_vocab=*/64, /*ple_dim=*/128,
+        static_cast<uint32_t>(vx::GgmlType::FITQ_T4), /*swa_window=*/32, /*num_kv_shared_layers=*/2, /*use_gpu_encoder=*/false);
+    AXD_EXPECT(syn_ple.spec.has_ple() && syn_ple.spec.ple_dim == 128 &&
+                   syn_ple.spec.count_kv_shared_layers() == 2 &&
+                   syn_ple.spec.layers[4].kv_shared_from_layer == 3 &&
+                   syn_ple.spec.layers[5].kv_shared_from_layer == 2,
+               "Synthetic Gemma 4 Edge PLE model configures ple_dim=128 and 2 upper KV-shared layers (SWA+Global)");
+
+    const fs::path lora_path = fs::temp_directory_path() /
+                               vx::platform::utf8_path("bxd_lora_test_" + std::to_string(vx::platform::now_ns()) + ".gguf");
+    axd::model::write_synthetic_lora_gguf(lora_path, syn_ple.spec, /*rank=*/4, /*alpha=*/8.0f);
+
+    const std::string spec_with_scale = vx::platform::path_to_utf8(lora_path) + ":0.75";
+    const auto [parsed_p, parsed_sc] = axd::model::parse_lora_cli_spec(spec_with_scale);
+    AXD_EXPECT(parsed_p == vx::platform::path_to_utf8(lora_path) && std::fabs(parsed_sc - 0.75f) < 1e-6f,
+               "parse_lora_cli_spec preserves Windows drive colons while splitting trailing :scale");
+
+    axd::model::BoundLoraSet lora_set;
+    axd::model::append_lora_gguf(lora_set, syn_ple.spec, lora_path, parsed_sc);
+    AXD_EXPECT(!lora_set.empty() && lora_set.total_pairs >= 10, "append_lora_gguf loads synthetic GGUF LoRA tensors");
+
+    axd::ref::GoldenCpuReference ref_base(syn_ple, 32, vx::KvMode::F16, nullptr);
+    axd::ref::GoldenCpuReference ref_lora(syn_ple, 32, vx::KvMode::F16, &lora_set);
+    std::vector<float> lb(64), ll(64);
+    for (int32_t tk : {2, 11, 23, 37}) {
+      ref_base.forward_token(tk, lb.data());
+      ref_lora.forward_token(tk, ll.data());
+    }
+    float max_delta = 0.0f;
+    bool all_fin = true;
+    for (int i = 0; i < 64; ++i) {
+      if (!std::isfinite(lb[i]) || !std::isfinite(ll[i])) all_fin = false;
+      max_delta = std::max(max_delta, std::fabs(lb[i] - ll[i]));
+    }
+    AXD_EXPECT(all_fin && max_delta > 1e-3f,
+               "Gemma 4 PLE + KV-Shared + GGUF LoRA GoldenCpuReference produces finite LoRA-shifted logits");
+    std::error_code ec;
+    fs::remove(lora_path, ec);
+  }
+
+  // 5) Multi-Shard Split GGUF Writer (`write_gguf_file_or_shards` -> `*-00001-of-0000N.gguf` + `ModelFiles::open` roundtrip)
+  {
+    AXD_EXPECT(vx::gguf::parse_split_size_bytes("0") == 0ull &&
+                   vx::gguf::parse_split_size_bytes("500M") == (500ull << 20) &&
+                   vx::gguf::parse_split_size_bytes("2GiB") == (2ull << 30),
+               "parse_split_size_bytes parses binary size suffixes accurately");
+
+    const fs::path base_out = fs::temp_directory_path() /
+                              vx::platform::utf8_path("bxd_split_" + std::to_string(vx::platform::now_ns()) + ".gguf");
+    std::vector<std::pair<std::string, vx::gguf::Value>> kvs;
+    vx::gguf::Value arch_v; arch_v.type = vx::gguf::ValueType::STRING; arch_v.s = "llama";
+    kvs.emplace_back("general.architecture", arch_v);
+
+    std::vector<std::vector<float>> payloads(5);
+    std::vector<vx::gguf::OutTensorSlice> slices;
+    for (int i = 0; i < 5; ++i) {
+      payloads[static_cast<size_t>(i)].resize(256);
+      for (int k = 0; k < 256; ++k) payloads[static_cast<size_t>(i)][static_cast<size_t>(k)] = static_cast<float>(i * 1000 + k);
+      vx::gguf::OutTensorSlice sl;
+      sl.name = "blk." + std::to_string(i) + ".w";
+      sl.shape = {64, 4};
+      sl.type = static_cast<uint32_t>(vx::GgmlType::F32);
+      sl.nbytes = 256 * sizeof(float);
+      if (i % 2 == 0) {
+        sl.raw_data = reinterpret_cast<const uint8_t*>(payloads[static_cast<size_t>(i)].data());
+      } else {
+        const auto* ptr = payloads[static_cast<size_t>(i)].data();
+        sl.stream_writer = [ptr](std::ostream& os) {
+          os.write(reinterpret_cast<const char*>(ptr), 256 * sizeof(float));
+        };
+      }
+      slices.push_back(std::move(sl));
+    }
+
+    // Cap at ~2.5 KiB per shard so 5 x 1 KiB tensors split across >= 3 shards:
+    const auto written = vx::gguf::write_gguf_file_or_shards(base_out, kvs, slices, /*split_max_bytes=*/2600, 32);
+    AXD_EXPECT(written.size() >= 3 &&
+                   vx::platform::path_to_utf8(written[0]).find("-00001-of-0000") != std::string::npos,
+               "write_gguf_file_or_shards emits multi-shard *-00001-of-0000N.gguf files");
+
+    {
+      const auto mf = vx::gguf::ModelFiles::open(written[0]);
+      AXD_EXPECT(mf.shards().size() == written.size() && mf.tensors().size() == 5,
+                 "ModelFiles::open auto-discovers all split GGUF shards from shard 00001");
+      bool bit_exact = true;
+      for (int i = 0; i < 5; ++i) {
+        const auto* ti = mf.tensor("blk." + std::to_string(i) + ".w");
+        if (!ti || ti->nbytes != 1024) { bit_exact = false; break; }
+        if (std::memcmp(mf.tensor_data(*ti), payloads[static_cast<size_t>(i)].data(), 1024) != 0) bit_exact = false;
+      }
+      AXD_EXPECT(bit_exact, "Split GGUF multi-shard tensor data roundtrips 100% bit-identically");
+    }
+    std::error_code ec;
+    for (const auto& p : written) fs::remove(p, ec);
+  }
+
+  // 6) Hybrid SWA Sub-Slice Snapshot Matching (`swa_snapshot_src_offset > 0` when follower diverges up to 512 tokens earlier)
+  {
+    axd::engine::KvPagePool swa_pool(/*num_slots=*/4, /*num_pages=*/32, /*max_pages_per_slot=*/16,
+                                     /*has_swa_layers=*/true, /*num_swa_snapshots=*/4,
+                                     /*swa_window=*/128, /*swa_snap_cap=*/128 + axd::engine::kKvSwaSnapLookbackMargin);
+    std::vector<int32_t> leader_toks(256);
+    for (int i = 0; i < 256; ++i) leader_toks[static_cast<size_t>(i)] = 10 + (i % 97);
+    std::vector<axd::engine::KvPageCopyOp> copies;
+    AXD_EXPECT(swa_pool.ensure_capacity(0, 256, &copies), "SWA sub-slice pool allocates 256 tokens on leader slot 0");
+    swa_pool.commit_tokens(0, leader_toks);
+    const int snap_id = swa_pool.allocate_or_update_swa_snapshot(0);
+    AXD_EXPECT(snap_id >= 0, "Leader slot 0 caches extended SWA snapshot at 256 tokens");
+
+    // Follower diverges at token 195 (3 full 64-token pages = 192 shared tokens, 64 tokens before leader's 256-token snapshot!):
+    std::vector<int32_t> follower_toks = leader_toks;
+    follower_toks[195] = 999;
+    const auto pm = swa_pool.match_and_bind_prefix(1, follower_toks);
+    // Leader snapshot holds `[0..256)` (`t0_snap = max(0, 256 - 640) = 0`), follower needs `[64..192)` (`src_offset = 64`)!
+    AXD_EXPECT(pm.matched_tokens == 192 && pm.swa_snapshot_idx == snap_id && pm.swa_snapshot_src_offset == 64,
+               "Hybrid SWA Radix cache hits sub-slice of longer leader snapshot with exact swa_snapshot_src_offset=64");
+  }
+
+  // 7) Multi-slot SWA+Global planner `naive_kv_cache_bytes` & `v0.3.1` banner accuracy
+  {
+    const auto muse = axd::model::make_preset_spec("muse-glimmer-30b");
+    const auto r5090 = axd::plan::make_preset_card("rtx5090-32g");
+    axd::plan::PlanOptions po;
+    po.max_context = 16384;
+    po.parallel_slots = 8;
+    po.set_kv_mode(vx::KvMode::NvFp4Fwht);
+    const auto sp = axd::plan::build_split_plan(muse, r5090, po);
+    const std::string txt = axd::plan::format_split_plan(muse, sp);
+    AXD_EXPECT(sp.naive_kv_cache_bytes > sp.kv_cache_vram_bytes &&
+                   txt.find("v0.3.1") != std::string::npos &&
+                   txt.find("Saved 0.00 GiB") == std::string::npos,
+               "Multi-slot SWA planner reports positive FP16 KV savings and v0.3.1 banner");
+  }
+
+  // 8) PR #7 P0 #2: Shared `prepare_atomic_batched_commit` prevents partial KV mutation on pool exhaustion (1-GPU/TP2/PP)
+  {
+    axd::engine::KvPagePool pool(/*max_slots=*/2, /*total_pages=*/34, /*max_pages_per_slot=*/32);
+    std::vector<int32_t> s0_toks(1024, 11);
+    std::vector<int32_t> s1_toks(1088, 22);
+    for (int i = 0; i < 1024; ++i) s0_toks[static_cast<size_t>(i)] = 1000 + i;
+    for (int i = 0; i < 1088; ++i) s1_toks[static_cast<size_t>(i)] = 5000 + i;
+    AXD_EXPECT(pool.ensure_capacity(0, 1024) && pool.ensure_capacity(1, 1088),
+               "P0 #2: 16 + 17 = 33 pages allocated out of 34");
+    pool.commit_tokens(0, s0_toks);
+    pool.commit_tokens(1, s1_toks);
+    AXD_EXPECT(pool.available_allocatable_pages() == 1, "P0 #2: exactly 1 free page remains");
+
+    std::vector<axd::engine::PendingSlotBatchEntry> entries = {
+        {0, 0, 1, {777}},
+        {1, 1, 1, {888}},
+    };
+    const std::array<int32_t, 1> acc0 = {0};
+    const std::array<int32_t, 1> acc1 = {0};
+    const std::array<axd::engine::BatchedSlotCommit, 2> commits = {{
+        {0, acc0},
+        {1, acc1},
+    }};
+    axd::engine::BatchedCommitPlan plan{};
+    AXD_EXPECT(!axd::engine::prepare_atomic_batched_commit(pool, entries, commits, 2048, "test_atomic", plan) &&
+                   plan.items.empty() &&
+                   pool.slot_seq_len(0) == 1024 && pool.slot_seq_len(1) == 1088 &&
+                   pool.available_allocatable_pages() == 1,
+               "P0 #2: prepare_atomic_batched_commit rejects batch needing 2 pages when 1 free with ZERO slot mutation");
+
+    // After releasing slot 1, committing slot 0 alone succeeds cleanly!
+    pool.release_slot(1);
+    const std::array<axd::engine::BatchedSlotCommit, 1> commit0 = {{{0, acc0}}};
+    AXD_EXPECT(axd::engine::prepare_atomic_batched_commit(pool, entries, commit0, 2048, "test_atomic", plan) &&
+                   plan.items.size() == 1 && plan.total_pages_needed == 1,
+               "P0 #2: single-slot commit succeeds atomically after victim eviction");
+  }
+
+  // 9) PR #7 P0 #4: Split GGUF atomic overwrite & rollback preserves prior shard set on failure
+  {
+    const fs::path base_p = fs::temp_directory_path() /
+                            vx::platform::utf8_path("bxd_split_atomic_" + std::to_string(vx::platform::now_ns()) + ".gguf");
+    vx::gguf::Value arch_val{};
+    arch_val.type = vx::gguf::ValueType::STRING;
+    arch_val.s = "llama";
+    std::vector<std::pair<std::string, vx::gguf::Value>> kvs = {{"general.architecture", arch_val}};
+    std::vector<std::vector<uint8_t>> v1_data(4, std::vector<uint8_t>(1024, 0x3A));
+    std::vector<vx::gguf::OutTensorSlice> v1_tensors;
+    for (int i = 0; i < 4; ++i) {
+      v1_tensors.push_back(vx::gguf::OutTensorSlice{
+          "blk." + std::to_string(i) + ".w", {256}, static_cast<uint32_t>(vx::GgmlType::F32),
+          1024, v1_data[static_cast<size_t>(i)].data(), {}});
+    }
+    const auto v1_paths = vx::gguf::write_gguf_file_or_shards(base_p, kvs, v1_tensors, /*split_max_bytes=*/2048);
+    AXD_EXPECT(v1_paths.size() >= 2, "P0 #4: initial multi-shard v1 GGUF created");
+
+    // Attempt overwrite with a failing stream_writer on the final tensor -> existing v1 shards must stay intact!
+    std::vector<std::vector<uint8_t>> v2_data(4, std::vector<uint8_t>(1024, 0x7C));
+    std::vector<vx::gguf::OutTensorSlice> bad_tensors;
+    for (int i = 0; i < 4; ++i) {
+      if (i < 3) {
+        bad_tensors.push_back(vx::gguf::OutTensorSlice{
+            "blk." + std::to_string(i) + ".w", {256}, static_cast<uint32_t>(vx::GgmlType::F32),
+            1024, v2_data[static_cast<size_t>(i)].data(), {}});
+      } else {
+        bad_tensors.push_back(vx::gguf::OutTensorSlice{
+            "blk." + std::to_string(i) + ".w", {256}, static_cast<uint32_t>(vx::GgmlType::F32),
+            1024, nullptr, [](std::ostream&) { vx::fail("simulated shard write failure"); }});
+      }
+    }
+    // Pre-existing `.tmp` file belonging to another run MUST NOT be deleted when shard 1 fails!
+    const fs::path preexist_tmp = vx::platform::utf8_path(vx::platform::path_to_utf8(v1_paths[1]) + ".tmp");
+    {
+      std::ofstream ptf(preexist_tmp, std::ios::binary);
+      ptf << "keep-preexisting-tmp";
+    }
+    bool threw_fail = false;
+    try {
+      (void)vx::gguf::write_gguf_file_or_shards(base_p, kvs, bad_tensors, /*split_max_bytes=*/2048);
+    } catch (const std::exception&) {
+      threw_fail = true;
+    }
+    std::string preexist_after;
+    {
+      std::ifstream ptr(preexist_tmp, std::ios::binary);
+      ptr >> preexist_after;
+    }
+    AXD_EXPECT(threw_fail && fs::exists(preexist_tmp) && preexist_after == "keep-preexisting-tmp",
+               "P0 #4 / R3 P0: failing split GGUF overwrite throws cleanly without deleting pre-existing .tmp files");
+    {
+      std::error_code rec;
+      fs::remove(preexist_tmp, rec);
+    }
+    {
+      const auto mf = vx::gguf::ModelFiles::open(v1_paths[0]);
+      bool all_v1 = (mf.tensors().size() == 4);
+      for (int i = 0; i < 4 && all_v1; ++i) {
+        const auto* ti = mf.tensor("blk." + std::to_string(i) + ".w");
+        if (!ti || std::memcmp(mf.tensor_data(*ti), v1_data[static_cast<size_t>(i)].data(), 1024) != 0) {
+          all_v1 = false;
+        }
+      }
+      AXD_EXPECT(all_v1, "P0 #4: failed overwrite leaves ALL prior v1 split GGUF shards 100% intact");
+    }
+
+    // Valid atomic overwrite v1 -> v2 succeeds cleanly!
+    std::vector<vx::gguf::OutTensorSlice> v2_tensors;
+    for (int i = 0; i < 4; ++i) {
+      v2_tensors.push_back(vx::gguf::OutTensorSlice{
+          "blk." + std::to_string(i) + ".w", {256}, static_cast<uint32_t>(vx::GgmlType::F32),
+          1024, v2_data[static_cast<size_t>(i)].data(), {}});
+    }
+    const auto v2_paths = vx::gguf::write_gguf_file_or_shards(base_p, kvs, v2_tensors, /*split_max_bytes=*/2048);
+    {
+      const auto mf = vx::gguf::ModelFiles::open(v2_paths[0]);
+      bool all_v2 = (mf.tensors().size() == 4);
+      for (int i = 0; i < 4 && all_v2; ++i) {
+        const auto* ti = mf.tensor("blk." + std::to_string(i) + ".w");
+        if (!ti || std::memcmp(mf.tensor_data(*ti), v2_data[static_cast<size_t>(i)].data(), 1024) != 0) {
+          all_v2 = false;
+        }
+      }
+      AXD_EXPECT(all_v2, "P0 #4: successful atomic split GGUF overwrite updates all shards cleanly");
+    }
+    std::error_code ec;
+    for (const auto& p : v1_paths) fs::remove(p, ec);
+    for (const auto& p : v2_paths) fs::remove(p, ec);
+  }
+
+  // 10) PR #7 R2 P1-2: Consecutive Gemma 4 images fixed-point boundary clamping never splits an earlier image
+  {
+    const std::array<axd::engine::MultimodalEmbedSpan, 2> consec_imgs = {{
+        {10, 256, nullptr, 128, 0},
+        {268, 256, nullptr, 128, 0},
+    }};
+    // Exact repro: 536-tok prompt -> initial 64-aligned snap_b=512 inside img2 [268,524) -> floor(268/64)*64=256 inside
+    // img1 [10,266) -> must keep iterating to fixed point `0`!
+    const int sb0 = axd::engine::clamp_gemma4_boundary_outside_mm_spans(
+        axd::model::Family::Gemma4, /*pos=*/512, /*align_step=*/axd::engine::kKvPageTokens, consec_imgs);
+    AXD_EXPECT(sb0 == 0, "P1-2: consecutive Gemma 4 images [10,266)+[268,524) snap_b=512 clamps to fixed-point 0");
+
+    const std::array<axd::engine::MultimodalEmbedSpan, 2> aligned_imgs = {{
+        {64, 256, nullptr, 128, 0},
+        {322, 256, nullptr, 128, 0},
+    }};
+    // Image 1 ends exactly at 320, so snapping past image 2 `[322,578)` lands cleanly at 320 (outside both images!).
+    const int sb1 = axd::engine::clamp_gemma4_boundary_outside_mm_spans(
+        axd::model::Family::Gemma4, /*pos=*/576, /*align_step=*/axd::engine::kKvPageTokens, aligned_imgs);
+    AXD_EXPECT(sb1 == 320, "P1-2: consecutive Gemma 4 images [64,320)+[322,578) snap_b=576 clamps cleanly to 320");
+
+    const std::array<axd::engine::MultimodalEmbedSpan, 2> cascade_imgs = {{
+        {65, 256, nullptr, 128, 0},
+        {322, 256, nullptr, 128, 0},
+    }};
+    // Image 1 `[65,321)` straddles 320, so snapping past image 2 -> 320 must cascade again to 64!
+    const int sb2 = axd::engine::clamp_gemma4_boundary_outside_mm_spans(
+        axd::model::Family::Gemma4, /*pos=*/576, /*align_step=*/axd::engine::kKvPageTokens, cascade_imgs);
+    AXD_EXPECT(sb2 == 64, "P1-2: cascading Gemma 4 images [65,321)+[322,578) snap_b=576 cascades cleanly to 64");
+
+    // Walk full prefill chunks across `[0, 536)` with `phys_cap=512` and verify NEITHER image is ever split!
+    bool no_split = true;
+    size_t off = 0;
+    const size_t total_len = 536;
+    while (off < total_len) {
+      const size_t csz = axd::engine::plan_prefill_chunk_size(
+          axd::model::Family::Gemma4, off, total_len, static_cast<int>(off), /*pf_chunk_cap=*/512,
+          /*l2_adaptive=*/false, consec_imgs);
+      if (csz == 0) {
+        no_split = false;
+        break;
+      }
+      const int c_lo = static_cast<int>(off);
+      const int c_hi = static_cast<int>(off + csz);
+      for (const auto& sp : consec_imgs) {
+        const int sp_lo = sp.token_offset;
+        const int sp_hi = sp.token_offset + sp.num_tokens;
+        if (std::max(c_lo, sp_lo) < std::min(c_hi, sp_hi) && (c_lo > sp_lo || c_hi < sp_hi)) {
+          no_split = false;
+        }
+      }
+      off += csz;
+    }
+    AXD_EXPECT(no_split && off == total_len,
+               "P1-2: chunk walk over consecutive Gemma 4 images never splits any bidirectional image block");
+  }
+
+  // 11) PR #7 R2 P1-5: GGUF writer rejects existing directory target (single & multi-shard) without renaming/moving it
+  {
+    std::error_code ec;
+    const fs::path test_root = fs::temp_directory_path() /
+                               vx::platform::utf8_path("bxd_dir_reject_" + std::to_string(vx::platform::now_ns()));
+    const fs::path existing_dir = test_root / "out";
+    fs::create_directories(existing_dir, ec);
+    const fs::path sentinel = existing_dir / "keep_model.gguf";
+    {
+      std::ofstream sf(sentinel, std::ios::binary);
+      sf << "preserve-me";
+    }
+    vx::gguf::Value arch_val{};
+    arch_val.type = vx::gguf::ValueType::STRING;
+    arch_val.s = "llama";
+    std::vector<std::pair<std::string, vx::gguf::Value>> kvs = {{"general.architecture", arch_val}};
+    std::vector<uint8_t> tdata(1024, 0x55);
+    std::vector<vx::gguf::OutTensorSlice> tensors = {
+        {"blk.0.w", {256}, static_cast<uint32_t>(vx::GgmlType::F32), 1024, tdata.data(), {}},
+    };
+    bool threw_dir = false;
+    try {
+      (void)vx::gguf::write_gguf_file_or_shards(existing_dir, kvs, tensors, /*split_max_bytes=*/0);
+    } catch (const std::exception&) {
+      threw_dir = true;
+    }
+    bool bak_created = false;
+    for (const auto& entry : fs::directory_iterator(test_root, ec)) {
+      if (vx::platform::path_to_utf8(entry.path().filename()).find(".bxd_bak_") != std::string::npos) {
+        bak_created = true;
+      }
+    }
+    AXD_EXPECT(threw_dir && fs::is_directory(existing_dir) && fs::exists(sentinel) && !bak_created,
+               "P1-5: single-file GGUF rejects existing directory output without moving it to .bxd_bak_*");
+
+    // Multi-shard: shard 2 path is an existing directory while shard 1 is an existing regular file
+    const fs::path ms_base = test_root / "multi.gguf";
+    const fs::path ms_s1 = test_root / "multi-00001-of-00002.gguf";
+    const fs::path ms_s2_dir = test_root / "multi-00002-of-00002.gguf";
+    fs::create_directories(ms_s2_dir, ec);
+    {
+      std::ofstream s1f(ms_s1, std::ios::binary);
+      s1f << "orig-shard-1";
+    }
+    std::vector<vx::gguf::OutTensorSlice> ms_tensors = {
+        {"blk.0.w", {256}, static_cast<uint32_t>(vx::GgmlType::F32), 1024, tdata.data(), {}},
+        {"blk.1.w", {256}, static_cast<uint32_t>(vx::GgmlType::F32), 1024, tdata.data(), {}},
+    };
+    bool threw_ms_dir = false;
+    try {
+      (void)vx::gguf::write_gguf_file_or_shards(ms_base, kvs, ms_tensors, /*split_max_bytes=*/1200);
+    } catch (const std::exception&) {
+      threw_ms_dir = true;
+    }
+    std::string s1_after;
+    {
+      std::ifstream s1r(ms_s1, std::ios::binary);
+      s1r >> s1_after;
+    }
+    AXD_EXPECT(threw_ms_dir && fs::is_directory(ms_s2_dir) && s1_after == "orig-shard-1",
+               "P1-5: multi-shard GGUF rejects directory collision on later shard before touching shard 1");
+    fs::remove_all(test_root, ec);
+  }
+
+  std::printf(" [PASS] v0.3.1 Host Suite (Paged KV Radix CoW/Fork/LRU/SWA-SubSlice, Atomic Batch Commit, Split GGUF Rollback/DirGuard, Gemma4 Multi-Image Clamp, NVFP4+FWHT KV, SSRF Blocker, Gemma4 PLE+LoRA)\n");
+}
+
+#if defined(AXD_HAVE_CUDA)
+void test_v040_live_gpu_batching_tp2_pp2_and_server() {
+  int n_cuda_dev = 0;
+  if (cudaGetDeviceCount(&n_cuda_dev) != cudaSuccess || n_cuda_dev <= 0) {
+    std::printf(" [SKIP] v0.3.1 Live GPU & OpenAIServer tests skipped (no CUDA device)\n");
+    return;
+  }
+
+  namespace fs = std::filesystem;
+  const auto syn_ple = axd::ref::make_synthetic_gemma4_ple_fitq(
+      /*n_layer=*/6, /*n_embd=*/256, /*n_ff=*/512, /*n_vocab=*/64, /*ple_dim=*/128,
+      static_cast<uint32_t>(vx::GgmlType::FITQ_T4), /*swa_window=*/32, /*num_kv_shared_layers=*/2, /*use_gpu_encoder=*/false);
+
+  axd::plan::PlanOptions po;
+  po.max_context = 512;
+  po.spec_window_m = 16;
+  po.parallel_slots = 4;
+  po.set_kv_mode(vx::KvMode::F16);
+  const auto plan_f16 = axd::plan::build_split_plan(syn_ple.spec, axd::plan::make_preset_card("rtx3090-24g"), po);
+
+  // Probe whether this binary has a runnable cubin for Device 0:
+  {
+    axd::engine::EngineConfig probe_cfg;
+    probe_cfg.device = 0;
+    probe_cfg.max_context = 128;
+    axd::engine::HybridDenseEngine probe_eng(syn_ple, plan_f16, probe_cfg);
+    (void)cudaGetLastError();
+    const int32_t ptoks[2] = {1, 2};
+    (void)probe_eng.prefill(ptoks, nullptr);
+    const cudaError_t perr = cudaGetLastError();
+    if (perr == cudaErrorNoKernelImageForDevice || perr == cudaErrorInvalidDeviceFunction) {
+      cudaDeviceProp dprop{};
+      (void)cudaGetDeviceProperties(&dprop, 0);
+      std::printf(" [SKIP] v0.3.1 Live GPU kernel subtest skipped (Blackwell cubin on %s sm_%d%d)\n",
+                  dprop.name, dprop.major, dprop.minor);
+      return;
+    }
+    AXD_EXPECT(perr == cudaSuccess, "v0.3.1 Live GPU probe succeeded");
+  }
+
+  // 1) Live GPU 4-Bit `NVFP4 + FWHT-128` Paged KV Cache Parity vs GoldenCpuReference (>64 tokens across 2 pages!)
+  {
+    axd::plan::PlanOptions po_fp4 = po;
+    po_fp4.set_kv_mode(vx::KvMode::NvFp4Fwht);
+    const auto plan_fp4 = axd::plan::build_split_plan(syn_ple.spec, axd::plan::make_preset_card("rtx3090-24g"), po_fp4);
+
+    axd::engine::EngineConfig ecfg;
+    ecfg.device = 0;
+    ecfg.max_context = 256;
+    ecfg.exact_fp32_fitq = true;
+    ecfg.explicit_kv_mode = true;
+    ecfg.kv_mode = vx::KvMode::NvFp4Fwht;
+    ecfg.max_slots = 4;
+    ecfg.enable_paged_kv = true;
+    axd::engine::HybridDenseEngine eng_fp4(syn_ple, plan_fp4, ecfg);
+    AXD_EXPECT(eng_fp4.kv_mode() == vx::KvMode::NvFp4Fwht && eng_fp4.uses_paged_kv(),
+               "HybridDenseEngine activates NvFp4Fwht + Paged KV");
+
+    axd::ref::GoldenCpuReference ref_fp4(syn_ple, 256, vx::KvMode::NvFp4Fwht);
+    std::vector<int32_t> seq72(72);
+    for (int i = 0; i < 72; ++i) seq72[static_cast<size_t>(i)] = 2 + (i % 55);
+    std::vector<float> ref_lg(64), gpu_lg(64);
+    for (int32_t t : seq72) ref_fp4.forward_token(t, ref_lg.data());
+    (void)eng_fp4.prefill(seq72, gpu_lg.data());
+
+    for (int32_t dt : {11, 29, 43, 57}) {
+      ref_fp4.forward_token(dt, ref_lg.data());
+      (void)eng_fp4.decode_one(dt, gpu_lg.data());
+    }
+    double dot = 0.0, n1 = 0.0, n2 = 0.0;
+    for (int i = 0; i < 64; ++i) {
+      dot += static_cast<double>(ref_lg[i]) * gpu_lg[i];
+      n1 += static_cast<double>(ref_lg[i]) * ref_lg[i];
+      n2 += static_cast<double>(gpu_lg[i]) * gpu_lg[i];
+    }
+    const double cos_sim = dot / std::max(1e-12, std::sqrt(n1 * n2));
+    AXD_EXPECT(cos_sim > 0.998, "Live GPU NVFP4+FWHT-128 Paged KV (76 tokens, PLE+KV-shared) matches GoldenCpuReference (>0.998 cos)");
+  }
+
+  // 2) Live GPU Gemma 4 `PLE` + `kv_shared_from_layer` + Runtime `--lora` + `TP=2` ({0,0}) + `PP=2` ({0,0}) + `c=4` Continuous Batching!
+  {
+    const fs::path lora_path = fs::temp_directory_path() /
+                               vx::platform::utf8_path("bxd_gpu_lora_" + std::to_string(vx::platform::now_ns()) + ".gguf");
+    axd::model::write_synthetic_lora_gguf(lora_path, syn_ple.spec, /*rank=*/4, /*alpha=*/8.0f);
+    axd::model::BoundLoraSet lora_set;
+    axd::model::append_lora_gguf(lora_set, syn_ple.spec, lora_path, 0.8f);
+    std::error_code ec;
+    fs::remove(lora_path, ec);
+
+    axd::ref::GoldenCpuReference cpu_ref(syn_ple, 256, vx::KvMode::F16, &lora_set);
+
+    axd::engine::EngineConfig cfg_1g;
+    cfg_1g.device = 0;
+    cfg_1g.max_context = 512;
+    cfg_1g.exact_fp32_fitq = true;
+    cfg_1g.explicit_kv_mode = true;
+    cfg_1g.kv_mode = vx::KvMode::F16;
+    cfg_1g.max_slots = 4;
+    cfg_1g.enable_paged_kv = true;
+    cfg_1g.lora = &lora_set;
+
+    axd::engine::EngineConfig cfg_tp2 = cfg_1g;
+    cfg_tp2.devices = {0, 0};
+    cfg_tp2.pipeline_parallel = false;
+
+    axd::engine::EngineConfig cfg_pp2 = cfg_1g;
+    cfg_pp2.devices = {0, 0};
+    cfg_pp2.pipeline_parallel = true;
+
+    axd::engine::HybridDenseEngine eng_1g(syn_ple, plan_f16, cfg_1g);
+    axd::engine::HybridDenseEngine eng_tp2(syn_ple, plan_f16, cfg_tp2);
+    axd::engine::HybridDenseEngine eng_pp2(syn_ple, plan_f16, cfg_pp2);
+
+    AXD_EXPECT(eng_tp2.is_tp2() && eng_tp2.num_devices() == 2, "HybridDenseEngine activates TP=2 DualRankExecutor on {0,0}");
+    AXD_EXPECT(eng_pp2.is_pipeline_parallel() && eng_pp2.num_devices() == 2, "HybridDenseEngine activates PP=2 stage engine on {0,0}");
+
+    const std::vector<int32_t> p_toks = {3, 14, 15, 9, 26, 5, 35, 42};
+    std::vector<float> l_cpu(64), l_1g(64), l_tp2(64), l_pp2(64);
+    for (int32_t t : p_toks) cpu_ref.forward_token(t, l_cpu.data());
+    (void)eng_1g.prefill(p_toks, l_1g.data());
+    (void)eng_tp2.prefill(p_toks, l_tp2.data());
+    (void)eng_pp2.prefill(p_toks, l_pp2.data());
+
+    // Decode 2 tokens:
+    for (int32_t dt : {19, 31}) {
+      cpu_ref.forward_token(dt, l_cpu.data());
+      (void)eng_1g.decode_one(dt, l_1g.data());
+      (void)eng_tp2.decode_one(dt, l_tp2.data());
+      (void)eng_pp2.decode_one(dt, l_pp2.data());
+    }
+
+    float err_1g = 0.0f, err_tp2 = 0.0f, err_pp2 = 0.0f;
+    for (int i = 0; i < 64; ++i) {
+      err_1g = std::max(err_1g, std::fabs(l_cpu[i] - l_1g[i]));
+      err_tp2 = std::max(err_tp2, std::fabs(l_1g[i] - l_tp2[i]));
+      err_pp2 = std::max(err_pp2, std::fabs(l_1g[i] - l_pp2[i]));
+    }
+    AXD_EXPECT(err_1g < 1.5e-2f && err_tp2 < 1.5e-2f && err_pp2 < 1.5e-2f,
+               "Single-GPU, TP=2, and PP=2 all match GoldenCpuReference on Gemma 4 PLE + KV-Shared + LoRA!");
+
+    // Embeddings parity (`LastToken` & `Mean`) across 1G, TP=2, and PP=2:
+    const auto emb_1g = eng_1g.extract_embeddings(p_toks, axd::engine::EmbeddingPoolMode::Mean, true, 0);
+    const auto emb_tp2 = eng_tp2.extract_embeddings(p_toks, axd::engine::EmbeddingPoolMode::Mean, true, 0);
+    const auto emb_pp2 = eng_pp2.extract_embeddings(p_toks, axd::engine::EmbeddingPoolMode::Mean, true, 0);
+    float emb_diff = 0.0f;
+    double emb_norm_sq = 0.0;
+    for (size_t i = 0; i < emb_1g.size(); ++i) {
+      emb_norm_sq += static_cast<double>(emb_1g[i]) * emb_1g[i];
+      emb_diff = std::max(emb_diff, std::max(std::fabs(emb_1g[i] - emb_tp2[i]), std::fabs(emb_1g[i] - emb_pp2[i])));
+    }
+    AXD_EXPECT(emb_1g.size() == 256 && std::fabs(emb_norm_sq - 1.0) < 1e-4 && emb_diff < 2e-3f,
+               "extract_embeddings (Mean + L2 norm) matches across Single-GPU, TP=2, and PP=2");
+
+    // Continuous Batching `c = 4` (with 70-token shared Radix CoW system prefix + chunked prefill 32!) vs `c = 1` standalone:
+    std::vector<int32_t> shared_pfx(70);
+    for (int i = 0; i < 70; ++i) shared_pfx[static_cast<size_t>(i)] = 4 + (i % 40);
+
+    std::vector<std::vector<int32_t>> req_prompts(4);
+    std::vector<std::vector<int32_t>> ref_c1_out(4);
+    for (int r = 0; r < 4; ++r) {
+      req_prompts[static_cast<size_t>(r)] = shared_pfx;
+      for (int k = 0; k < 8; ++k) req_prompts[static_cast<size_t>(r)].push_back(10 + r * 7 + k);
+
+      eng_1g.reset_kv();
+      axd::spec::SpecConfig sc;
+      sc.window_size = 8;
+      sc.temperature = 0.0f;
+      sc.collect_logprobs = true;
+      sc.top_logprobs = 3;
+      const auto c1_res = axd::spec::generate_speculative(eng_1g, nullptr, req_prompts[static_cast<size_t>(r)], 14, -1, sc, nullptr);
+      ref_c1_out[static_cast<size_t>(r)] = c1_res.tokens;
+      AXD_EXPECT(c1_res.tokens.size() == 14 && c1_res.logprobs.size() == 14 &&
+                     std::isfinite(c1_res.logprobs[0].logprob) && c1_res.logprobs[0].logprob <= 1e-4f &&
+                     c1_res.logprobs[0].top.size() == 3,
+                 "c=1 generate_speculative collects exact GPU Top-20 + LogSumExp token logprobs");
+    }
+
+    auto verify_c4_batch_on_engine = [&](axd::engine::HybridDenseEngine& eng, const char* tag) {
+      eng.reset_kv();
+      std::vector<axd::spec::BatchRequestSpec> breqs;
+      for (int r = 0; r < 4; ++r) {
+        axd::spec::BatchRequestSpec br;
+        br.request_id = static_cast<uint64_t>(r + 1);
+        br.prompt = req_prompts[static_cast<size_t>(r)];
+        br.max_new_tokens = 14;
+        br.eos_id = -1;
+        br.cfg.window_size = 6;  // 4 slots * 6 nodes = 24 <= 32 batched 1-pass tree verify!
+        br.cfg.temperature = 0.0f;
+        br.cfg.collect_logprobs = true;
+        br.cfg.top_logprobs = 3;
+        breqs.push_back(std::move(br));
+      }
+      axd::spec::MultiSlotSchedulerConfig mcfg;
+      mcfg.max_parallel_slots = 4;
+      mcfg.prefill_chunk_tokens = 32;  // Forces interleaved chunked prefill across all 4 slots!
+      const auto bsum = axd::spec::run_batch_speculative(eng, nullptr, std::move(breqs), mcfg);
+      AXD_EXPECT(bsum.results.size() == 4 && bsum.total_reused_prefix_tokens >= 3 * 64,
+                 "c=4 MultiSlotSpecScheduler shares 64-tok Radix prefix page across sibling slots");
+      bool exact_tokens = true;
+      for (int r = 0; r < 4; ++r) {
+        if (bsum.results[static_cast<size_t>(r)].tokens != ref_c1_out[static_cast<size_t>(r)]) exact_tokens = false;
+      }
+      AXD_EXPECT(exact_tokens, tag);
+    };
+
+    verify_c4_batch_on_engine(eng_1g, "Single-GPU c=4 1-Pass Batched Speculative Decoding matches c=1 100% bit-identically");
+    verify_c4_batch_on_engine(eng_tp2, "TP=2 c=4 1-Pass Batched Speculative Decoding matches c=1 100% bit-identically");
+    verify_c4_batch_on_engine(eng_pp2, "PP=2 c=4 1-Pass Batched Speculative Decoding matches c=1 100% bit-identically");
+
+    // 2b) Wide Multi-Slot (`M_total = 48 > 32`) + Packed Ragged Multi-Slot Prefill + 100% GPU SpecInfer (`T = 0.7`) Parity!
+    {
+      AXD_EXPECT(eng_1g.max_batched_spec_rows() >= 64 && eng_1g.can_batched_prefill_slots() &&
+                     eng_1g.supports_gpu_specinfer(),
+                 "Single-GPU Paged engine exposes wide max_batched_spec_rows >= 64, batched prefill, and GPU SpecInfer");
+
+      const std::array<int, 4> pf_lens = {19, 27, 33, 41};
+      std::array<std::vector<int32_t>, 4> ragged_prompts;
+      std::array<axd::engine::TreeWindow, 4> wide_trees;
+      std::array<std::vector<float>, 4> ref_tree_logits;
+      std::array<std::vector<int32_t>, 4> ref_tree_argmax;
+
+      for (int b = 0; b < 4; ++b) {
+        ragged_prompts[static_cast<size_t>(b)].resize(static_cast<size_t>(pf_lens[static_cast<size_t>(b)]));
+        for (int i = 0; i < pf_lens[static_cast<size_t>(b)]; ++i) {
+          ragged_prompts[static_cast<size_t>(b)][static_cast<size_t>(i)] = 3 + ((b * 13 + i * 5) % 55);
+        }
+        // Build a 12-node multi-branch tree per slot -> `4 * 12 = 48 > 32` total rows!
+        auto& tw = wide_trees[static_cast<size_t>(b)];
+        tw.tokens = {
+            static_cast<int32_t>(5 + b),
+            static_cast<int32_t>(11 + b), static_cast<int32_t>(17 + b), static_cast<int32_t>(23 + b),
+            static_cast<int32_t>(29 + b), static_cast<int32_t>(31 + b), static_cast<int32_t>(37 + b),
+            static_cast<int32_t>(41 + b), static_cast<int32_t>(43 + b), static_cast<int32_t>(47 + b),
+            static_cast<int32_t>(13 + b), static_cast<int32_t>(19 + b),
+        };
+        tw.parent = {-1, 0, 1, 2, 3, 0, 5, 1, 7, 2, 0, 10};
+
+        eng_1g.reset_kv();
+        std::vector<float> single_pf_lg(64);
+        const int32_t single_pf_am = eng_1g.prefill_slot(0, ragged_prompts[static_cast<size_t>(b)], single_pf_lg.data());
+        (void)single_pf_am;
+        ref_tree_logits[static_cast<size_t>(b)].resize(12 * 64);
+        ref_tree_argmax[static_cast<size_t>(b)].resize(12);
+        eng_1g.evaluate_tree(tw,
+                             ref_tree_argmax[static_cast<size_t>(b)].data(),
+                             ref_tree_logits[static_cast<size_t>(b)].data());
+      }
+
+      // Now execute ALL 4 ragged prefills (`M_tot = 120`) in ONE `prefill_batched_slot_chunks` pass,
+      // followed by ALL 4 multi-branch trees (`M_total = 48 > 32`) in ONE `evaluate_batched_trees` pass!
+      eng_1g.reset_kv();
+      std::vector<axd::engine::BatchedPrefillSlotChunk> pf_chunks;
+      for (int b = 0; b < 4; ++b) {
+        pf_chunks.push_back(axd::engine::BatchedPrefillSlotChunk{
+            b, ragged_prompts[static_cast<size_t>(b)], {}, /*compute_last_logits=*/true, /*need_host_logits=*/false});
+      }
+      std::array<axd::engine::BatchedPrefillSlotResult, 4> pf_res{};
+      std::array<int, 5> pf_offs{};
+      eng_1g.prefill_batched_slot_chunks(pf_chunks, pf_res.data(), nullptr, false, false, pf_offs.data());
+      AXD_EXPECT(pf_offs[4] == 120, "prefill_batched_slot_chunks packs 19+27+33+41 = 120 ragged tokens");
+
+      std::vector<axd::engine::BatchedSlotTree> btrees;
+      for (int b = 0; b < 4; ++b) btrees.push_back(axd::engine::BatchedSlotTree{b, wide_trees[static_cast<size_t>(b)]});
+      std::vector<int32_t> batch_argmax(48, -1);
+      // Note: pass `logits_out = nullptr` so `d_logits` stays unscaled on GPU (`0` host logit transfer!) for GPU SpecInfer test!
+      eng_1g.evaluate_batched_trees(btrees, batch_argmax.data(), nullptr, nullptr, false);
+
+      bool wide_argmax_ok = true;
+      for (int b = 0; b < 4; ++b) {
+        for (int m = 0; m < 12; ++m) {
+          if (batch_argmax[static_cast<size_t>(b * 12 + m)] !=
+              ref_tree_argmax[static_cast<size_t>(b)][static_cast<size_t>(m)]) {
+            wide_argmax_ok = false;
+          }
+        }
+      }
+      AXD_EXPECT(wide_argmax_ok,
+                 "1-pass prefill_batched_slot_chunks (M=120) + wide evaluate_batched_trees (M=48 > 32) matches single-slot argmax 48/48");
+
+      // Test `verify_specinfer_trees_gpu` vs CPU `verify_specinfer_tree_sample` across 16 seeds x 4 slots = 64 tree samples
+      // (exercising T=0.7, top_k=12, top_p=0.85, min_p=0.04, stochastic primary + deterministic backups, AND sparse DFlash-2 q!):
+      constexpr int kSelK = 4;
+      std::vector<int32_t> sp_ids(16 * kSelK, 0);
+      std::vector<float> sp_probs(16 * kSelK, 0.0f);
+      for (int s = 0; s < 16; ++s) {
+        for (int k = 0; k < kSelK; ++k) {
+          sp_ids[static_cast<size_t>(s * kSelK + k)] = 5 + ((s * 7 + k * 5) % 50);
+          sp_probs[static_cast<size_t>(s * kSelK + k)] = 0.25f;
+        }
+      }
+      const std::array<int32_t, 12> stoch_steps = {-1, 0, 1, 2, 3, -1, -1, -1, -1, -1, -1, -1};
+      bool gpu_specinfer_exact = true;
+      for (uint64_t trial = 0; trial < 16 && gpu_specinfer_exact; ++trial) {
+        std::array<axd::engine::GpuSpecInferSlotReq, 4> greqs{};
+        std::array<std::mt19937_64, 4> cpu_rngs;
+        std::array<std::mt19937_64, 4> gpu_rngs;
+        for (int b = 0; b < 4; ++b) {
+          const uint64_t seed = 0xC0FFEE1234ULL + trial * 97ULL + static_cast<uint64_t>(b) * 13ULL;
+          cpu_rngs[static_cast<size_t>(b)].seed(seed);
+          gpu_rngs[static_cast<size_t>(b)].seed(seed);
+
+          auto& gr = greqs[static_cast<size_t>(b)];
+          gr.row_offset = b * 12;
+          gr.node_count = 12;
+          gr.max_accept_draft = 10;
+          gr.early_reject_leaf = -1;
+          gr.early_reject_step = -1;
+          gr.sel_top_k = (b % 2 == 0) ? kSelK : 0;
+          gr.sparse_draft_offset = (b % 2 == 0) ? (b * 4) : -1;
+          gr.temperature = 0.7f;
+          gr.top_k = (b == 1) ? 12 : 0;
+          gr.top_p = (b == 2) ? 0.85f : 1.0f;
+          gr.min_p = (b == 3) ? 0.04f : 0.0f;
+          gr.num_stop_ids = 1;
+          gr.stop_ids[0] = 0;
+          for (int m = 0; m < 12; ++m) {
+            gr.tokens[m] = wide_trees[static_cast<size_t>(b)].tokens[static_cast<size_t>(m)];
+            gr.parent[m] = wide_trees[static_cast<size_t>(b)].parent[static_cast<size_t>(m)];
+            gr.node_stoch_step[m] = stoch_steps[static_cast<size_t>(m)];
+          }
+          std::mt19937_64 probe = gpu_rngs[static_cast<size_t>(b)];
+          std::uniform_real_distribution<double> u01(0.0, 1.0);
+          for (int k = 0; k < 26; ++k) gr.u_draws[k] = u01(probe);
+        }
+
+        std::array<axd::engine::GpuSpecInferSlotOut, 4> gouts{};
+        AXD_EXPECT(eng_1g.verify_specinfer_trees_gpu(greqs, sp_ids, sp_probs, gouts.data()),
+                   "verify_specinfer_trees_gpu succeeds on 4 concurrent SpecInfer trees");
+
+        for (int b = 0; b < 4; ++b) {
+          std::uniform_real_distribution<double> u01(0.0, 1.0);
+          for (int k = 0; k < gouts[static_cast<size_t>(b)].u_consumed; ++k) {
+            (void)u01(gpu_rngs[static_cast<size_t>(b)]);
+          }
+          std::vector<int32_t> cpu_acc;
+          int32_t cpu_bonus = -1;
+          const bool use_sp = (b % 2 == 0);
+          axd::spec::verify_specinfer_tree_sample(
+              wide_trees[static_cast<size_t>(b)],
+              ref_tree_logits[static_cast<size_t>(b)].data(),
+              64,
+              0.7f,
+              stoch_steps.data(),
+              use_sp ? (sp_ids.data() + b * 4 * kSelK) : nullptr,
+              use_sp ? (sp_probs.data() + b * 4 * kSelK) : nullptr,
+              use_sp ? kSelK : 0,
+              nullptr,
+              -1, -1, 10,
+              [](int32_t t) { return t == 0; },
+              cpu_rngs[static_cast<size_t>(b)],
+              cpu_acc,
+              cpu_bonus,
+              (b == 2) ? 0.85f : 1.0f,
+              (b == 1) ? 12 : 0,
+              (b == 3) ? 0.04f : 0.0f);
+
+          const auto& go = gouts[static_cast<size_t>(b)];
+          std::vector<int32_t> gpu_acc(go.accepted_nodes, go.accepted_nodes + go.accepted_len);
+          const uint64_t g_next = gpu_rngs[static_cast<size_t>(b)]();
+          const uint64_t c_next = cpu_rngs[static_cast<size_t>(b)]();
+          if (gpu_acc != cpu_acc || go.bonus_tok != cpu_bonus || g_next != c_next) {
+            std::fprintf(stderr,
+                         "[DEBUG GPU SpecInfer mismatch] trial=%llu b=%d gpu_len=%zu cpu_len=%zu gpu_bonus=%d cpu_bonus=%d u_used=%d rng_eq=%d\n",
+                         static_cast<unsigned long long>(trial), b, gpu_acc.size(), cpu_acc.size(),
+                         go.bonus_tok, cpu_bonus, go.u_consumed, (g_next == c_next) ? 1 : 0);
+            gpu_specinfer_exact = false;
+          }
+        }
+      }
+      AXD_EXPECT(gpu_specinfer_exact,
+                 "GPU k_specinfer_verify_sample_gpu matches CPU verify_specinfer_tree_sample 64/64 (accepted_nodes, bonus_tok, & RNG state)");
+
+      // End-to-end `c = 4` `T = 0.7` GPU SpecInfer batch generation vs `c = 1` `T = 0.7` standalone parity:
+      std::vector<std::vector<int32_t>> ref_t07(4);
+      for (int r = 0; r < 4; ++r) {
+        eng_1g.reset_kv();
+        axd::spec::SpecConfig sc07;
+        sc07.window_size = 8;
+        sc07.temperature = 0.7f;
+        sc07.top_p = 0.9f;
+        sc07.top_k = 16;
+        sc07.min_p = 0.03f;
+        sc07.seed = 77700 + static_cast<uint64_t>(r);
+        ref_t07[static_cast<size_t>(r)] =
+            axd::spec::generate_speculative(eng_1g, nullptr, req_prompts[static_cast<size_t>(r)], 12, -1, sc07, nullptr).tokens;
+      }
+      eng_1g.reset_kv();
+      std::vector<axd::spec::BatchRequestSpec> breqs07;
+      for (int r = 0; r < 4; ++r) {
+        axd::spec::BatchRequestSpec br;
+        br.request_id = static_cast<uint64_t>(100 + r);
+        br.prompt = req_prompts[static_cast<size_t>(r)];
+        br.max_new_tokens = 12;
+        br.eos_id = -1;
+        br.cfg.window_size = 8;
+        br.cfg.temperature = 0.7f;
+        br.cfg.top_p = 0.9f;
+        br.cfg.top_k = 16;
+        br.cfg.min_p = 0.03f;
+        br.cfg.seed = 77700 + static_cast<uint64_t>(r);
+        breqs07.push_back(std::move(br));
+      }
+      axd::spec::MultiSlotSchedulerConfig mcfg07;
+      mcfg07.max_parallel_slots = 4;
+      mcfg07.prefill_chunk_tokens = 512;
+      const auto bsum07 = axd::spec::run_batch_speculative(eng_1g, nullptr, std::move(breqs07), mcfg07);
+      bool t07_batch_match = (bsum07.results.size() == 4);
+      for (int r = 0; r < 4 && t07_batch_match; ++r) {
+        if (bsum07.results[static_cast<size_t>(r)].tokens != ref_t07[static_cast<size_t>(r)]) t07_batch_match = false;
+      }
+      AXD_EXPECT(t07_batch_match,
+                 "c=4 T=0.7 Packed Prefill + Wide GPU SpecInfer matches c=1 T=0.7 100% bit-identically");
+
+      // Regression test 1: CUDA Graph capture & replay (3x evaluate_tree(M=12)) followed by verify_specinfer_trees_gpu!
+      {
+        eng_1g.reset_kv();
+        (void)eng_1g.prefill(req_prompts[0], nullptr);
+        std::array<int32_t, 12> argmax_cg{};
+        for (int rep = 0; rep < 3; ++rep) {
+          eng_1g.evaluate_tree(wide_trees[0], argmax_cg.data(), nullptr, nullptr, false);
+        }
+        axd::engine::GpuSpecInferSlotReq cg_req{};
+        cg_req.row_offset = 0;
+        cg_req.node_count = 12;
+        cg_req.max_accept_draft = 10;
+        cg_req.temperature = 0.7f;
+        cg_req.top_p = 1.0f;
+        for (int m = 0; m < 12; ++m) {
+          cg_req.tokens[m] = wide_trees[0].tokens[static_cast<size_t>(m)];
+          cg_req.parent[m] = wide_trees[0].parent[static_cast<size_t>(m)];
+          cg_req.node_stoch_step[m] = -1;
+        }
+        for (int k = 0; k < 26; ++k) cg_req.u_draws[k] = 0.37;
+        axd::engine::GpuSpecInferSlotOut cg_out{};
+        AXD_EXPECT(eng_1g.verify_specinfer_trees_gpu(
+                       std::span<const axd::engine::GpuSpecInferSlotReq>(&cg_req, 1), {}, {}, &cg_out),
+                   "verify_specinfer_trees_gpu succeeds after CUDA Graph replay (last_logits_rows regression guard)");
+      }
+
+      // Regression test 2: KvPagePool::count_unique_pages deduplicates Radix CoW pages across 16 slots
+      {
+        axd::engine::KvPagePool pool16(16, 128, 128, true, 4, 256, 256);
+        std::vector<int32_t> pfx(192);
+        for (int i = 0; i < 192; ++i) pfx[static_cast<size_t>(i)] = 10 + i;
+        AXD_EXPECT(pool16.ensure_capacity(0, 192), "pool16 ensure_capacity slot 0");
+        pool16.commit_tokens(0, pfx);
+        (void)pool16.allocate_or_update_swa_snapshot(0);
+        std::vector<int> all16;
+        for (int s = 0; s < 16; ++s) {
+          if (s > 0) {
+            const auto pm = pool16.match_and_bind_prefix(s, pfx, {}, 192);
+            AXD_EXPECT(pm.matched_tokens == 192, "pool16 slot matches shared 192-tok prefix");
+          }
+          all16.push_back(s);
+        }
+        AXD_EXPECT(pool16.count_unique_pages(all16) == 3,
+                   "KvPagePool::count_unique_pages deduplicates 16 shared CoW slots (3 unique pages vs 48 sum pages)");
+      }
+
+      // Regression test 2b: KvPagePool::pages_needed_for_capacity & atomic ensure_capacity on pool exhaustion
+      {
+        axd::engine::KvPagePool tiny_pool(/*max_slots=*/2, /*total_pages=*/3, /*max_pages_per_slot=*/4);
+        std::vector<int32_t> p90(90);
+        for (int i = 0; i < 90; ++i) p90[static_cast<size_t>(i)] = 100 + i;
+        AXD_EXPECT(tiny_pool.pages_needed_for_capacity(0, 90) == 2, "Slot 0 needs 2 pages for 90 tokens");
+        AXD_EXPECT(tiny_pool.ensure_capacity(0, 90), "Slot 0 allocates 2 pages (1 page remaining)");
+        tiny_pool.commit_tokens(0, p90);
+        // Fork slot 0 -> slot 1 uses the last free page for partial tail copy (0 free pages left!)
+        std::vector<axd::engine::KvPageCopyOp> fcops;
+        AXD_EXPECT(tiny_pool.fork_slot(0, 1, &fcops) && fcops.size() == 1, "fork_slot consumes the 3rd page");
+        AXD_EXPECT(tiny_pool.available_allocatable_pages() == 0, "Pool is now full (0 pages free)");
+        const std::vector<int32_t> pt0_before(tiny_pool.slot_page_table(0).begin(), tiny_pool.slot_page_table(0).end());
+        AXD_EXPECT(tiny_pool.pages_needed_for_capacity(0, 140) == 1, "Extending slot 0 from 90->140 needs 1 page");
+        std::vector<axd::engine::KvPageCopyOp> fail_ops;
+        AXD_EXPECT(!tiny_pool.ensure_capacity(0, 140, &fail_ops) && fail_ops.empty(),
+                   "ensure_capacity fails atomically when pool is exhausted");
+        const std::vector<int32_t> pt0_after(tiny_pool.slot_page_table(0).begin(), tiny_pool.slot_page_table(0).end());
+        AXD_EXPECT(pt0_before == pt0_after && tiny_pool.slot_seq_len(0) == 90,
+                   "Failed ensure_capacity leaves slot page table and seq_len 100% untouched");
+      }
+
+      // Regression test 3: Variable VRAM-Adaptive Concurrency Planner across Blackwell tiers
+      {
+        const auto m30b = axd::model::make_preset_spec(
+            "muse-glimmer-30b",
+            static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4),
+            static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4),
+            static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4));
+        axd::plan::PlanOptions po_rec;
+        po_rec.max_context = 32768;
+        po_rec.spec_window_m = 16;
+        po_rec.set_kv_mode(vx::KvMode::NvFp4Fwht);
+        po_rec.drafter_vram_bytes = 1800ull << 20;
+        const int rec_5090 = axd::plan::recommend_max_parallel_slots(
+            m30b, axd::plan::make_preset_card("rtx5090-32g"), po_rec, {}, 64);
+        const int rec_spark = axd::plan::recommend_max_parallel_slots(
+            m30b, axd::plan::make_preset_card("dgx-spark-128g"), po_rec, {}, 64);
+        const int rec_5060 = axd::plan::recommend_max_parallel_slots(
+            m30b, axd::plan::make_preset_card("rtx5060ti-16g"), po_rec, {}, 64);
+        AXD_EXPECT(rec_5090 >= 32 && rec_spark == 64 && rec_5060 < rec_5090,
+                   "recommend_max_parallel_slots scales cleanly across RTX 5060 Ti 16GB < RTX 5090 32GB <= DGX Spark 128GB");
+      }
+
+      // Regression test 4 (PR #7 P0 #1 + P1 #5 + P1 #9 + P1 #10):
+      //   - P0 #1: Tight shared KV pool (max_context=128, max_slots=2 -> 4 pages) cleanly queues 2 disjoint 110-tok prompts
+      //   - P1 #5: `n=2, max_tokens=1` and `n=3, max_tokens=1` fork child slots complete ALL callbacks (zero hang!)
+      //   - P1 #9: `T=1.5` stochastic `logprobs` computes exact full-vocab logprob (no rank-20 floor clamping)
+      //   - P1 #10: Single-slot non-paged scheduler preserves & reuses LCP prefix across sequential turns
+      {
+        axd::engine::EngineConfig tight_cfg;
+        tight_cfg.device = 0;
+        tight_cfg.max_context = 128;
+        tight_cfg.max_slots = 2;
+        tight_cfg.enable_paged_kv = true;
+        tight_cfg.kv_mode = vx::KvMode::F16;
+        axd::engine::HybridDenseEngine tight_eng(syn_ple, plan_f16, tight_cfg);
+
+        std::vector<int32_t> long_a(110), long_b(110);
+        for (int i = 0; i < 110; ++i) {
+          long_a[static_cast<size_t>(i)] = 10 + (i % 40);
+          long_b[static_cast<size_t>(i)] = 20 + ((i * 3) % 40);
+        }
+        std::vector<axd::spec::BatchRequestSpec> qreqs(2);
+        qreqs[0].request_id = 501;
+        qreqs[0].prompt = long_a;
+        qreqs[0].max_new_tokens = 4;
+        qreqs[0].cfg.window_size = 1;
+        qreqs[1].request_id = 502;
+        qreqs[1].prompt = long_b;
+        qreqs[1].max_new_tokens = 4;
+        qreqs[1].cfg.window_size = 1;
+        axd::spec::MultiSlotSchedulerConfig sc_tight;
+        sc_tight.max_parallel_slots = 2;
+        sc_tight.prefill_chunk_tokens = 64;
+        const auto tight_sum = axd::spec::run_batch_speculative(tight_eng, nullptr, std::move(qreqs), sc_tight);
+        AXD_EXPECT(tight_sum.results.size() == 2 &&
+                       !tight_sum.results[0].failed && !tight_sum.results[1].failed &&
+                       tight_sum.results[0].tokens.size() == 4 && tight_sum.results[1].tokens.size() == 4,
+                   "P0 #1: Tight shared KV pool queues overlapping prompts cleanly without crashing or dropping tokens");
+
+        // P1 #5: `n=2, max_tokens=1` and `n=3, max_tokens=1` fork callback completeness:
+        std::vector<axd::spec::BatchRequestSpec> nreqs(2);
+        nreqs[0].request_id = 601;
+        nreqs[0].prompt = {11, 12, 13, 14};
+        nreqs[0].max_new_tokens = 1;
+        nreqs[0].num_completions = 2;
+        nreqs[0].cfg.window_size = 1;
+        nreqs[1].request_id = 602;
+        nreqs[1].prompt = {15, 16, 17, 18};
+        nreqs[1].max_new_tokens = 1;
+        nreqs[1].num_completions = 3;
+        nreqs[1].cfg.window_size = 1;
+        axd::spec::MultiSlotSchedulerConfig sc_n;
+        sc_n.max_parallel_slots = 4;
+        const auto n_sum = axd::spec::run_batch_speculative(eng_1g, nullptr, std::move(nreqs), sc_n);
+        bool all_n_ok = (n_sum.results.size() == 5);
+        for (const auto& sr : n_sum.results) {
+          if (sr.failed || sr.tokens.size() != 1) all_n_ok = false;
+        }
+        AXD_EXPECT(all_n_ok, "P1 #5: n=2 and n=3 with max_tokens=1 deliver completion callbacks for every child slot");
+
+        // P1 #9: Stochastic T=1.5 logprobs exactness check:
+        std::vector<axd::spec::BatchRequestSpec> lpreqs(1);
+        lpreqs[0].request_id = 701;
+        lpreqs[0].prompt = {11, 12, 13, 14, 15};
+        lpreqs[0].max_new_tokens = 4;
+        lpreqs[0].cfg.window_size = 1;
+        lpreqs[0].cfg.temperature = 1.5f;
+        lpreqs[0].cfg.collect_logprobs = true;
+        lpreqs[0].cfg.top_logprobs = 5;
+        lpreqs[0].cfg.seed = 9991;
+        const auto lp_sum = axd::spec::run_batch_speculative(eng_1g, nullptr, std::move(lpreqs), sc_n);
+        AXD_EXPECT(lp_sum.results.size() == 1 && lp_sum.results[0].logprobs.size() == 4 &&
+                       std::isfinite(lp_sum.results[0].logprobs[0].logprob) &&
+                       lp_sum.results[0].logprobs[0].logprob <= 0.0f,
+                   "P1 #9: Stochastic T=1.5 logprobs uses full logits and produces valid finite logprobs");
+
+        // P1 #10: Single-slot non-paged scheduler LCP prefix reuse across sequential requests:
+        axd::engine::EngineConfig np_cfg;
+        np_cfg.device = 0;
+        np_cfg.max_context = 256;
+        np_cfg.max_slots = 1;
+        np_cfg.enable_paged_kv = false;
+        np_cfg.kv_mode = vx::KvMode::F16;
+        axd::engine::HybridDenseEngine np_eng(syn_ple, plan_f16, np_cfg);
+        axd::spec::MultiSlotSchedulerConfig sc_np;
+        sc_np.max_parallel_slots = 1;
+        axd::spec::MultiSlotSpecScheduler np_sched(np_eng, nullptr, sc_np);
+        std::vector<int32_t> pfx_turn1 = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33};
+        std::vector<int32_t> pfx_turn2 = pfx_turn1;
+        pfx_turn2.push_back(41);
+        pfx_turn2.push_back(42);
+        axd::spec::SpecResult r_t1{}, r_t2{};
+        {
+          axd::spec::BatchRequestSpec br1;
+          br1.request_id = 801;
+          br1.prompt = pfx_turn1;
+          br1.max_new_tokens = 3;
+          br1.cfg.window_size = 1;
+          br1.cfg.preserve_kv_on_exit = true;
+          br1.on_completion_done = [&](int, axd::spec::SpecResult&& r) { r_t1 = std::move(r); };
+          np_sched.enqueue_request(std::move(br1));
+          while (np_sched.has_active_work()) (void)np_sched.step_tick();
+        }
+        {
+          axd::spec::BatchRequestSpec br2;
+          br2.request_id = 802;
+          br2.prompt = pfx_turn2;
+          br2.max_new_tokens = 3;
+          br2.cfg.window_size = 1;
+          br2.cfg.preserve_kv_on_exit = true;
+          br2.on_completion_done = [&](int, axd::spec::SpecResult&& r) { r_t2 = std::move(r); };
+          np_sched.enqueue_request(std::move(br2));
+          while (np_sched.has_active_work()) (void)np_sched.step_tick();
+        }
+        AXD_EXPECT(!r_t1.failed && !r_t2.failed && r_t2.reused_prefix_tokens == 24 && r_t2.prefilled_tokens == 2,
+                   "P1 #10: Single-slot non-paged scheduler preserves and reuses exact 24-token LCP prefix");
+
+        // PR #7 R2 P1-1: Long multi-tick prefill KV reservation vs concurrent decode growth (never kills BOTH slots!)
+        {
+          axd::engine::EngineConfig res_cfg;
+          res_cfg.device = 0;
+          res_cfg.max_context = 5120;  // 80 + 2 = 82 physical pages
+          res_cfg.max_slots = 2;
+          res_cfg.enable_paged_kv = true;
+          res_cfg.kv_mode = vx::KvMode::F16;
+          axd::engine::HybridDenseEngine res_eng(syn_ple, plan_f16, res_cfg);
+
+          axd::spec::MultiSlotSchedulerConfig sc_res;
+          sc_res.max_parallel_slots = 2;
+          sc_res.prefill_chunk_tokens = 64;  // 4,928-tok prompt takes 77 ticks while slot A decodes >64 tokens!
+          axd::spec::MultiSlotSpecScheduler res_sched(res_eng, nullptr, sc_res);
+
+          std::vector<int32_t> p_a(128), p_b(4928);
+          for (int i = 0; i < 128; ++i) p_a[static_cast<size_t>(i)] = 5 + (i % 25);
+          for (int i = 0; i < 4928; ++i) p_b[static_cast<size_t>(i)] = 35 + ((i * 7) % 25);
+
+          axd::spec::SpecResult res_a{}, res_b{};
+          bool done_a = false, done_b = false;
+          bool observed_concurrent_pf_and_dec = false;
+          {
+            axd::spec::BatchRequestSpec req_a;
+            req_a.request_id = 901;
+            req_a.prompt = p_a;
+            req_a.max_new_tokens = 96;
+            req_a.eos_id = -1;
+            req_a.cfg.window_size = 1;
+            req_a.on_completion_done = [&](int, axd::spec::SpecResult&& r) {
+              res_a = std::move(r);
+              done_a = true;
+            };
+            res_sched.enqueue_request(std::move(req_a));
+            // Let request A finish prefill and enter Decoding (occupying 2 of 82 pages, leaving 80 free).
+            for (int t = 0; t < 10 && res_eng.slot_seq_len(0) < 128; ++t) {
+              (void)res_sched.step_tick();
+            }
+          }
+          {
+            axd::spec::BatchRequestSpec req_b;
+            req_b.request_id = 902;
+            req_b.prompt = p_b;
+            req_b.max_new_tokens = 4;
+            req_b.eos_id = -1;
+            req_b.cfg.window_size = 1;
+            req_b.on_completion_done = [&](int, axd::spec::SpecResult&& r) {
+              res_b = std::move(r);
+              done_b = true;
+            };
+            res_sched.enqueue_request(std::move(req_b));
+          }
+          while (res_sched.has_active_work()) {
+            (void)res_sched.step_tick();
+            const auto snaps = res_sched.slots_snapshot();
+            bool has_pf = false, has_dec = false;
+            for (const auto& sn : snaps) {
+              if (sn.phase == axd::spec::SlotRunPhase::Prefilling) has_pf = true;
+              if (sn.phase == axd::spec::SlotRunPhase::Decoding) has_dec = true;
+            }
+            if (has_pf && has_dec) observed_concurrent_pf_and_dec = true;
+          }
+          AXD_EXPECT(done_a && done_b && observed_concurrent_pf_and_dec &&
+                         !res_b.failed && res_b.tokens.size() == 4 &&
+                         (!res_a.failed || res_a.kv_exhausted),
+                     "P1-1: Real concurrent prefill+decode preserves reserved KV pages and isolates decode victim without failing prefilling peer");
+        }
+
+        // PR #7 R3 P1: Gemma 4 consecutive images `[10,266)` + `[268,524)` Radix cache reuse MUST NOT start mid-image!
+        {
+          axd::engine::EngineConfig g4mm_cfg;
+          g4mm_cfg.device = 0;
+          g4mm_cfg.max_context = 1024;
+          g4mm_cfg.max_slots = 2;
+          g4mm_cfg.enable_paged_kv = true;
+          g4mm_cfg.kv_mode = vx::KvMode::F16;
+          axd::engine::HybridDenseEngine g4mm_eng(syn_ple, plan_f16, g4mm_cfg);
+
+          axd::spec::MultiSlotSchedulerConfig sc_g4;
+          sc_g4.max_parallel_slots = 2;
+          sc_g4.prefill_chunk_tokens = 512;
+          axd::spec::MultiSlotSpecScheduler g4_sched(g4mm_eng, nullptr, sc_g4);
+
+          const int embd = syn_ple.spec.n_embd;
+          std::vector<float> img1_emb(static_cast<size_t>(256 * embd), 0.05f);
+          std::vector<float> img2_emb(static_cast<size_t>(256 * embd), -0.05f);
+
+          std::vector<int32_t> p1(576, 12);
+          std::vector<uint64_t> h1(576, 0ull);
+          for (int i = 0; i < 576; ++i) p1[static_cast<size_t>(i)] = 10 + (i % 40);
+          for (int i = 10; i < 266; ++i) h1[static_cast<size_t>(i)] = 0xAA11223344556677ull;
+          for (int i = 268; i < 524; ++i) h1[static_cast<size_t>(i)] = 0xBB8899AABBCCDDEEull;
+
+          axd::spec::SpecResult r_mm1{}, r_mm2{}, r_peer{};
+          {
+            axd::spec::BatchRequestSpec b1;
+            b1.request_id = 951;
+            b1.prompt = p1;
+            b1.max_new_tokens = 2;
+            b1.eos_id = -1;
+            b1.cfg.window_size = 1;
+            b1.cfg.mm_spans = {
+                {10, 256, img1_emb.data(), embd, img1_emb.size()},
+                {268, 256, img2_emb.data(), embd, img2_emb.size()},
+            };
+            b1.cfg.pos_mm_hashes = h1;
+            b1.on_completion_done = [&](int, axd::spec::SpecResult&& r) { r_mm1 = std::move(r); };
+            g4_sched.enqueue_request(std::move(b1));
+            while (g4_sched.has_active_work()) (void)g4_sched.step_tick();
+          }
+          // Turn 2: 536-tok prompt with identical `[0..524)` images + different trailing text `[524..536)`,
+          // running concurrently with an unrelated peer request!
+          std::vector<int32_t> p2(p1.begin(), p1.begin() + 536);
+          for (int i = 524; i < 536; ++i) p2[static_cast<size_t>(i)] = 55;
+          std::vector<uint64_t> h2(h1.begin(), h1.begin() + 536);
+          {
+            axd::spec::BatchRequestSpec b2;
+            b2.request_id = 952;
+            b2.prompt = p2;
+            b2.max_new_tokens = 2;
+            b2.eos_id = -1;
+            b2.cfg.window_size = 1;
+            b2.cfg.mm_spans = {
+                {10, 256, img1_emb.data(), embd, img1_emb.size()},
+                {268, 256, img2_emb.data(), embd, img2_emb.size()},
+            };
+            b2.cfg.pos_mm_hashes = h2;
+            b2.on_completion_done = [&](int, axd::spec::SpecResult&& r) { r_mm2 = std::move(r); };
+            g4_sched.enqueue_request(std::move(b2));
+
+            axd::spec::BatchRequestSpec bp;
+            bp.request_id = 953;
+            bp.prompt = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+            bp.max_new_tokens = 2;
+            bp.eos_id = -1;
+            bp.cfg.window_size = 1;
+            bp.on_completion_done = [&](int, axd::spec::SpecResult&& r) { r_peer = std::move(r); };
+            g4_sched.enqueue_request(std::move(bp));
+
+            while (g4_sched.has_active_work()) (void)g4_sched.step_tick();
+          }
+          AXD_EXPECT(!r_mm1.failed && !r_mm2.failed && !r_peer.failed &&
+                         r_mm2.reused_prefix_tokens == 0 &&
+                         r_mm2.tokens.size() == 2 && r_peer.tokens.size() == 2,
+                     "R3 P1: Gemma 4 consecutive-image Radix reuse clamps actual matched_tokens outside images and never fails concurrent peer");
+        }
+      }
+    }
+
+    std::printf(" [PASS] v0.3.1 Live GPU NVFP4+FWHT KV, Gemma4 PLE+LoRA, TP=2, PP=2, Wide M=48 Batching, Packed Prefill & GPU SpecInfer Parity\n");
+
+    // 3) Live Loopback TCP `OpenAIServer` End-to-End Verification:
+    //    Keep-Alive socket reuse, /tokenize, /detokenize, /slots, /metrics, /v1/embeddings (float+base64),
+    //    n=2 + logprobs + stop_token_ids, tools + response_format coexistence, /v1/completions token arrays,
+    //    and concurrent c=4 + immediate client disconnect cancellation!
+    {
+      axd::tok::VocabConfig vc;
+      vc.model = "llama";
+      vc.tokens = {
+          "<|endoftext|>", "<|im_start|>", "<|im_end|>", "<tool_call>", "</tool_call>",
+          "{", "}", "[", "]", "\"", ":", ",", "\xE2\x96\x81", "\n",
+          "name", "arguments", "city", "Seoul", "ans", "ok",
+          "get_weather", "Hello", "World", "A", "B", "C", "0", "1", "2", "3",
+          "true", "false", "null", "a", "b", "c", "d", "e", "f", "g",
+          "h", "i", "j", "k", "l", "m", "n", "o", "p", "q",
+          "r", "s", "t", "u", "v", "w", "x", "y", "z", "_",
+          "-", ".", "?", "!"
+      };
+      vc.types.assign(vc.tokens.size(), 1);
+      for (int i = 0; i < 5; ++i) vc.types[static_cast<size_t>(i)] = 3;
+      vc.scores.assign(vc.tokens.size(), -1.0f);
+      vc.bos_id = -1;
+      vc.eos_id = 0;
+      vc.add_bos = false;
+      vc.add_space_prefix = false;
+      axd::tok::Tokenizer srv_tok(vc);
+
+#if defined(_WIN32)
+      WSADATA wsa{};
+      (void)::WSAStartup(MAKEWORD(2, 2), &wsa);
+      using TstSock = SOCKET;
+      constexpr TstSock kBadSock = INVALID_SOCKET;
+      auto close_s = [](TstSock s) { if (s != INVALID_SOCKET) ::closesocket(s); };
+#else
+      using TstSock = int;
+      constexpr TstSock kBadSock = -1;
+      auto close_s = [](TstSock s) { if (s >= 0) ::close(s); };
+#endif
+
+      // Find an ephemeral port on 127.0.0.1:
+      uint16_t free_port = 18941;
+      {
+        TstSock ps = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (ps != kBadSock) {
+          sockaddr_in sa{};
+          sa.sin_family = AF_INET;
+          sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+          sa.sin_port = 0;
+          if (::bind(ps, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) == 0) {
+#if defined(_WIN32)
+            int slen = sizeof(sa);
+#else
+            socklen_t slen = sizeof(sa);
+#endif
+            if (::getsockname(ps, reinterpret_cast<sockaddr*>(&sa), &slen) == 0) {
+              free_port = ntohs(sa.sin_port);
+            }
+          }
+          close_s(ps);
+        }
+      }
+
+      eng_1g.reset_kv();
+      axd::server::ServerConfig scfg;
+      scfg.host = "127.0.0.1";
+      scfg.port = free_port;
+      scfg.model_id = "test-bxd-v040";
+      scfg.default_spec_window = 6;
+      scfg.max_context = 512;
+      scfg.max_parallel_slots = 4;
+      scfg.prefill_chunk_tokens = 32;
+
+      axd::server::OpenAIServer srv(eng_1g, nullptr, nullptr, srv_tok, scfg, nullptr);
+      std::thread srv_th([&]() { srv.serve_forever(); });
+
+      auto connect_loopback = [&]() -> TstSock {
+        for (int attempt = 0; attempt < 50; ++attempt) {
+          TstSock s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+          if (s == kBadSock) return kBadSock;
+          sockaddr_in sa{};
+          sa.sin_family = AF_INET;
+          sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+          sa.sin_port = htons(free_port);
+          if (::connect(s, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) == 0) return s;
+          close_s(s);
+          std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return kBadSock;
+      };
+
+      auto http_roundtrip_on_sock = [&](TstSock s,
+                                        const std::string& method,
+                                        const std::string& path,
+                                        const std::string& body,
+                                        std::string& rx_carry,
+                                        std::string* out_headers = nullptr) -> std::pair<int, std::string> {
+        std::string req = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n";
+        if (!body.empty()) {
+          req += "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
+        }
+        req += "\r\n" + body;
+        size_t off = 0;
+        while (off < req.size()) {
+#if defined(_WIN32)
+          const int n = ::send(s, req.data() + off, static_cast<int>(req.size() - off), 0);
+#else
+          const ssize_t n = ::send(s, req.data() + off, req.size() - off, 0);
+#endif
+          if (n <= 0) return {-1, ""};
+          off += static_cast<size_t>(n);
+        }
+
+        std::string raw = std::move(rx_carry);
+        rx_carry.clear();
+        char buf[4096];
+        size_t hend = raw.find("\r\n\r\n");
+        while (hend == std::string::npos) {
+#if defined(_WIN32)
+          const int n = ::recv(s, buf, sizeof(buf), 0);
+#else
+          const ssize_t n = ::recv(s, buf, sizeof(buf), 0);
+#endif
+          if (n <= 0) return {-1, ""};
+          raw.append(buf, static_cast<size_t>(n));
+          hend = raw.find("\r\n\r\n");
+        }
+        const std::string hdrs = raw.substr(0, hend);
+        if (out_headers) *out_headers = hdrs;
+        int code = 0;
+        if (const size_t sp = hdrs.find(' '); sp != std::string::npos) {
+          code = std::atoi(hdrs.c_str() + sp + 1);
+        }
+        size_t cl = 0;
+        const std::string low_h = [&]() {
+          std::string t = hdrs;
+          for (char& c : t) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+          return t;
+        }();
+        if (const size_t clp = low_h.find("content-length:"); clp != std::string::npos) {
+          cl = static_cast<size_t>(std::strtoull(low_h.c_str() + clp + 15, nullptr, 10));
+        }
+        std::string rem = raw.substr(hend + 4);
+        while (rem.size() < cl) {
+#if defined(_WIN32)
+          const int n = ::recv(s, buf, sizeof(buf), 0);
+#else
+          const ssize_t n = ::recv(s, buf, sizeof(buf), 0);
+#endif
+          if (n <= 0) break;
+          rem.append(buf, static_cast<size_t>(n));
+        }
+        if (rem.size() > cl) rx_carry = rem.substr(cl);
+        return {code, rem.substr(0, cl)};
+      };
+
+      // (a) Persistent HTTP/1.1 Keep-Alive: 4 requests over ONE single TCP socket!
+      TstSock ka_sock = connect_loopback();
+      AXD_EXPECT(ka_sock != kBadSock, "Connected to live loopback OpenAIServer");
+      if (ka_sock != kBadSock) {
+        std::string carry, hdrs;
+        const auto [c_health, b_health] = http_roundtrip_on_sock(ka_sock, "GET", "/health", "", carry, &hdrs);
+        AXD_EXPECT(c_health == 200 && hdrs.find("keep-alive") != std::string::npos,
+                   "GET /health returns 200 OK with Connection: keep-alive");
+        const auto h_dom = axd::server::JsonValue::parse(b_health);
+        AXD_EXPECT(h_dom.find("max_slots")->as_int64() == 4 && h_dom.find("paged_kv")->as_bool() == true,
+                   "/health reports max_slots=4 and paged_kv=true");
+
+        // /tokenize + /detokenize on the SAME Keep-Alive socket!
+        const auto [c_tok, b_tok] = http_roundtrip_on_sock(
+            ka_sock, "POST", "/tokenize", R"({"content":"abc def"})", carry);
+        AXD_EXPECT(c_tok == 200, "POST /tokenize succeeds on reused Keep-Alive socket");
+        const auto tok_dom = axd::server::JsonValue::parse(b_tok);
+        const auto* tok_arr = tok_dom.find("tokens");
+        AXD_EXPECT(tok_arr && tok_arr->is_array() && tok_arr->arr.size() == 7, "/tokenize encodes 'abc def'");
+
+        const auto [c_detok, b_detok] = http_roundtrip_on_sock(
+            ka_sock, "POST", "/detokenize", "{\"tokens\":" + tok_arr->dump() + "}", carry);
+        AXD_EXPECT(c_detok == 200 && axd::server::JsonValue::parse(b_detok).find("content")->as_string() == "abc def",
+                   "POST /detokenize roundtrips tokens on 3rd Keep-Alive request");
+
+        // /v1/embeddings (float + base64) on the SAME Keep-Alive socket (4th & 5th requests)!
+        const auto [c_emb_f, b_emb_f] = http_roundtrip_on_sock(
+            ka_sock, "POST", "/v1/embeddings", R"({"input":["Hello","World"],"encoding_format":"float","pooling":"mean"})", carry);
+        const auto [c_emb_b, b_emb_b] = http_roundtrip_on_sock(
+            ka_sock, "POST", "/v1/embeddings", R"({"input":"Hello","encoding_format":"base64","pooling":"mean"})", carry);
+        AXD_EXPECT(c_emb_f == 200 && c_emb_b == 200, "POST /v1/embeddings (float & base64) returns 200 OK");
+        const auto ef_dom = axd::server::JsonValue::parse(b_emb_f);
+        const auto eb_dom = axd::server::JsonValue::parse(b_emb_b);
+        const auto& fvec = ef_dom.find("data")->arr[0].find("embedding")->arr;
+        const auto raw_b64 = axd::vision::base64_decode(eb_dom.find("data")->arr[0].find("embedding")->as_string());
+        AXD_EXPECT(fvec.size() == 256 && raw_b64.size() == 256 * sizeof(float),
+                   "/v1/embeddings float[256] and base64 byte length match");
+        float b64_f0 = 0.0f;
+        std::memcpy(&b64_f0, raw_b64.data(), sizeof(float));
+        AXD_EXPECT(std::fabs(static_cast<float>(fvec[0].as_double()) - b64_f0) < 1e-4f,
+                   "/v1/embeddings base64 payload matches float embedding");
+
+        // /v1/chat/completions with n=2, logprobs=true, top_logprobs=2, stop_token_ids, AND tools + response_format coexistence!
+        const char* chat_coexist_req = R"JSON({
+          "messages": [{"role": "user", "content": "Hello"}],
+          "max_tokens": 6,
+          "temperature": 0.0,
+          "n": 2,
+          "logprobs": true,
+          "top_logprobs": 2,
+          "stop_token_ids": [62],
+          "tools": [{
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+                "additionalProperties": false
+              }
+            }
+          }],
+          "tool_choice": "auto",
+          "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+              "name": "ans_schema",
+              "schema": {
+                "type": "object",
+                "properties": {"ans": {"type": "string"}},
+                "required": ["ans"],
+                "additionalProperties": false
+              }
+            }
+          }
+        })JSON";
+        const auto [c_chat, b_chat] = http_roundtrip_on_sock(
+            ka_sock, "POST", "/v1/chat/completions", chat_coexist_req, carry);
+        AXD_EXPECT(c_chat == 200, "POST /v1/chat/completions supports tools + response_format coexistence + n=2 + logprobs");
+        if (c_chat == 200) {
+          const auto cdom = axd::server::JsonValue::parse(b_chat);
+          const auto* chs = cdom.find("choices");
+          AXD_EXPECT(chs && chs->is_array() && chs->arr.size() == 2 &&
+                         chs->arr[0].find("logprobs") && chs->arr[0].find("logprobs")->is_object() &&
+                         !chs->arr[0].find("logprobs")->find("content")->arr.empty(),
+                     "Chat response contains n=2 choices with populated OpenAI logprobs.content");
+        }
+
+        // /v1/completions with batched token-ID arrays + n=2 + numeric logprobs=2!
+        const auto [c_cmpl, b_cmpl] = http_roundtrip_on_sock(
+            ka_sock, "POST", "/v1/completions",
+            R"({"prompt":[[21,12,22],[23,24,25]],"max_tokens":4,"n":2,"logprobs":2,"temperature":0.0})", carry);
+        AXD_EXPECT(c_cmpl == 200 && axd::server::JsonValue::parse(b_cmpl).find("choices")->arr.size() == 4,
+                   "POST /v1/completions handles batched token-ID arrays x n=2 -> 4 choices with logprobs");
+
+        // P1 #5 HTTP E2E: `/v1/completions` with `n=2, max_tokens=1` and `n=3, max_tokens=1` (zero hang!)
+        const auto [c_n2, b_n2] = http_roundtrip_on_sock(
+            ka_sock, "POST", "/v1/completions",
+            R"({"prompt":"hi","n":2,"max_tokens":1,"temperature":0.0})", carry);
+        const auto [c_n3, b_n3] = http_roundtrip_on_sock(
+            ka_sock, "POST", "/v1/completions",
+            R"({"prompt":"hi","n":3,"max_tokens":1,"temperature":0.0})", carry);
+        AXD_EXPECT(c_n2 == 200 && axd::server::JsonValue::parse(b_n2).find("choices")->arr.size() == 2 &&
+                       c_n3 == 200 && axd::server::JsonValue::parse(b_n3).find("choices")->arr.size() == 3,
+                   "P1 #5: POST /v1/completions n=2 and n=3 with max_tokens=1 complete cleanly with all choices");
+
+        // Concurrent c=4 requests + mid-stream client disconnect cancellation:
+        std::atomic<int> ok_workers{0};
+        std::vector<std::thread> workers;
+        for (int w = 0; w < 3; ++w) {
+          workers.emplace_back([&, w]() {
+            TstSock ws = connect_loopback();
+            if (ws == kBadSock) return;
+            std::string wc;
+            const std::string body =
+                "{\"messages\":[{\"role\":\"user\",\"content\":\"Hello World " + std::to_string(w) +
+                "\"}],\"max_tokens\":10,\"temperature\":0.0}";
+            const auto [code, resp] = http_roundtrip_on_sock(ws, "POST", "/v1/chat/completions", body, wc);
+            if (code == 200 && !resp.empty()) ok_workers.fetch_add(1);
+            close_s(ws);
+          });
+        }
+        // 4th client opens an SSE stream with max_tokens=400 and disconnects immediately after the initial chunk!
+        std::thread cancel_worker([&]() {
+          TstSock cs = connect_loopback();
+          if (cs == kBadSock) return;
+          const std::string sbody =
+              R"({"messages":[{"role":"user","content":"Hello A B C"}],"max_tokens":400,"stream":true,"temperature":0.0})";
+          const std::string sreq =
+              "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+              "Connection: close\r\nContent-Length: " + std::to_string(sbody.size()) + "\r\n\r\n" + sbody;
+#if defined(_WIN32)
+          (void)::send(cs, sreq.data(), static_cast<int>(sreq.size()), 0);
+          char rbuf[512];
+          (void)::recv(cs, rbuf, sizeof(rbuf), 0);
+#else
+          (void)::send(cs, sreq.data(), sreq.size(), 0);
+          char rbuf[512];
+          (void)::recv(cs, rbuf, sizeof(rbuf), 0);
+#endif
+          // Abruptly close socket mid-generation!
+          close_s(cs);
+        });
+
+        cancel_worker.join();
+        for (auto& th : workers) th.join();
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+
+        const auto [c_slots, b_slots] = http_roundtrip_on_sock(ka_sock, "GET", "/slots", "", carry);
+        const auto [c_met, b_met] = http_roundtrip_on_sock(ka_sock, "GET", "/metrics", "", carry);
+        AXD_EXPECT(ok_workers.load() == 3 && c_slots == 200 && c_met == 200 &&
+                       b_met.find("bxd_scheduler_max_slots 4") != std::string::npos &&
+                       b_met.find("bxd_requests_cancelled_total ") != std::string::npos &&
+                       b_met.find("bxd_requests_cancelled_total 0\n") == std::string::npos,
+                   "Concurrent c=4 requests complete cleanly while disconnected SSE client is cancelled immediately & counted in /metrics");
+
+        // PR #7 R2 P1-3: Rapid back-to-back streaming SSE completions on BOTH endpoints (CompletionDoneLatch safety)
+        int sse_ok_cnt = 0;
+        for (int it = 0; it < 12; ++it) {
+          const bool is_chat = ((it & 1) == 0);
+          const std::string ep = is_chat ? "/v1/chat/completions" : "/v1/completions";
+          const std::string payload =
+              is_chat
+                  ? R"({"model":"synthetic","messages":[{"role":"user","content":"hi"}],"max_tokens":3,"temperature":0.0,"stream":true})"
+                  : R"({"model":"synthetic","prompt":"hi","max_tokens":3,"temperature":0.0,"stream":true})";
+          TstSock ss = connect_loopback();
+          if (ss == kBadSock) continue;
+          const std::string sreq = "POST " + ep + " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: " +
+                                   std::to_string(payload.size()) + "\r\nConnection: close\r\n\r\n" + payload;
+#ifdef _WIN32
+          (void)::send(ss, sreq.data(), static_cast<int>(sreq.size()), 0);
+#else
+          (void)::send(ss, sreq.data(), sreq.size(), 0);
+#endif
+          std::string resp;
+          char rbuf[1024];
+          while (true) {
+#ifdef _WIN32
+            const int n = ::recv(ss, rbuf, static_cast<int>(sizeof(rbuf)), 0);
+#else
+            const ssize_t n = ::recv(ss, rbuf, sizeof(rbuf), 0);
+#endif
+            if (n <= 0) break;
+            resp.append(rbuf, static_cast<size_t>(n));
+          }
+          close_s(ss);
+          if (resp.find("200 OK") != std::string::npos && resp.find("data: [DONE]") != std::string::npos) {
+            ++sse_ok_cnt;
+          }
+        }
+        AXD_EXPECT(sse_ok_cnt == 12,
+                   "P1-3: 12 rapid back-to-back streaming SSE completions on /v1/chat/completions and /v1/completions finish cleanly");
+
+        close_s(ka_sock);
+      }
+
+      srv.request_stop();
+      srv_th.join();
+      std::printf(" [PASS] v0.3.1 Live OpenAIServer (Keep-Alive, /tokenize, /detokenize, /slots, /metrics, /v1/embeddings, n=2+logprobs, tools+schema, c=4 + Disconnect Cancel)\n");
+    }
+  }
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -3582,9 +5289,11 @@ int main() {
     test_v030_community_ergonomics_and_defaults();
     test_v030_dgx_spark_unified_and_dflash_m32();
     test_v030_pr5_p1_regressions();
+    test_v040_host_paged_kv_nvfp4_ple_lora_split_and_ssrf();
 #if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();
+    test_v040_live_gpu_batching_tp2_pp2_and_server();
 #endif
   } catch (const std::exception& e) {
     std::fprintf(stderr, "[EXCEPTION] %s\n", e.what());

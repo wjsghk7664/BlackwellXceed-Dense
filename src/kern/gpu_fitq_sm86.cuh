@@ -3605,7 +3605,9 @@ inline void launch_dense_linear_segs_cuda(cudaStream_t stream, uint32_t type,
     for (int s = 0; s < out_segs.nseg; ++s) {
       const int seg_start = (s == 0) ? 0 : out_segs.end_row[s - 1];
       const int seg_rows = out_segs.end_row[s] - seg_start;
-      if (out_segs.y[s] && seg_rows > 0 && ((seg_rows & 7) != 0 || (out_segs.ldy[s] & 7) != 0)) {
+      // cuBLAS `gemm_f16_tn_f32` (`CUBLAS_COMPUTE_32F`) natively handles arbitrary `seg_rows >= 1` for `M >= 16`!
+      // Only keep the `k_f16_tc_sm120` low-M fast path for `M <= 32` unaligned `seg_rows`.
+      if (M < 16 && out_segs.y[s] && seg_rows > 0 && ((seg_rows & 7) != 0 || (out_segs.ldy[s] & 7) != 0)) {
         segs_ok = false;
         break;
       }

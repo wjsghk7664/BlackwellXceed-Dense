@@ -957,14 +957,19 @@ __device__ __forceinline__ void store_w4a4_epilogue(
 
 // ---- Kernel Family 1 (Compact 36 KiB Static SMEM, 2 CTAs/SM): 128x128 (1-Term) & 64x128 (2-Term) ----
 // Selected automatically by `HwAdaptiveW4A4Policy` for small M/N or low-wave shapes to maximize SM saturation!
+// When `SPLIT_K == true`, splits `K` across `gridDim.y` CTAs and deterministically reduces in L2-resident
+// coalesced `[tile, split, reg, tid]` scratch (`0` extra SMEM, `0` per-call memset, CUDA-Graph safe!).
 // Preconditions: `is_sp == true`, `(K & 127) == 0`, `(N & 7) == 0`, `M >= 1`.
-template <typename OutSegT, bool TWO_TERM>
+template <typename OutSegT, bool TWO_TERM, bool SPLIT_K = false>
 __global__ void __launch_bounds__(256, 2) k_nvfp4_w4a4_gemm_sm120(
     const uint8_t* __restrict__ weight_sp, int N, int K,
     const uint8_t* __restrict__ a1_codes, const uint32_t* __restrict__ a1_scales,
     const uint8_t* __restrict__ a2_codes, const uint32_t* __restrict__ a2_scales,
     const float* __restrict__ a_scale2, int M, int a_scale_stride, int group_m,
-    OutSegT out_segs, bool accumulate) {
+    OutSegT out_segs, bool accumulate,
+    int split_k = 1,
+    float* __restrict__ d_split_partial = nullptr,
+    unsigned int* __restrict__ d_split_cnt = nullptr) {
 #if VX_ARCH_HAS_MMA_SM120_FP4
   using Sm = Nvfp4W4A4Smem<TWO_TERM>;
   static constexpr int kBM = Sm::kBM;
@@ -1073,18 +1078,24 @@ __global__ void __launch_bounds__(256, 2) k_nvfp4_w4a4_gemm_sm120(
 
   float acc[kMmaM][kMmaN][4] = {};
 
-  if (nkt > 0) issue_stage(0, 0);
+  const int split_id = SPLIT_K ? static_cast<int>(blockIdx.y) : 0;
+  const int eff_sk = SPLIT_K ? max(1, split_k) : 1;
+  const int k_begin = SPLIT_K ? ((nkt * split_id) / eff_sk) : 0;
+  const int k_end = SPLIT_K ? ((nkt * (split_id + 1)) / eff_sk) : nkt;
 
-  for (int kt = 0; kt < nkt; ++kt) {
-    if (kt + 1 < nkt) {
-      issue_stage((kt + 1) & 1, kt + 1);
+  if (k_begin < k_end) issue_stage(0, k_begin);
+
+  for (int kt = k_begin; kt < k_end; ++kt) {
+    const int local_kt = kt - k_begin;
+    if (kt + 1 < k_end) {
+      issue_stage((local_kt + 1) & 1, kt + 1);
       vx::gpu::cp_async_wait<1>();
     } else {
       vx::gpu::cp_async_wait<0>();
     }
     __syncthreads();
 
-    const int st = kt & 1;
+    const int st = local_kt & 1;
 #pragma unroll
     for (int k64 = 0; k64 < 2; ++k64) {
       if constexpr (!TWO_TERM) {
@@ -1184,12 +1195,60 @@ __global__ void __launch_bounds__(256, 2) k_nvfp4_w4a4_gemm_sm120(
   }
   vx::gpu::cp_async_wait<0>();
 
+  if constexpr (SPLIT_K) {
+    constexpr int kRegsPerThread = kMmaM * kMmaN * 4;
+    constexpr int kTileElems = 256 * kRegsPerThread;  // Exact kBM * kBN
+    const size_t tile_base = static_cast<size_t>(cta_id) * static_cast<size_t>(eff_sk) * kTileElems;
+    float* my_dst = d_split_partial + tile_base + static_cast<size_t>(split_id) * kTileElems;
+    int ridx = 0;
+#pragma unroll
+    for (int mm = 0; mm < kMmaM; ++mm) {
+#pragma unroll
+      for (int mn = 0; mn < kMmaN; ++mn) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          my_dst[ridx * 256 + tid] = acc[mm][mn][j];
+          ++ridx;
+        }
+      }
+    }
+    __syncthreads();
+    __threadfence();
+    __shared__ int s_is_last;
+    if (tid == 0) {
+      const unsigned int prev = atomicAdd(d_split_cnt + cta_id, 1u);
+      const int last = (static_cast<int>(prev) + 1 == eff_sk) ? 1 : 0;
+      if (last) d_split_cnt[cta_id] = 0u;
+      s_is_last = last;
+    }
+    __syncthreads();
+    if (!s_is_last) return;
+
+    ridx = 0;
+#pragma unroll
+    for (int mm = 0; mm < kMmaM; ++mm) {
+#pragma unroll
+      for (int mn = 0; mn < kMmaN; ++mn) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          float sum = 0.0f;
+          for (int s = 0; s < eff_sk; ++s) {
+            sum += d_split_partial[tile_base + static_cast<size_t>(s) * kTileElems + ridx * 256 + tid];
+          }
+          acc[mm][mn][j] = sum;
+          ++ridx;
+        }
+      }
+    }
+  }
+
   store_w4a4_epilogue<OutSegT, kMmaM, kMmaN>(
       acc, a_scale2, M, N, token_begin, row_begin, warp_m, warp_n, kWM, kWN, lane, out_segs, accumulate);
 #else
   (void)weight_sp; (void)N; (void)K;
   (void)a1_codes; (void)a1_scales; (void)a2_codes; (void)a2_scales;
   (void)a_scale2; (void)M; (void)a_scale_stride; (void)group_m; (void)out_segs; (void)accumulate;
+  (void)split_k; (void)d_split_partial; (void)d_split_cnt;
 #endif
 }
 
@@ -1804,6 +1863,101 @@ inline bool launch_postnorm_res_rmsnorm_f16_sm120(
   return true;
 }
 
+// Per-(device, stream) deterministic Split-K reduction scratch for low-CTA W4A4 shapes (`M = 33..256, N = 4096..9216`).
+// Stream-keyed so Target (`compute_stream`) and overlapped DFlash (`drafter_stream`) NEVER contend on `d_cnt` / `d_partial`!
+struct W4A4SplitKScratch {
+  float* d_partial = nullptr;
+  unsigned int* d_cnt = nullptr;
+  int max_tile_splits = 0;  // Capacity in 128x128 FP32 tiles (2x capacity for 64x128 2-Term tiles!)
+  int max_tiles = 0;
+};
+
+inline bool bxd_w4a4_splitk_enabled() {
+  static int cached = -1;
+  if (cached < 0) {
+    const char* s = std::getenv("BXD_W4A4_SPLITK");
+    cached = (!s || std::atoi(s) != 0) ? 1 : 0;
+  }
+  return cached != 0;
+}
+
+inline W4A4SplitKScratch get_w4a4_splitk_scratch(int dev, cudaStream_t stream) {
+  struct Slot {
+    bool used = false;
+    cudaStream_t st = nullptr;
+    W4A4SplitKScratch sc{};
+  };
+  static Slot table[16][4] = {};
+  const int d = (dev >= 0 && dev < 16) ? dev : 0;
+  for (int i = 0; i < 4; ++i) {
+    if (table[d][i].used && table[d][i].st == stream) return table[d][i].sc;
+  }
+  int free_idx = -1;
+  for (int i = 0; i < 4; ++i) {
+    if (!table[d][i].used) { free_idx = i; break; }
+  }
+  if (free_idx < 0) return W4A4SplitKScratch{};
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  if (cudaStreamGetCaptureInfo(stream, &cap, nullptr) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
+    return W4A4SplitKScratch{};
+  }
+  size_t free_b = 0, total_b = 0;
+  if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return W4A4SplitKScratch{};
+  }
+  // Up to 1536 128x128 tiles (96 MiB) when >=4 GiB free (unlocks wave-exact Split-K on wide GateUp/Down for 5090/Spark),
+  // scaling down gracefully to 512 / 256 / 128 tiles on 12-16 GiB cards!
+  int cap_128 = 0;
+  if (free_b > (4096ull << 20)) cap_128 = 1536;
+  else if (free_b > (2048ull << 20)) cap_128 = 512;
+  else if (free_b > (512ull << 20)) cap_128 = 256;
+  else if (free_b > (256ull << 20)) cap_128 = 128;
+  if (cap_128 <= 0) return W4A4SplitKScratch{};
+
+  W4A4SplitKScratch sc{};
+  const size_t part_b = static_cast<size_t>(cap_128) * 128ull * 128ull * sizeof(float);
+  constexpr int kMaxCntTiles = 1024;
+  if (cudaMalloc(&sc.d_partial, part_b) != cudaSuccess ||
+      cudaMalloc(&sc.d_cnt, static_cast<size_t>(kMaxCntTiles) * sizeof(unsigned int)) != cudaSuccess) {
+    (void)cudaGetLastError();
+    if (sc.d_partial) (void)cudaFree(sc.d_partial);
+    if (sc.d_cnt) (void)cudaFree(sc.d_cnt);
+    return W4A4SplitKScratch{};
+  }
+  (void)cudaMemset(sc.d_cnt, 0, static_cast<size_t>(kMaxCntTiles) * sizeof(unsigned int));
+  sc.max_tile_splits = cap_128;
+  sc.max_tiles = kMaxCntTiles;
+  table[d][free_idx].used = true;
+  table[d][free_idx].st = stream;
+  table[d][free_idx].sc = sc;
+  return sc;
+}
+
+// Wave-exact Split-K factor selector: minimizes exact SM wave-quantized time
+// `ceil(base_ctas * S / target_ctas) / S + reduction_overhead(S)` so Split-K never spawns a
+// half-empty tail wave (e.g. avoids `ceil(340/120)=3 -> 360 CTAs = 2 waves` in favor of `S=2 -> 240 CTAs = 1 wave`,
+// while unlocking multi-wave tail evening such as `base=224 -> S=3 -> 672/680 = 98.8% SM utilization`!).
+inline int select_wave_exact_splitk(int base_ctas, int target_ctas, int max_s, int nkt, bool is_two_term) {
+  if (base_ctas <= 0 || target_ctas <= 0 || base_ctas >= target_ctas || max_s < 2 || nkt < 4) return 1;
+  const int lim_s = std::min({max_s, 8, nkt / 2});
+  if (lim_s < 2) return 1;
+  const double base_waves = 1.0;
+  double best_cost = base_waves;
+  int best_s = 1;
+  const double red_pen = is_two_term ? 0.035 : 0.055;
+  for (int s = 2; s <= lim_s; ++s) {
+    const int tot_ctas = base_ctas * s;
+    const double waves = static_cast<double>((tot_ctas + target_ctas - 1) / target_ctas);
+    const double cost = (waves / static_cast<double>(s)) + red_pen * (1.0 + 0.06 * static_cast<double>(s - 2));
+    if (cost < best_cost * 0.92) {
+      best_cost = cost;
+      best_s = s;
+    }
+  }
+  return best_s;
+}
+
 template <typename OutSegT>
 inline bool launch_nvfp4_w4a4_gemm_sm120(
     cudaStream_t stream,
@@ -1825,15 +1979,15 @@ inline bool launch_nvfp4_w4a4_gemm_sm120(
   // One-time empirical per-SKU micro-autotuner (~2-4 ms once on Layer 0):
   // Directly times Compact 2-CTA/SM (`128x128` / `64x128` S=2) vs Large 1-CTA/SM (`128x256` / `128x128` S=3 512t)
   // on the user's actual Blackwell GPU (5060 / 5060 Ti / 5070 / 5080 / 5090 / PRO 6000) and caches the winner!
-  static int8_t autotune_cache[8][2][2][2][2] = {};  // [dev&7][two_term][big_m][wide_n][deep_k]: 0=untuned, 1=large, 2=compact
+  static int8_t autotune_cache[8][2][3][2][2] = {};  // [dev&7][two_term][m_bucket][wide_n][deep_k]: 0=untuned, 1=large, 2=compact
   int cur_dev = 0;
   (void)cudaGetDevice(&cur_dev);
   const int dev_slot = cur_dev & 7;
-  const int big_m = (M >= 1024) ? 1 : 0;
+  const int m_bucket = (M >= 768) ? 2 : ((M >= 256) ? 1 : 0);
   const int wide_n = (N >= 16384) ? 1 : 0;
   const int deep_k = (K >= 12288) ? 1 : 0;
   const int t_slot = two_term ? 1 : 0;
-  int8_t& cached_choice = autotune_cache[dev_slot][t_slot][big_m][wide_n][deep_k];
+  int8_t& cached_choice = autotune_cache[dev_slot][t_slot][m_bucket][wide_n][deep_k];
 
   auto stream_not_capturing = [&](cudaStream_t st) -> bool {
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
@@ -1878,7 +2032,27 @@ inline bool launch_nvfp4_w4a4_gemm_sm120(
     auto run_2t_compact = [&]() {
       const int tok_tiles = (M + Nvfp4W4A4Smem<true>::kBM - 1) / Nvfp4W4A4Smem<true>::kBM;
       const int row_tiles = (N + Nvfp4W4A4Smem<true>::kBN - 1) / Nvfp4W4A4Smem<true>::kBN;
-      k_nvfp4_w4a4_gemm_sm120<OutSegT, true><<<static_cast<unsigned>(tok_tiles * row_tiles), 256, 0, stream>>>(
+      const int base_ctas = tok_tiles * row_tiles;
+      const int nkt = K >> 7;
+      const HwAdaptiveW4A4Caps hw = query_hw_adaptive_w4a4_caps();
+      const int target_ctas = std::max(1, hw.sms * 2);
+      if (bxd_w4a4_splitk_enabled() && base_ctas > 0 && base_ctas < target_ctas && nkt >= 4) {
+        const W4A4SplitKScratch sc = get_w4a4_splitk_scratch(cur_dev, stream);
+        // 2-Term tiles are 64x128 = half the floats of 128x128, so scratch holds `sc.max_tile_splits * 2` tiles!
+        const int max_sk_slots = sc.max_tile_splits * 2;
+        if (sc.d_partial && sc.d_cnt && base_ctas <= sc.max_tiles && max_sk_slots >= base_ctas * 2) {
+          const int S = select_wave_exact_splitk(base_ctas, target_ctas, max_sk_slots / base_ctas, nkt, true);
+          if (S >= 2) {
+            const dim3 grid(static_cast<unsigned>(base_ctas), static_cast<unsigned>(S));
+            k_nvfp4_w4a4_gemm_sm120<OutSegT, true, true><<<grid, 256, 0, stream>>>(
+                d_weight_sp, N, K, bufs.a1_codes, bufs.a1_scales, bufs.a2_codes, bufs.a2_scales,
+                bufs.a_scale2, M, bufs.a_scale_stride, plan.gm_compact, out_segs, accumulate,
+                S, sc.d_partial, sc.d_cnt);
+            return;
+          }
+        }
+      }
+      k_nvfp4_w4a4_gemm_sm120<OutSegT, true, false><<<static_cast<unsigned>(base_ctas), 256, 0, stream>>>(
           d_weight_sp, N, K, bufs.a1_codes, bufs.a1_scales, bufs.a2_codes, bufs.a2_scales,
           bufs.a_scale2, M, bufs.a_scale_stride, plan.gm_compact, out_segs, accumulate);
     };
@@ -1955,7 +2129,25 @@ inline bool launch_nvfp4_w4a4_gemm_sm120(
     auto run_1t_compact = [&]() {
       const int tok_tiles = (M + Nvfp4W4A4Smem<false>::kBM - 1) / Nvfp4W4A4Smem<false>::kBM;
       const int row_tiles = (N + Nvfp4W4A4Smem<false>::kBN - 1) / Nvfp4W4A4Smem<false>::kBN;
-      k_nvfp4_w4a4_gemm_sm120<OutSegT, false><<<static_cast<unsigned>(tok_tiles * row_tiles), 256, 0, stream>>>(
+      const int base_ctas = tok_tiles * row_tiles;
+      const int nkt = K >> 7;
+      const HwAdaptiveW4A4Caps hw = query_hw_adaptive_w4a4_caps();
+      const int target_ctas = std::max(1, hw.sms * 2);
+      if (bxd_w4a4_splitk_enabled() && base_ctas > 0 && base_ctas < target_ctas && nkt >= 4) {
+        const W4A4SplitKScratch sc = get_w4a4_splitk_scratch(cur_dev, stream);
+        if (sc.d_partial && sc.d_cnt && base_ctas <= sc.max_tiles && sc.max_tile_splits >= base_ctas * 2) {
+          const int S = select_wave_exact_splitk(base_ctas, target_ctas, sc.max_tile_splits / base_ctas, nkt, false);
+          if (S >= 2) {
+            const dim3 grid(static_cast<unsigned>(base_ctas), static_cast<unsigned>(S));
+            k_nvfp4_w4a4_gemm_sm120<OutSegT, false, true><<<grid, 256, 0, stream>>>(
+                d_weight_sp, N, K, bufs.a1_codes, bufs.a1_scales, nullptr, nullptr,
+                bufs.a_scale2, M, bufs.a_scale_stride, plan.gm_compact, out_segs, accumulate,
+                S, sc.d_partial, sc.d_cnt);
+            return;
+          }
+        }
+      }
+      k_nvfp4_w4a4_gemm_sm120<OutSegT, false, false><<<static_cast<unsigned>(base_ctas), 256, 0, stream>>>(
           d_weight_sp, N, K, bufs.a1_codes, bufs.a1_scales, nullptr, nullptr,
           bufs.a_scale2, M, bufs.a_scale_stride, plan.gm_compact, out_segs, accumulate);
     };

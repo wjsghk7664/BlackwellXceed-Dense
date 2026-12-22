@@ -5,11 +5,11 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/tag/v0.3.0"><img src="https://img.shields.io/badge/release-v0.3.0-2563EB.svg" alt="Release v0.3.0" /></a>
+  <a href="https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/tag/v0.3.1"><img src="https://img.shields.io/badge/release-v0.3.1-2563EB.svg" alt="Release v0.3.1" /></a>
   <a href="#빠른-시작"><img src="https://img.shields.io/badge/CUDA-Blackwell%20sm__120a%20%7C%20sm__121a-0D9488.svg" alt="CUDA Blackwell sm_120a / sm_121a" /></a>
   <a href="#huggingface-사전-양자화-및-변환-모델"><img src="https://img.shields.io/badge/Formats-NVFP4%20%7C%20VTQ%20%7C%2028%20GGUF-F59E0B.svg" alt="Quant Formats" /></a>
   <a href="#멀티모달-비전-gemma-4-27l--muse-50l"><img src="https://img.shields.io/badge/Vision-Gemma%204%2027L%20%7C%20Muse%2050L-7C3AED.svg" alt="Vision" /></a>
-  <a href="#gemma-4-31b-dense-실측-벤치마크-v030"><img src="https://img.shields.io/badge/DFlash-1,034.5%20%7C%20776.3%20tok%2Fs%20무손실-059669.svg" alt="DFlash 무손실" /></a>
+  <a href="#다중-요청-연속-배칭-실측-벤치마크-v031--muse-glimmer-15-30b"><img src="https://img.shields.io/badge/Multi--Req%20DFlash--2-10,104.4%20tok%2Fs%20무손실-059669.svg" alt="Multi-Req DFlash-2 무손실" /></a>
 </p>
 
 **BlackwellXceed-Dense (`bxd`)**는 **NVIDIA Blackwell** (`sm_120a` & `sm_121a`) GPU 전용 네이티브 C++20/CUDA 추론 엔진입니다.
@@ -18,26 +18,26 @@
   - 소비자용 **12 GB / 16 GB Windows WDDM** (`RTX 5070`, `RTX 5060 Ti`, `RTX 5080`) 및 플래그십 **32 GB+** (`RTX 5090`, `RTX PRO 6000`).
   - **NVIDIA DGX Spark** (`GB10`, `sm_121a` ARM64 `128 GB` 통합 메모리).
 - **풀스택 Blackwell 가속**:
-  - `NVFP4`, `VTQ`, `MXFP4`, `MXFP8`, 무손실 `DFlash`/`DFlash-2` 투기 디코딩, 네이티브 비전·툴콜링.
-  - **`Google Gemma 4 31B Dense`** (`v0.3.0`) 및 **`Meta Muse-Glimmer-1.5-30B`** 풀스택 지원.
+  - **`v0.3.1` 연속 배칭 + Paged Radix CoW `NVFP4+FWHT` KV (최대 `c=128`)**, `NVFP4`, `VTQ`, `MXFP4`, `MXFP8`, 무손실 `DFlash`/`DFlash-2` 투기 디코딩, 네이티브 비전·툴콜링.
+  - **`Meta Muse-Glimmer-1.5-30B`** (RTX 5090 무손실 **`10,104.4 tok/s`** · DGX Spark **`2,483.8 tok/s`**) 및 **`Google Gemma 4 31B Dense`** 풀스택 지원.
 - **범용 Dense GGUF 모델**: `Gemma 2/3/4`, `Llama 3/3.1/3.2/3.3/4`, `Qwen 2/2.5/3`, `Mistral`/`Ministral`/`Devstral`/`Codestral`, `Phi-3/4`, `DeepSeek-R1-Distill`, `EXAONE`.
 - **포맷 & 무의존성 이식성**:
   - **28종 표준 GGML 양자화 포맷** (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`, `IQ4_XS`, `BF16` 등).
   - 외부 드라이버 API/TMA 의존성 없이 **Windows MSVC**, **Linux x86_64**, **Linux ARM64 (`aarch64`)**에서 실행합니다.
 
-**빠른 이동:** [빠른 시작](#빠른-시작) · [모델 준비](#huggingface-사전-양자화-및-변환-모델) · [핵심 아키텍처](#핵심-아키텍처) · [Gemma 4 31B 벤치마크 (`v0.3.0`)](#gemma-4-31b-dense-실측-벤치마크-v030) · [Muse-Glimmer · DGX Spark 벤치마크](#muse-glimmer-15-30b-vram-배치-및-실측-벤치마크) · [멀티모달 비전](#멀티모달-비전-gemma-4-27l--muse-50l)
+**빠른 이동:** [빠른 시작](#빠른-시작) · [모델 준비](#huggingface-사전-양자화-및-변환-모델) · [핵심 아키텍처](#핵심-아키텍처) · [다중 요청 벤치마크 (`v0.3.1`)](#다중-요청-연속-배칭-실측-벤치마크-v031--muse-glimmer-15-30b) · [Gemma 4 31B 벤치마크 (`v0.3.0`)](#gemma-4-31b-dense-실측-벤치마크-v030) · [Muse-Glimmer · DGX Spark 벤치마크](#muse-glimmer-15-30b-vram-배치-및-실측-벤치마크) · [멀티모달 비전](#멀티모달-비전-gemma-4-27l--muse-50l)
 
 ---
 
 ## 빠른 시작
 
-### 1. 사전 빌드 바이너리 (`v0.3.0`) 또는 소스 빌드
+### 1. 사전 빌드 바이너리 (`v0.3.1`) 또는 소스 빌드
 
 #### Linux (`x86_64`, RTX 50xx / PRO 6000 `sm_120a`, CUDA 12.8+, GCC 13)
 
 ```bash
 # 방법 A: Blackwell sm_120a 사전 빌드 바이너리
-curl -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.3.0/bxd-linux-x86_64-sm120a \
+curl -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.3.1/bxd-linux-x86_64-sm120a \
   -o bxd
 chmod +x bxd
 export BXD=./bxd
@@ -57,7 +57,7 @@ export BXD=./build-cuda/bxd
 
 ```bash
 # 방법 A: Blackwell sm_121a ARM64 사전 빌드 바이너리
-curl -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.3.0/bxd-linux-aarch64-sm121a \
+curl -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.3.1/bxd-linux-aarch64-sm121a \
   -o bxd
 chmod +x bxd
 export BXD=./bxd
@@ -67,20 +67,19 @@ cmake -S . -B build-spark -DCMAKE_BUILD_TYPE=Release -DBXD_CUDA=ON -DBXD_WERROR=
 cmake --build build-spark -j
 export BXD=./build-spark/bxd
 
-# Gemma 4 31B NVFP4 (2A 단계에서 ./out/으로 변환) 또는 표준 Dense GGUF 실행
-# (Llama 3.3 70B / Qwen3-32B Q4_K_M / Phi-4 등)
+# 다중 요청 연속 배칭 OpenAI 서버 (동시성 자동 최적화 + Paged Radix CoW NVFP4+FWHT KV)
 "$BXD" serve \
-  --model ./out/gemma4-31b-nvfp4.gguf \
-  --drafter ./out/gemma4-31b-dflash-nvfp4.gguf \
-  --mmproj ./out/gemma4-vision-f16.gguf \
-  --ctx 65536 --port 8080
+  --model ./out/muse_glimmer_1_5_30b_blackwell_nvfp4.gguf \
+  --drafter ./out/muse_glimmer_1_5_30b_dflash2_nvfp4.gguf \
+  --mmproj ./out/muse_glimmer_1_5_vision_qat_mxfp8_nvfp4.gguf \
+  --parallel auto --kv-nvfp4 --ctx 65536 --port 8080
 ```
 
 #### Windows (`x64`, RTX 50xx `sm_120a`, MSVC + CUDA 12.8+, PowerShell)
 
 ```powershell
 # 방법 A: Windows x64 Blackwell sm_120a 사전 빌드 바이너리
-curl.exe -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.3.0/bxd-win64-sm120a.exe `
+curl.exe -fL https://github.com/wjsghk7664/BlackwellXceed-Dense/releases/download/v0.3.1/bxd-win64-sm120a.exe `
   -o bxd.exe
 
 # 방법 B: 소스 빌드
@@ -175,12 +174,20 @@ BXD_W4A4_MODE=2 "$BXD" run \
   --mmproj ./gemma4_win16g/gemma4-vision-f16.gguf \
   --ctx 16384 --host 0.0.0.0 --port 8080
 
-# 3B. 32 GB GPU / DGX Spark OpenAI HTTP/SSE 서버 + 내장 웹 UI (순수 NVFP4 -> ./out/)
+# 3B. 32 GB GPU / DGX Spark 다중 요청 연속 배칭 OpenAI 서버 + 내장 웹 UI
+#     (동시성 자동 최적화 + Paged Radix CoW NVFP4+FWHT KV)
 "$BXD" serve \
-  --model ./out/gemma4-31b-nvfp4.gguf \
-  --drafter ./out/gemma4-31b-dflash-nvfp4.gguf \
-  --mmproj ./out/gemma4-vision-f16.gguf \
-  --ctx 32768 --host 0.0.0.0 --port 8080
+  --model ./out/muse_glimmer_1_5_30b_blackwell_nvfp4.gguf \
+  --drafter ./out/muse_glimmer_1_5_30b_dflash2_nvfp4.gguf \
+  --mmproj ./out/muse_glimmer_1_5_vision_qat_mxfp8_nvfp4.gguf \
+  --parallel auto --kv-nvfp4 --ctx 65536 --host 0.0.0.0 --port 8080
+
+# 4. 고동시성 Batched DFlash-2 벤치마크 (기본 안전 상한 c=64 | --unlock-concurrency로 최대 c=128)
+BXD_W4A4_MODE=2 "$BXD" run \
+  --model ./out/muse_glimmer_1_5_30b_blackwell_nvfp4.gguf \
+  --drafter ./out/muse_glimmer_1_5_30b_dflash2_nvfp4.gguf \
+  --parallel 128 --unlock-concurrency --kv-nvfp4 --ctx 65536 --temp 0.0 --no-relax \
+  --prompt "파이썬으로 이진 탐색을 구현해 주세요."
 ```
 
 ---
@@ -225,7 +232,24 @@ BXD_W4A4_MODE=2 "$BXD" run \
 
 ## 핵심 아키텍처
 
-### 1. Gemma 4 31B 풀스택 & L2-가변형 Blackwell 커널 (`v0.3.0`)
+### 1. 연속 배칭 · Paged Radix CoW KV & `NVFP4+FWHT` (`v0.3.1`)
+
+- **64-토큰 Paged Copy-on-Write Radix KV 풀 (`KvPagePool`)**:
+  - 다중 슬롯 간 동일한 시스템·접두사 프롬프트를 제로 카피 페이지 참조로 공유하고, 하이브리드 SWA 서브슬라이스 스냅샷·LRU 축출·원자적 사전 할당 롤백을 지원합니다.
+  - 공유 접두사 TTFT를 **`2.44×`**(RTX 5090), **`6.34×`**(DGX Spark), **`3.12×`**(RTX 5060 Ti) 단축합니다(KV 축출 `0`회).
+- **`NVFP4+FWHT` KV 캐시 (`--kv-nvfp4`, `0.5625 B/elem`)**:
+  - 고속 월시-아다마르 변환(FWHT-128) 기반 블록-16 `E2M1×2 + UE4M3` KV 캐시로 `INT8` 대비 KV 메모리를 **`-44.6%`** 절감합니다.
+  - 단일 32 GB RTX 5090에서 `c=128 ctx=64K`(`6.55 GiB` KV)를 `27.86 / 30.61 GiB` 100% 풀-VRAM 상주시키고 16 GB 소비자 GPU에서도 `c=8`/`c=16` 다중 요청을 안정 구동합니다.
+- **가변형 VRAM 적응 동시성 (`--parallel auto` / `--unlock-concurrency`)**:
+  - GPU·OS VRAM 예산에 맞춰 `0%` 오프로딩 안전 상한(`1..64`)을 자동 산출하며, `--unlock-concurrency`(`BXD_UNLOCK_CONCURRENCY=1`)로 최대 **`c=128`**까지 사용자가 직접 해제할 수 있습니다.
+- **1-Pass 배칭 `DFlash-2` SpecTree & GPU 네이티브 검증**:
+  - 모든 활성 슬롯을 단일 Blackwell `W4A4` 텐서 코어 패스(`M <= 2048`)로 묶어 처리하고, `T=0.0` 및 `T>0` SpecInfer 트리를 호스트 로짓 전송 없이 GPU에서 직접 검증(`k_specinfer_verify_sample_gpu`)합니다.
+  - `k_topk_single_row_exact`로 `DFlash-2` TopK 선택을 **`9.4×`**(`2.25 ms → 0.24 ms`) 가속했습니다.
+- **16 GB 소비자 실시간 VRAM 가드 & 풀 OpenAI 서빙 스택**:
+  - 프리필 `max_batch` 승격 시 실시간 `cudaMemGetInfo` + Windows WDDM NVML 여유량을 교차 검증해 RTX 5060 Ti `Win16G`/`Win12G-DFlash`에서 **`96.0%–96.4%`** VRAM 실사용·`0` OOM·`0%` 오프로딩을 유지합니다.
+  - HTTP/1.1 Keep-Alive, `/v1/embeddings`, `/tokenize`, `/detokenize`, `/slots`, `/metrics`, `n > 1`, `logprobs`, 스트림 중단 즉시 취소, 멀티 GPU TP=2 / PP, 분할 GGUF, LoRA 어댑터를 기본 제공합니다.
+
+### 2. Gemma 4 31B 풀스택 & L2-가변형 Blackwell 커널 (`v0.3.0`)
 
 - **네이티브 Gemma 4 하이브리드 어텐션 (`50L SWA1024 d=256` + `10L Global d=512 K==V`)**:
   - `d=256`/`d=512` 전용 `sm_120a` FlashPrefill 및 INT8-KV FlashDecode(`k_eq_v` 공유 `W_k` + K-전용 p-RoPE + `v_norm`).
@@ -239,7 +263,7 @@ BXD_W4A4_MODE=2 "$BXD" run \
   - `<|think|>` 추론 분리(`0%` 누수) 및 `<|call:fn{...}<call|>` / `<|response:` 멀티턴 OpenAI/MCP 툴콜링.
   - `gemma4_vision` 27레이어 비전 인코더(`F16`/`MXFP8`/`NVFP4`)와 `FULL-VRAM` / `RAM-STREAM` 자동 티어링.
 
-### 2. 순수 QAT `NVFP4` & 하드웨어 가변형 W4A4 프리필
+### 3. 순수 QAT `NVFP4` & 하드웨어 가변형 W4A4 프리필
 
 - **순수 `NVFP4` (`4.50 bpw`, `NVFP4-SP`)**:
   - 사전 양자화된 Meta QAT / NVIDIA ModelOpt `NVFP4` 가중치(`weight` + `UE4M3` 스케일 + `scale2`)를 비트 손실 없이 리패킹합니다.
@@ -253,7 +277,7 @@ BXD_W4A4_MODE=2 "$BXD" run \
   - **`BXD_W4A4_MODE=1` (기본 Zero-KLD)**: 어텐션 2-Term Residual NVFP4 + MLP 1-Term NVFP4.
   - **`BXD_W4A4_MODE=2` (All 1-Term)**: 프리필 최대 속도 (RTX 5090 기준 Muse `2K` `16,610 tok/s`, Gemma 4 `4K` `10,026 tok/s`).
 
-### 3. `DFlash` / `DFlash-2` 투기 디코딩 & `v0.3.0` 엔진 개선
+### 4. `DFlash` / `DFlash-2` 투기 디코딩 & 엔진 최적화
 
 - **CUDA Graph SpecTree (`B=16`) & 기본 엄격 무손실 (`relax=0.0`)**:
   - 배치 불변 검증(`spec_mm=0/16`), Byte-Trie JSON 스키마 문법 강제, 자동 도메인 라우터(`--reasoning-effort auto`).
@@ -267,7 +291,7 @@ BXD_W4A4_MODE=2 "$BXD" run \
   - 4K 비전 임시 버퍼 순차 할당(`-45~96 MiB`) 및 시작 로그 `max_batch` 출력을 추가했습니다.
   - OpenAI/Playground 기본 `max_tokens`를 **`4096`**으로 상향했습니다(`BXD_DEFAULT_MAX_TOKENS`).
 
-### 4. 범용 Dense GGUF & NVIDIA DGX Spark (`GB10`, `sm_121a`) 통합 메모리 최적화
+### 5. 범용 Dense GGUF & NVIDIA DGX Spark (`GB10`, `sm_121a`) 통합 메모리 최적화
 
 - **28종 표준 GGML 양자화 포맷 전면 지원**:
   - Blackwell GPU 네이티브 커널(`k_ggml_gemv_sm120` 디코드 + cuBLAS / `k_f16_tc_sm120` 텐서 코어 프리필) 및 CPU 레퍼런스 지원.
@@ -287,6 +311,66 @@ BXD_W4A4_MODE=2 "$BXD" run \
   - **24 MB L2 적응형 프리필 청크 (`1024` `< 24K` / `2048` `>= 24K`)**:
     - 단중문 구간(`1024` 청크): `24 MB` L2 적중률 극대화 — `2K` **`3,549.2 tok/s`**(`+10.1%`), `4K` **`3,423.9 tok/s`**(`+8.5%`), `16K` **`3,079.7 tok/s`**(`+6.1%`).
     - 장문 구간(`>= 24K`, `2048` 청크): 전역 KV 스윕 횟수를 절반으로 절감 — `32K` **`2,743.9 tok/s`**, `64K` **`2,255.1 tok/s`**.
+
+---
+
+## 다중 요청 연속 배칭 실측 벤치마크 (`v0.3.1` — Muse-Glimmer 1.5 30B)
+
+모든 다중 요청 측정은 표준 `sparkDash` EN + `sparkDash-KO` 규약(`--no-relax` 100% 무손실 투기 검증, `T=0.0`·`T=0.7` 분리, `NVFP4+FWHT` KV, `0%` CPU/PCIe 오프로딩, KV 축출 `0`회)으로 실측했습니다. **`RTX 5060 Ti 16GB`** 소비자 회귀·다중 요청 전체 실측(`Win16G` `c=1..8`, `Win12G-DFlash` `c=1..16`, `96.0%–96.4%` VRAM `0` OOM, `c=1` 회귀 없음)을 포함한 버전별 전체 아카이브는 **[`docs/benchmarks_v0.3.1.md`](docs/benchmarks_v0.3.1.md)**에서 확인할 수 있습니다.
+
+### 1. RTX 5090 32GB — 다중 요청 스케일링 (`c=128` 무손실 `10,104.4 tok/s` 돌파)
+
+측정 환경: **`1× NVIDIA GeForce RTX 5090 32GB`** (`sm_120a`, 순정 `575W` FE, `170 SMs`, `3090 MHz`, `Muse-Glimmer 1.5 30B` 순수 `NVFP4` + `DFlash-2 NVFP4`, `NVFP4+FWHT` KV, `0%` 오프로딩).
+
+<p align="center">
+  <img src="docs/bench_v0.3.1_multireq_rtx5090_ko.png" alt="BlackwellXceed-Dense v0.3.1 RTX 5090 32GB 다중 요청 실측 벤치마크" width="760" />
+</p>
+
+- **풀-VRAM KV 용량 (`NVFP4+FWHT`, 축출 `0`회)**:
+  - `c=64 ctx=32K`: **`21.30 / 30.61 GiB`** (`NVFP4+FWHT KV 2.64 GiB`, 여유 `9.31 GiB`).
+  - `c=128 ctx=64K`: **`27.86 / 30.61 GiB`** (`KV 6.55 GiB`, 여유 `2.75 GiB`).
+- **라이브 `bxd serve --parallel auto --kv-nvfp4` (+ 50L 비전 stream)**:
+  - 동시 HTTP/1.1 SSE 코드: **`2,738.5 tok/s`** (`c=16`, `TTFT 108.0 ms`; `T=0.7`: `2,425.4`), **`3,495.6 tok/s`** (`c=32`, `135.7 ms`), **`4,686.5 tok/s`** (`c=64`, `261.8 ms`).
+- **공유 접두사 Radix CoW (`16` 클라이언트)**: Cold `352.4 ms` → Warm **`144.6 ms`** (**`2.44×` TTFT 가속**, `94,656` 캐시 토큰).
+
+| 동시성 (`T=0.0`, `--no-relax`, 무손실) | 모드 | 구조화 (`슬롯당`, `E[τ]`) | 코드 (`슬롯당`, `E[τ]`) | 산문 (`슬롯당`, `E[τ]`) | 순수 AR (`--drafter none`) |
+| :--- | :---: | ---: | ---: | ---: | ---: |
+| **`c = 1`** | `M1` | **`1,006.3`** (`1,006.3`, `15.94`) | **`928.6`** (`928.6`, `14.50`) | **`306.0`** (`306.0`, `4.81`) | `93.0` |
+| **`c = 16`** *(KO: 코드 `2,617.0` / 산문 `1,332.4`)* | `M1` | **`6,580.9`** (`411.3`, `15.94`) | **`2,847.8`** (`178.0`, `8.15`) | **`1,916.8`** (`119.8`, `3.56`) | `1,176.7` |
+| **`c = 32`** | `M1` | **`7,843.1`** (`245.1`, `15.94`) | **`4,036.8`** (`126.2`, `7.43`) | **`2,920.4`** (`91.3`, `3.40`) | `1,860.3` |
+| **`c = 64`** *(`INT8` KV: `8,688.8 / 5,261.0 / 4,033.4`)* | `M1` | **`8,580.0`** (`134.1`, `15.94`) | **`4,855.2`** (`75.9`, `6.97`) | **`4,078.0`** (`63.7`, `3.27`) | `3,281.2` |
+| **`c = 64` (`MODE=2`)** | `M2` | **`9,517.1`** (`148.7`, `15.94`) | **`5,136.3`** (`80.3`, `7.11`) | **`4,109.3`** (`64.2`, `3.21`) | `3,281.2` |
+| **`c = 128` (`ctx=64K`, `T=0.7`: `8,923.9 / 5,453.5 / 4,481.1`)** | `M1` | **`9,010.2`** (`70.4`, `15.00`) | **`5,777.5`** (`45.1`, `6.89`) | **`4,741.3`** (`37.0`, `3.12`) | `5,038.0` |
+| **`c = 128` (`ctx=64K, MODE=2`)** | `M2` | **`10,104.4`** (`78.9`, `15.00`) | **`6,291.3`** (`49.2`, `6.85`) | **`5,156.9`** (`40.3`, `3.09`) | `5,038.0` |
+
+### 2. NVIDIA DGX Spark (`GB10`, `sm_121a` ARM64, 128 GB 통합 메모리) — 다중 요청 스케일링 (`2,483.8 tok/s` 무손실)
+
+측정 환경: **`1× NVIDIA GB10 (DGX Spark P4242, ARM64 / aarch64)`** (`sm_121a`, `48 SMs`, `2,535 MHz`, `128 GB` 통합 LPDDR5X, `Muse-Glimmer 1.5 30B` 순수 `NVFP4` + `DFlash-2 NVFP4`, `NVFP4+FWHT` KV, `0%` 오프로딩).
+
+<p align="center">
+  <img src="docs/bench_v0.3.1_multireq_dgx_spark_ko.png" alt="BlackwellXceed-Dense v0.3.1 NVIDIA DGX Spark GB10 다중 요청 실측 벤치마크" width="760" />
+</p>
+
+- **128 GB 통합 메모리 KV 여유량 (축출 `0`회)**:
+  - `c=64 ctx=64K`: **`22.12 GiB`** · `c=128 ctx=64K`: **`28.56 GiB`** (가용 `113+ GiB` 중 **`84 GiB+` 여유** — `c=128` 및 `512K+` 초장문 KV까지 여유 상주).
+- **순수 프리필 (`NVFP4+FWHT`, Best-of-3)**:
+  - `MODE=1`: `4K` **`3,319.1`** · `16K` **`3,033.1`** · `32K` **`2,711.1 tok/s`**.
+  - `MODE=2`: `4K` **`3,457.5`** · `16K` **`3,137.6`** · `32K` **`2,818.2 tok/s`**.
+- **라이브 `bxd serve --parallel auto --kv-nvfp4` (+ 50L 비전 `FULL-VRAM`, `ctx=64K`)**:
+  - 동시 SSE 코드: **`617.5 tok/s`** (`c=16`, `TTFT 337.4 ms`; `T=0.7`: `617.4`), **`954.1 tok/s`** (`c=32`, `725.8 ms`), **`1,365.0 tok/s`** (`c=64`, `946.3 ms`).
+- **공유 접두사 Radix CoW (`16` 클라이언트)**: Cold `1,113.0 ms` → Warm **`175.5 ms`** (**`6.34×` TTFT 가속**, `106,112` 캐시 토큰).
+
+| 동시성 (`T=0.0`, `--no-relax`, 무손실) | 모드 | 구조화 (`슬롯당`, `E[τ]`) | 코드 (`슬롯당`, `E[τ]`) | 산문 (`슬롯당`, `E[τ]`) | 순수 AR (`--drafter none`) |
+| :--- | :---: | ---: | ---: | ---: | ---: |
+| **`c = 1`** *(KO: `172.8` / `127.0` / `33.9`)* | `M1` | **`173.2`** (`173.2`, `15.94`) | **`156.3`** (`156.3`, `14.50`) | **`48.4`** (`48.4`, `4.55`) | `13.6` |
+| **`c = 16`** *(KO: 코드 `665.8` / 산문 `301.4`)* | `M1` | **`1,651.0`** (`103.2`, `15.94`) | **`691.6`** (`43.2`, `8.67`) | **`465.2`** (`29.1`, `3.89`) | `199.0` |
+| **`c = 32`** | `M1` | **`2,197.3`** (`68.7`, `15.94`) | **`981.6`** (`30.7`, `8.22`) | **`784.4`** (`24.5`, `3.61`) | `362.8` |
+| **`c = 64`** *(`INT8` KV: `2,264.6 / 1,370.9 / 1,088.9`)* | `M1` | **`2,253.8`** (`35.2`, `15.94`) | **`1,297.2`** (`20.3`, `7.20`) | **`1,091.0`** (`17.1`, `3.30`) | `593.4` |
+| **`c = 64` (`MODE=2`)** | `M2` | **`2,483.8`** (`38.8`, `15.94`) | **`1,523.3`** (`23.8`, `7.80`) | **`1,129.1`** (`17.6`, `3.32`) | `593.4` |
+| **`c = 128` (`ctx=64K`)** | `M1` | **`2,233.6`** (`17.5`, `15.00`) | **`1,572.6`** (`12.3`, `7.01`) | **`1,267.2`** (`9.9`, `3.00`) | **`1,012.3`** *(74.6× AR!)* |
+| **`c = 128` (`ctx=64K, MODE=2`)** | `M2` | **`2,470.4`** (`19.3`, `15.00`) | **`1,682.1`** (`13.1`, `6.49`) | **`1,324.7`** (`10.4`, `3.09`) | **`1,012.3`** |
+
+> **소비자 16 GB / 12 GB (`RTX 5060 Ti 16GB`) `v0.3.1` 아카이브**: **[`docs/benchmarks_v0.3.1.md`](docs/benchmarks_v0.3.1.md)**에 전 항목 수록 — `Win16G + DF2 VTQ_T3` `c=8` **`553.7 / 240.9 / 149.8 tok/s`** (라이브 SSE **`256.7 tok/s`**, Radix CoW **`2.58×`**, `15,720 / 16,311 MiB` `96.4%` VRAM `0` OOM), `Win12G-DFlash + DF2 VTQ_T3` `c=16` **`700.2 / 286.3 / 202.2 tok/s`** (라이브 SSE **`271.7 tok/s`**, Radix CoW **`3.12×`**), `c=1` 산문 `+9.9%–13.4%` 향상 및 `0%` 오프로딩 검증 완료.
 
 ---
 
@@ -551,6 +635,9 @@ RTX 5090, RTX 5060 Ti 16GB 및 NVIDIA DGX Spark (`GB10`, `sm_121a`)의 `Muse-Gli
 | `BXD_W4A4_GM` | 양의 정수 *(기본: 자동)* | L2 가변형 2D CTA 스위즐 그룹 크기(`group_m`) 수동 지정 |
 | `BXD_W4A4_VERBOSE` | `1` | 첫 프리필 시 실기 W4A4 오토튜너 측정 결과를 콘솔에 출력 |
 | `BXD_MAX_BATCH` | `256`–`4096` *(기본: 자동)* | 프리필 활성화 배치 상한(64 배수); `256K–512K` 초장문·다중 엔진 공존 시 VRAM 절약 |
+| `BXD_KV_MODE` | `int8` *(기본)* / `nvfp4_fwht` / `nvfp4` / `f16` | CLI `--kv-*` 미지정 시 기본 KV 포맷 (`nvfp4_fwht`는 `int8` 대비 KV `-44.6%` 절감) |
+| `BXD_MAX_SLOTS` | `1`–`128` / `auto` *(기본: `1` / `auto`)* | 연속 배칭 동시 슬롯 수 지정 (`--parallel`과 동일) |
+| `BXD_UNLOCK_CONCURRENCY` | `0` *(기본)* / `1` | 기본 안전 동시성 상한(`64`)을 최대 `128`까지 해제 (`--unlock-concurrency`와 동일) |
 | `BXD_DEFAULT_MAX_TOKENS` | `1`–`1048576` *(기본: `4096`)* | OpenAI `/v1/chat/completions`, `/v1/completions` 및 내장 Playground의 `max_tokens` 생략 시 기본값 |
 
 ---

@@ -214,6 +214,13 @@ struct DynamicCublas {
     return handles[dev];
   }
 
+  bool warmup(int dev = -1) {
+    std::lock_guard<std::mutex> lk(mu);
+    if (!ensure_loaded_locked()) return false;
+    if (dev < 0) (void)cudaGetDevice(&dev);
+    return handle_for_device_locked(dev) != nullptr;
+  }
+
   // Row-major: Y[M, N] (ldy) = alpha * X[M, K] (ldx) * W[N, K]^T (ldw) + beta * Y[M, N]
   bool gemm_f16_tn_f32(cudaStream_t stream,
                        int N, int M, int K,
@@ -222,7 +229,7 @@ struct DynamicCublas {
                        const __half* d_x_f16, int ldx,
                        float beta,
                        float* d_y, int ldy) {
-    if ((N & 7) != 0 || (K & 7) != 0 || (ldw & 7) != 0 || (ldx & 7) != 0) return false;
+    if (N <= 0 || M <= 0 || K <= 0 || (K & 7) != 0 || (ldw & 7) != 0 || (ldx & 7) != 0) return false;
     std::lock_guard<std::mutex> lk(mu);
     if (!ensure_loaded_locked()) return false;
     int dev = 0;

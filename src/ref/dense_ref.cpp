@@ -185,6 +185,40 @@ void ref_matvec(const RawTensor& W, const float* x, float* y) {
   }
 }
 
+void fwht128_cpu_inplace(float* v, int head_dim) {
+  if ((head_dim % 128) != 0) return;
+  constexpr float kInvSqrt128 = 0.08838834764831845f;
+  for (int base = 0; base < head_dim; base += 128) {
+    float* p = v + base;
+    for (int h = 1; h < 128; h <<= 1) {
+      for (int i = 0; i < 128; i += (h << 1)) {
+        for (int j = i; j < i + h; ++j) {
+          const float a = p[j];
+          const float b = p[j + h];
+          p[j] = a + b;
+          p[j + h] = a - b;
+        }
+      }
+    }
+    for (int i = 0; i < 128; ++i) p[i] *= kInvSqrt128;
+  }
+}
+
+void quant_deq_nvfp4_head_cpu(float* vec, int head_dim) {
+  for (int b = 0; b + 16 <= head_dim; b += 16) {
+    float* blk = vec + b;
+    float amax = 0.0f;
+    for (int i = 0; i < 16; ++i) amax = std::max(amax, std::fabs(blk[i]));
+    const uint8_t sc_u8 = vx::quant::nvfp4::f32_to_ue4m3(amax / 6.0f);
+    const float eff_d = vx::quant::nvfp4::ue4m3_to_f32(sc_u8);
+    const float inv_d = (eff_d > 1e-30f) ? (1.0f / eff_d) : 0.0f;
+    for (int i = 0; i < 16; ++i) {
+      const uint8_t nib = vx::quant::nvfp4::f32_to_e2m1(blk[i] * inv_d);
+      blk[i] = vx::quant::nvfp4::e2m1_to_f32(nib) * eff_d;
+    }
+  }
+}
+
 }  // namespace
 
 RawDenseWeights load_raw_weights_from_gguf(const vx::gguf::ModelFiles& mf, const model::BoundDenseModel& bm) {
@@ -193,6 +227,9 @@ RawDenseWeights load_raw_weights_from_gguf(const vx::gguf::ModelFiles& mf, const
   rw.token_embd = bind_raw_tensor(mf, bm.token_embd);
   rw.output_norm = read_norm_fp32(mf, bm.output_norm);
   rw.output_head = bind_raw_tensor(mf, bm.output_head);
+  if (bm.ple_table) rw.ple_table = bind_raw_tensor(mf, bm.ple_table);
+  if (bm.ple_model_proj) rw.ple_model_proj = bind_raw_tensor(mf, bm.ple_model_proj);
+  if (bm.ple_proj_norm) rw.ple_proj_norm = read_norm_fp32(mf, bm.ple_proj_norm);
   if (bm.rope_freqs) rw.rope_freqs = read_norm_fp32(mf, bm.rope_freqs);
 
   rw.layers.resize(bm.spec.n_layer);
@@ -211,7 +248,7 @@ RawDenseWeights load_raw_weights_from_gguf(const vx::gguf::ModelFiles& mf, const
                 fused.ptr() + static_cast<size_t>(ls.q_dim() + ls.kv_dim()) * rb, {}};
     } else {
       dst.wq = bind_raw_tensor(mf, lt.wq);
-      dst.wk = bind_raw_tensor(mf, lt.wk);
+      if (lt.wk) dst.wk = bind_raw_tensor(mf, lt.wk);
       if (lt.wv) dst.wv = bind_raw_tensor(mf, lt.wv);
     }
     if (lt.wgate) dst.wgate = bind_raw_tensor(mf, lt.wgate);
@@ -233,7 +270,7 @@ RawDenseWeights load_raw_weights_from_gguf(const vx::gguf::ModelFiles& mf, const
     if (ls.has_qk_norm && dst.q_norm.empty()) {
       dst.q_norm.assign(static_cast<size_t>(ls.head_dim), ls.qk_scale_factor);
     }
-    if (ls.has_qk_norm && dst.k_norm.empty()) {
+    if (ls.has_qk_norm && ls.kv_shared_from_layer < 0 && dst.k_norm.empty()) {
       dst.k_norm.assign(static_cast<size_t>(ls.head_dim), 1.0f);
     }
     dst.post_attn_norm = read_norm_fp32(mf, lt.post_attn_norm);
@@ -250,6 +287,9 @@ RawDenseWeights load_raw_weights_from_gguf(const vx::gguf::ModelFiles& mf, const
     }
     dst.ffn_down = bind_raw_tensor(mf, lt.ffn_down);
     dst.post_ffn_norm = read_norm_fp32(mf, lt.post_ffn_norm);
+    if (lt.ple_inp_gate) dst.ple_inp_gate = bind_raw_tensor(mf, lt.ple_inp_gate);
+    if (lt.ple_proj) dst.ple_proj = bind_raw_tensor(mf, lt.ple_proj);
+    if (lt.ple_post_norm) dst.ple_post_norm = read_norm_fp32(mf, lt.ple_post_norm);
     if (lt.layer_scalar) {
       auto sc = read_norm_fp32(mf, lt.layer_scalar);
       if (!sc.empty()) {
@@ -378,6 +418,94 @@ RawDenseWeights make_synthetic_gemma4_fitq(int n_layer, int n_embd, int n_ff, in
     s.bytes_attn_total += ab;
     s.bytes_ffn_total += fb;
     s.bytes_norms += (4ull * n_embd + 2ull * ls.head_dim + 1ull) * sizeof(float);
+  }
+  return rw;
+}
+
+RawDenseWeights make_synthetic_gemma4_ple_fitq(int n_layer, int n_embd, int n_ff, int n_vocab,
+                                               int ple_dim, uint32_t fitq_type,
+                                               int swa_window, int num_kv_shared_layers,
+                                               bool use_gpu_encoder) {
+  if (n_embd % 128 != 0 || n_ff % 128 != 0 || ple_dim <= 0 || (ple_dim % 128) != 0) {
+    vx::fail("make_synthetic_gemma4_ple_fitq: n_embd={}, n_ff={}, ple_dim={} must be multiples of 128",
+             n_embd, n_ff, ple_dim);
+  }
+  RawDenseWeights rw = make_synthetic_gemma4_fitq(
+      n_layer, n_embd, n_ff, n_vocab, fitq_type, swa_window, use_gpu_encoder);
+  auto& s = rw.spec;
+  s.name = "synthetic-gemma4-e2b-ple";
+  s.ple_dim = ple_dim;
+  s.ple_vocab_size = n_vocab;
+  s.ple_pad_id = 0;
+  s.ple_embd_type = fitq_type;
+  s.ple_model_proj_type = fitq_type;
+
+  std::mt19937 rng(20261223u);
+  auto rand_vec = [&](size_t n, float scale) {
+    std::normal_distribution<float> dist(0.0f, scale);
+    std::vector<float> v(n);
+    for (float& x : v) x = dist(rng);
+    return v;
+  };
+  auto rand_norm = [&](size_t n) {
+    std::uniform_real_distribution<float> dist(0.88f, 1.12f);
+    std::vector<float> v(n);
+    for (float& x : v) x = dist(rng);
+    return v;
+  };
+
+  const int packed_ple = n_layer * ple_dim;
+  auto ple_emb_f32 = rand_vec(static_cast<size_t>(n_vocab) * packed_ple, 1.0f / std::sqrt(static_cast<float>(ple_dim)));
+  // Row 0 (`ple_pad_id = 0`) is zero-initialized like PyTorch `nn.Embedding(..., padding_idx=0)`.
+  std::fill(ple_emb_f32.begin(), ple_emb_f32.begin() + packed_ple, 0.0f);
+  encode_matrix_fitq(fitq_type, ple_emb_f32, n_vocab, packed_ple, rw.ple_table, use_gpu_encoder);
+  encode_matrix_fitq(fitq_type,
+                     rand_vec(static_cast<size_t>(packed_ple) * n_embd, 1.0f / std::sqrt(static_cast<float>(n_embd))),
+                     packed_ple, n_embd, rw.ple_model_proj, use_gpu_encoder);
+  rw.ple_proj_norm = rand_norm(static_cast<size_t>(ple_dim));
+  s.bytes_ple_ram = rw.ple_table.owned.size();
+  s.bytes_ple_vram = rw.ple_model_proj.owned.size() + rw.ple_proj_norm.size() * sizeof(float);
+
+  const int first_shared = std::max(2, n_layer - std::max(0, num_kv_shared_layers));
+  for (int l = 0; l < n_layer; ++l) {
+    auto& ls = s.layers[static_cast<size_t>(l)];
+    auto& lw = rw.layers[static_cast<size_t>(l)];
+    ls.has_ple = true;
+    ls.ple_gate_type = fitq_type;
+    ls.ple_proj_type = fitq_type;
+    encode_matrix_fitq(fitq_type,
+                       rand_vec(static_cast<size_t>(ple_dim) * n_embd, 1.0f / std::sqrt(static_cast<float>(n_embd))),
+                       ple_dim, n_embd, lw.ple_inp_gate, use_gpu_encoder);
+    encode_matrix_fitq(fitq_type,
+                       rand_vec(static_cast<size_t>(n_embd) * ple_dim, 1.0f / std::sqrt(static_cast<float>(ple_dim))),
+                       n_embd, ple_dim, lw.ple_proj, use_gpu_encoder);
+    lw.ple_post_norm = rand_norm(static_cast<size_t>(n_embd));
+    s.layer_attn_bytes[static_cast<size_t>(l)] += lw.ple_inp_gate.owned.size() + lw.ple_proj.owned.size();
+    s.bytes_attn_total += lw.ple_inp_gate.owned.size() + lw.ple_proj.owned.size();
+    s.bytes_norms += lw.ple_post_norm.size() * sizeof(float);
+
+    if (l >= first_shared) {
+      int donor = -1;
+      for (int d = l - 1; d >= 0; --d) {
+        if (s.layers[static_cast<size_t>(d)].kv_shared_from_layer < 0 &&
+            s.layers[static_cast<size_t>(d)].is_sliding == ls.is_sliding &&
+            s.layers[static_cast<size_t>(d)].head_dim == ls.head_dim) {
+          donor = d;
+          break;
+        }
+      }
+      if (donor >= 0) {
+        const uint64_t freed = lw.wk.owned.size() + lw.wv.owned.size();
+        ls.kv_shared_from_layer = donor;
+        ls.n_head_kv = s.layers[static_cast<size_t>(donor)].n_head_kv;
+        ls.k_eq_v = s.layers[static_cast<size_t>(donor)].k_eq_v;
+        lw.wk = RawTensor{};
+        lw.wv = RawTensor{};
+        lw.k_norm.clear();
+        s.layer_attn_bytes[static_cast<size_t>(l)] -= freed;
+        s.bytes_attn_total -= freed;
+      }
+    }
   }
   return rw;
 }
@@ -585,8 +713,14 @@ RawDenseWeights make_synthetic_heterogeneous_dense(
     const auto ti = vx::ggml_type_info(qtype);
     const size_t bb = ti->block_bytes;
     const size_t nb = rb / bb;
-    const uint16_t d_h = vx::quant::fp32_to_fp16(scale_hint * 0.04f);
-    const uint16_t m_h = vx::quant::fp32_to_fp16(scale_hint * 0.02f);
+    // Scale super-block `d` by each format's internal `(sub_scale * quants)` RMS (~1100x for Q6_K/IQ4_XS, ~200x for Q4_K/Q5_K)
+    // so synthetic dequantized weight std matches `scale_hint` (`1/sqrt(d_in)`) and logits stay in realistic LLM range.
+    const float fmt_mult = (qtype == static_cast<uint32_t>(vx::GgmlType::Q6_K) ||
+                            qtype == static_cast<uint32_t>(vx::GgmlType::IQ4_XS))
+                               ? 0.0015f
+                               : 0.005f;
+    const uint16_t d_h = vx::quant::fp32_to_fp16(scale_hint * fmt_mult);
+    const uint16_t m_h = vx::quant::fp32_to_fp16(scale_hint * fmt_mult * 0.5f);
     std::uniform_int_distribution<int> u8dist(0, 255);
     for (int r = 0; r < nrows; ++r) {
       for (size_t b = 0; b < nb; ++b) {
@@ -687,64 +821,142 @@ RawDenseWeights make_synthetic_heterogeneous_dense(
   return rw;
 }
 
-GoldenCpuReference::GoldenCpuReference(const RawDenseWeights& weights, int max_seq, bool kv_int8)
-    : w_(weights), max_seq_(max_seq), kv_int8_(kv_int8) {
+GoldenCpuReference::GoldenCpuReference(const RawDenseWeights& weights,
+                                       int max_seq,
+                                       bool kv_int8,
+                                       vx::KvMode explicit_kv_mode,
+                                       bool use_explicit_kv_mode)
+    : w_(weights),
+      max_seq_(max_seq),
+      kv_mode_(use_explicit_kv_mode ? explicit_kv_mode : (kv_int8 ? vx::KvMode::Int8 : vx::KvMode::F16)) {
   k_hist_.resize(w_.spec.n_layer);
   v_hist_.resize(w_.spec.n_layer);
   for (int l = 0; l < w_.spec.n_layer; ++l) {
+    if (w_.spec.layers[l].kv_shared_from_layer >= 0) continue;
     const size_t cap = static_cast<size_t>(max_seq_) * w_.spec.layers[l].kv_dim();
     k_hist_[l].assign(cap, 0.0f);
     v_hist_[l].assign(cap, 0.0f);
   }
 }
 
-void GoldenCpuReference::reset() {
-  seq_len_ = 0;
+GoldenCpuReference::GoldenCpuReference(const RawDenseWeights& weights,
+                                       int max_seq,
+                                       vx::KvMode kv_mode,
+                                       const model::BoundLoraSet* lora)
+    : GoldenCpuReference(weights, max_seq, false, kv_mode, true) {
+  lora_ = lora;
 }
 
-void GoldenCpuReference::forward_token(int32_t token_id, float* logits_out) {
+void GoldenCpuReference::reset() {
+  seq_len_ = 0;
+  last_normed_hidden_.clear();
+}
+
+void GoldenCpuReference::forward_token(int32_t token_id, float* logits_out, const float* custom_input_embed) {
   const auto& s = w_.spec;
   if (seq_len_ >= max_seq_) vx::fail("GoldenCpuReference: seq_len {} >= max_seq {}", seq_len_, max_seq_);
-  if (token_id < 0 || token_id >= s.n_vocab) vx::fail("GoldenCpuReference: invalid token_id={}", token_id);
+  if (!custom_input_embed && (token_id < 0 || token_id >= s.n_vocab)) {
+    vx::fail("GoldenCpuReference: invalid token_id={}", token_id);
+  }
   const int pos = seq_len_;
   const std::vector<float> empty_w;
   const float post_eps = s.effective_post_rms_eps();
 
   std::vector<float> x(static_cast<size_t>(s.n_embd));
-  vx::quant::dequant_row_scaled(w_.token_embd.type,
-                                w_.token_embd.ptr() + static_cast<size_t>(token_id) * w_.token_embd.row_bytes(),
-                                s.n_embd, w_.token_embd.scale2, x.data());
-  if (s.has_embed_norm) {
-    ref_rmsnorm(x.data(), empty_w, s.n_embd, s.rms_eps, false, x.data());
+  if (custom_input_embed) {
+    std::memcpy(x.data(), custom_input_embed, static_cast<size_t>(s.n_embd) * sizeof(float));
+  } else {
+    vx::quant::dequant_row_scaled(w_.token_embd.type,
+                                  w_.token_embd.ptr() + static_cast<size_t>(token_id) * w_.token_embd.row_bytes(),
+                                  s.n_embd, w_.token_embd.scale2, x.data());
+    if (lora_ && !lora_->token_embd.empty()) {
+      model::apply_lora_token_embd_cpu(lora_->token_embd, token_id, x.data());
+    }
+    if (s.has_embed_norm) {
+      ref_rmsnorm(x.data(), empty_w, s.n_embd, s.rms_eps, false, x.data());
+    }
+    for (float& v : x) v *= s.embd_scale;
   }
-  for (float& v : x) v *= s.embd_scale;
+
+  // Gemma 4 Per-Layer Embeddings (PLE) pre-projection (`[n_layer, ple_dim]`):
+  std::vector<float> ple_all;
+  if (s.ple_dim > 0) {
+    const int packed_ple = s.n_layer * s.ple_dim;
+    std::vector<float> ple_proj(static_cast<size_t>(packed_ple), 0.0f);
+    ref_matvec(w_.ple_model_proj, x.data(), ple_proj.data());
+    if (lora_ && !lora_->ple_model_proj.empty()) {
+      model::apply_lora_linear_cpu(lora_->ple_model_proj, x.data(), s.n_embd, 1, ple_proj.data(), packed_ple);
+    }
+    const float proj_sc = 1.0f / std::sqrt(static_cast<float>(s.n_embd));
+    for (float& v : ple_proj) v *= proj_sc;
+    for (int l = 0; l < s.n_layer; ++l) {
+      float* pl = ple_proj.data() + static_cast<size_t>(l) * s.ple_dim;
+      ref_rmsnorm(pl, w_.ple_proj_norm, s.ple_dim, s.rms_eps, s.norm_add_unit_offset, pl);
+    }
+
+    if (w_.ple_table.ptr() != nullptr) {
+      const int pvocab = (s.ple_vocab_size > 0) ? s.ple_vocab_size : w_.ple_table.nrows;
+      const int32_t ple_id = (custom_input_embed || token_id < 0 || token_id >= pvocab)
+                                 ? std::clamp(s.ple_pad_id, 0, std::max(0, pvocab - 1))
+                                 : token_id;
+      std::vector<float> ple_tok(static_cast<size_t>(packed_ple), 0.0f);
+      vx::quant::dequant_row_scaled(w_.ple_table.type,
+                                    w_.ple_table.ptr() + static_cast<size_t>(ple_id) * w_.ple_table.row_bytes(),
+                                    packed_ple, w_.ple_table.scale2, ple_tok.data());
+      const float emb_sc = std::sqrt(static_cast<float>(s.ple_dim));
+      constexpr float kInvSqrt2 = 0.7071067811865475244f;
+      ple_all.resize(static_cast<size_t>(packed_ple));
+      for (int i = 0; i < packed_ple; ++i) {
+        ple_all[static_cast<size_t>(i)] = (ple_proj[static_cast<size_t>(i)] + ple_tok[static_cast<size_t>(i)] * emb_sc) * kInvSqrt2;
+      }
+    } else {
+      ple_all = std::move(ple_proj);
+    }
+  }
 
   std::vector<float> x_norm(static_cast<size_t>(s.n_embd));
   for (int l = 0; l < s.n_layer; ++l) {
     const auto& ls = s.layers[l];
     const auto& lw = w_.layers[l];
+    const model::BoundLoraLayer* ll =
+        (lora_ && static_cast<size_t>(l) < lora_->layers.size()) ? &lora_->layers[static_cast<size_t>(l)] : nullptr;
 
     ref_rmsnorm(x.data(), lw.attn_norm, s.n_embd, s.rms_eps, s.norm_add_unit_offset, x_norm.data());
 
     std::vector<float> q(static_cast<size_t>(ls.q_dim()));
-    std::vector<float> k_raw(static_cast<size_t>(ls.kv_dim()));
-    std::vector<float> v_raw(static_cast<size_t>(ls.kv_dim()));
-    std::vector<float> attn_gate;
     ref_matvec(lw.wq, x_norm.data(), q.data());
-    ref_matvec(lw.wk, x_norm.data(), k_raw.data());
-    if (!ls.k_eq_v) ref_matvec(lw.wv, x_norm.data(), v_raw.data());
+    if (ll && !ll->wq.empty()) model::apply_lora_linear_cpu(ll->wq, x_norm.data(), s.n_embd, 1, q.data(), ls.q_dim());
+
+    std::vector<float> k_raw;
+    std::vector<float> v_raw;
+    const bool owns_kv = (ls.kv_shared_from_layer < 0);
+    if (owns_kv) {
+      k_raw.resize(static_cast<size_t>(ls.kv_dim()));
+      ref_matvec(lw.wk, x_norm.data(), k_raw.data());
+      if (ll && !ll->wk.empty()) model::apply_lora_linear_cpu(ll->wk, x_norm.data(), s.n_embd, 1, k_raw.data(), ls.kv_dim());
+      if (!ls.k_eq_v) {
+        v_raw.resize(static_cast<size_t>(ls.kv_dim()));
+        ref_matvec(lw.wv, x_norm.data(), v_raw.data());
+        if (ll && !ll->wv.empty()) model::apply_lora_linear_cpu(ll->wv, x_norm.data(), s.n_embd, 1, v_raw.data(), ls.kv_dim());
+      }
+    }
+    std::vector<float> attn_gate;
     if (ls.has_attn_gate) {
       attn_gate.resize(static_cast<size_t>(ls.q_dim()));
       ref_matvec(lw.wgate, x_norm.data(), attn_gate.data());
+      if (ll && !ll->wgate.empty()) model::apply_lora_linear_cpu(ll->wgate, x_norm.data(), s.n_embd, 1, attn_gate.data(), ls.q_dim());
     }
 
     if (!lw.bq.empty()) for (int i = 0; i < ls.q_dim(); ++i) q[i] += lw.bq[i];
-    if (!lw.bk.empty()) for (int i = 0; i < ls.kv_dim(); ++i) k_raw[i] += lw.bk[i];
-    if (!ls.k_eq_v && !lw.bv.empty()) for (int i = 0; i < ls.kv_dim(); ++i) v_raw[i] += lw.bv[i];
+    if (owns_kv) {
+      if (!lw.bk.empty()) for (int i = 0; i < ls.kv_dim(); ++i) k_raw[i] += lw.bk[i];
+      if (!ls.k_eq_v && !lw.bv.empty()) for (int i = 0; i < ls.kv_dim(); ++i) v_raw[i] += lw.bv[i];
+    }
 
     const bool use_layer_rf = model::layer_uses_rope_freqs(s, ls) && !w_.rope_freqs.empty();
     const float* layer_rf_ptr = use_layer_rf ? w_.rope_freqs.data() : nullptr;
     const int layer_rf_len = use_layer_rf ? static_cast<int>(w_.rope_freqs.size()) : 0;
+    const bool use_fwht_kv = (kv_mode_ == vx::KvMode::NvFp4Fwht) && ((ls.head_dim % 128) == 0);
 
     for (int h = 0; h < ls.n_head; ++h) {
       float* qh = q.data() + h * ls.head_dim;
@@ -761,57 +973,68 @@ void GoldenCpuReference::forward_token(int32_t token_id, float* logits_out) {
                        ls.rope_scaling_type, ls.rope_llama3_factor, rope_p0, rope_p1,
                        ls.rope_llama3_orig_ctx, ls.rope_yarn_mscale,
                        layer_rf_ptr, layer_rf_len);
+      if (use_fwht_kv) fwht128_cpu_inplace(qh, ls.head_dim);
     }
 
-    float* k_dst = k_hist_[l].data() + static_cast<size_t>(pos) * ls.kv_dim();
-    float* v_dst = v_hist_[l].data() + static_cast<size_t>(pos) * ls.kv_dim();
-    for (int hkv = 0; hkv < ls.n_head_kv; ++hkv) {
-      const float* kh_in = k_raw.data() + hkv * ls.head_dim;
-      float* kh_out = k_dst + hkv * ls.head_dim;
-      float* vh_out = v_dst + hkv * ls.head_dim;
-      if (ls.k_eq_v) {
-        ref_rmsnorm(kh_in, empty_w, ls.head_dim, s.rms_eps, false, vh_out);
-      } else if (ls.has_v_norm) {
-        ref_rmsnorm(v_raw.data() + hkv * ls.head_dim, empty_w, ls.head_dim, s.rms_eps, false, vh_out);
-      } else {
-        std::memcpy(vh_out, v_raw.data() + hkv * ls.head_dim, static_cast<size_t>(ls.head_dim) * sizeof(float));
-      }
-      if (!lw.k_norm.empty()) {
-        ref_rmsnorm(kh_in, lw.k_norm, ls.head_dim, s.rms_eps, s.norm_add_unit_offset, kh_out);
-      } else {
-        std::memcpy(kh_out, kh_in, static_cast<size_t>(ls.head_dim) * sizeof(float));
-      }
-      const float rope_p0 = (ls.rope_scaling_type == model::RopeScalingType::Yarn)
-                                ? ls.rope_yarn_beta_fast
-                                : ls.rope_llama3_low_freq;
-      const float rope_p1 = (ls.rope_scaling_type == model::RopeScalingType::Yarn)
-                                ? ls.rope_yarn_beta_slow
-                                : ls.rope_llama3_high_freq;
-      ref_rope_inplace(kh_out, ls.head_dim, ls.rope_dim, pos, ls.rope_base, s.rope_neox, ls.rope_proportional,
-                       ls.rope_scaling_type, ls.rope_llama3_factor, rope_p0, rope_p1,
-                       ls.rope_llama3_orig_ctx, ls.rope_yarn_mscale,
-                       layer_rf_ptr, layer_rf_len);
-      if (kv_int8_) {
-        auto quant_deq_head = [&](float* vec) {
-          float amax = 0.0f;
-          for (int d = 0; d < ls.head_dim; ++d) amax = std::max(amax, std::fabs(vec[d]));
-          const float sc_f16 = vx::quant::fp16_to_fp32(vx::quant::fp32_to_fp16(amax / 127.0f));
-          const float inv = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
+    if (owns_kv) {
+      float* k_dst = k_hist_[l].data() + static_cast<size_t>(pos) * ls.kv_dim();
+      float* v_dst = v_hist_[l].data() + static_cast<size_t>(pos) * ls.kv_dim();
+      for (int hkv = 0; hkv < ls.n_head_kv; ++hkv) {
+        const float* kh_in = k_raw.data() + hkv * ls.head_dim;
+        float* kh_out = k_dst + hkv * ls.head_dim;
+        float* vh_out = v_dst + hkv * ls.head_dim;
+        if (ls.k_eq_v) {
+          ref_rmsnorm(kh_in, empty_w, ls.head_dim, s.rms_eps, false, vh_out);
+        } else if (ls.has_v_norm) {
+          ref_rmsnorm(v_raw.data() + hkv * ls.head_dim, empty_w, ls.head_dim, s.rms_eps, false, vh_out);
+        } else {
+          std::memcpy(vh_out, v_raw.data() + hkv * ls.head_dim, static_cast<size_t>(ls.head_dim) * sizeof(float));
+        }
+        if (!lw.k_norm.empty()) {
+          ref_rmsnorm(kh_in, lw.k_norm, ls.head_dim, s.rms_eps, s.norm_add_unit_offset, kh_out);
+        } else {
+          std::memcpy(kh_out, kh_in, static_cast<size_t>(ls.head_dim) * sizeof(float));
+        }
+        const float rope_p0 = (ls.rope_scaling_type == model::RopeScalingType::Yarn)
+                                  ? ls.rope_yarn_beta_fast
+                                  : ls.rope_llama3_low_freq;
+        const float rope_p1 = (ls.rope_scaling_type == model::RopeScalingType::Yarn)
+                                  ? ls.rope_yarn_beta_slow
+                                  : ls.rope_llama3_high_freq;
+        ref_rope_inplace(kh_out, ls.head_dim, ls.rope_dim, pos, ls.rope_base, s.rope_neox, ls.rope_proportional,
+                         ls.rope_scaling_type, ls.rope_llama3_factor, rope_p0, rope_p1,
+                         ls.rope_llama3_orig_ctx, ls.rope_yarn_mscale,
+                         layer_rf_ptr, layer_rf_len);
+        if (use_fwht_kv) {
+          fwht128_cpu_inplace(kh_out, ls.head_dim);
+          fwht128_cpu_inplace(vh_out, ls.head_dim);
+        }
+        if (vx::is_nvfp4_kv(kv_mode_) && (ls.head_dim % 16) == 0) {
+          quant_deq_nvfp4_head_cpu(kh_out, ls.head_dim);
+          quant_deq_nvfp4_head_cpu(vh_out, ls.head_dim);
+        } else if (kv_mode_ == vx::KvMode::Int8) {
+          auto quant_deq_head = [&](float* vec) {
+            float amax = 0.0f;
+            for (int d = 0; d < ls.head_dim; ++d) amax = std::max(amax, std::fabs(vec[d]));
+            const float sc_f16 = vx::quant::fp16_to_fp32(vx::quant::fp32_to_fp16(amax / 127.0f));
+            const float inv = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
+            for (int d = 0; d < ls.head_dim; ++d) {
+              const int qv = static_cast<int>(std::nearbyint(std::clamp(vec[d] * inv, -127.0f, 127.0f)));
+              vec[d] = static_cast<float>(qv) * sc_f16;
+            }
+          };
+          quant_deq_head(kh_out);
+          quant_deq_head(vh_out);
+        } else if (kv_mode_ == vx::KvMode::F16) {
           for (int d = 0; d < ls.head_dim; ++d) {
-            const int qv = static_cast<int>(std::nearbyint(std::clamp(vec[d] * inv, -127.0f, 127.0f)));
-            vec[d] = static_cast<float>(qv) * sc_f16;
+            kh_out[d] = vx::quant::fp16_to_fp32(vx::quant::fp32_to_fp16(kh_out[d]));
+            vh_out[d] = vx::quant::fp16_to_fp32(vx::quant::fp32_to_fp16(vh_out[d]));
           }
-        };
-        quant_deq_head(kh_out);
-        quant_deq_head(vh_out);
-      } else {
-        for (int d = 0; d < ls.head_dim; ++d) {
-          kh_out[d] = vx::quant::fp16_to_fp32(vx::quant::fp32_to_fp16(kh_out[d]));
-          vh_out[d] = vx::quant::fp16_to_fp32(vx::quant::fp32_to_fp16(vh_out[d]));
         }
       }
     }
 
+    const int kv_layer = owns_kv ? l : ls.kv_shared_from_layer;
     std::vector<float> attn_cat(static_cast<size_t>(ls.q_dim()), 0.0f);
     const int t_start = ls.is_sliding ? std::max(0, pos - ls.sliding_window + 1) : 0;
     for (int h = 0; h < ls.n_head; ++h) {
@@ -820,7 +1043,7 @@ void GoldenCpuReference::forward_token(int32_t token_id, float* logits_out) {
       std::vector<float> scores(static_cast<size_t>(pos - t_start + 1));
       float mx = -1e30f;
       for (int t = t_start; t <= pos; ++t) {
-        const float* kt = k_hist_[l].data() + static_cast<size_t>(t) * ls.kv_dim() + hkv * ls.head_dim;
+        const float* kt = k_hist_[kv_layer].data() + static_cast<size_t>(t) * ls.kv_dim() + hkv * ls.head_dim;
         double dot = 0.0;
         for (int d = 0; d < ls.head_dim; ++d) dot += static_cast<double>(qh[d]) * kt[d];
         float sc = static_cast<float>(dot) * ls.attn_scale;
@@ -836,9 +1059,10 @@ void GoldenCpuReference::forward_token(int32_t token_id, float* logits_out) {
       float* oh = attn_cat.data() + h * ls.head_dim;
       for (int t = t_start; t <= pos; ++t) {
         const float p = static_cast<float>(scores[static_cast<size_t>(t - t_start)] / sum_e);
-        const float* vt = v_hist_[l].data() + static_cast<size_t>(t) * ls.kv_dim() + hkv * ls.head_dim;
+        const float* vt = v_hist_[kv_layer].data() + static_cast<size_t>(t) * ls.kv_dim() + hkv * ls.head_dim;
         for (int d = 0; d < ls.head_dim; ++d) oh[d] += p * vt[d];
       }
+      if (use_fwht_kv) fwht128_cpu_inplace(oh, ls.head_dim);
     }
 
     if (ls.has_attn_gate) {
@@ -849,6 +1073,7 @@ void GoldenCpuReference::forward_token(int32_t token_id, float* logits_out) {
 
     std::vector<float> attn_proj(static_cast<size_t>(s.n_embd));
     ref_matvec(lw.wo, attn_cat.data(), attn_proj.data());
+    if (ll && !ll->wo.empty()) model::apply_lora_linear_cpu(ll->wo, attn_cat.data(), ls.q_dim(), 1, attn_proj.data(), s.n_embd);
     if (ls.has_post_attn_norm && !lw.post_attn_norm.empty()) {
       ref_rmsnorm(attn_proj.data(), lw.post_attn_norm, s.n_embd, post_eps, s.norm_add_unit_offset, attn_proj.data());
     }
@@ -859,27 +1084,57 @@ void GoldenCpuReference::forward_token(int32_t token_id, float* logits_out) {
     std::vector<float> up(static_cast<size_t>(ls.n_ff));
     std::vector<float> h_ff(static_cast<size_t>(ls.n_ff));
     ref_matvec(lw.ffn_gate, x_norm.data(), gate.data());
+    if (ll && !ll->ffn_gate.empty()) model::apply_lora_linear_cpu(ll->ffn_gate, x_norm.data(), s.n_embd, 1, gate.data(), ls.n_ff);
     ref_matvec(lw.ffn_up, x_norm.data(), up.data());
+    if (ll && !ll->ffn_up.empty()) model::apply_lora_linear_cpu(ll->ffn_up, x_norm.data(), s.n_embd, 1, up.data(), ls.n_ff);
     for (int i = 0; i < ls.n_ff; ++i) {
       h_ff[i] = kern::cpu::apply_glu_gate(s.act, gate[i], up[i]);
     }
     std::vector<float> ffn_out(static_cast<size_t>(s.n_embd));
     ref_matvec(lw.ffn_down, h_ff.data(), ffn_out.data());
+    if (ll && !ll->ffn_down.empty()) model::apply_lora_linear_cpu(ll->ffn_down, h_ff.data(), ls.n_ff, 1, ffn_out.data(), s.n_embd);
     if (ls.has_post_ffn_norm && !lw.post_ffn_norm.empty()) {
       ref_rmsnorm(ffn_out.data(), lw.post_ffn_norm, s.n_embd, post_eps, s.norm_add_unit_offset, ffn_out.data());
     }
-    const float l_sc = lw.has_layer_scalar ? lw.layer_scalar : 1.0f;
-    for (int i = 0; i < s.n_embd; ++i) x[i] = (x[i] + ffn_out[i]) * l_sc;
+    for (int i = 0; i < s.n_embd; ++i) x[i] += ffn_out[i];
+
+    // Gemma 4 Per-Layer Embedding (PLE) residual sub-block (executed AFTER FFN residual add, BEFORE `layer_scalar`!):
+    if (ls.has_ple && s.ple_dim > 0 && !ple_all.empty()) {
+      const float* ple_l = ple_all.data() + static_cast<size_t>(l) * s.ple_dim;
+      std::vector<float> p_gate(static_cast<size_t>(s.ple_dim));
+      ref_matvec(lw.ple_inp_gate, x.data(), p_gate.data());
+      if (ll && !ll->ple_inp_gate.empty()) model::apply_lora_linear_cpu(ll->ple_inp_gate, x.data(), s.n_embd, 1, p_gate.data(), s.ple_dim);
+      for (int i = 0; i < s.ple_dim; ++i) {
+        p_gate[static_cast<size_t>(i)] = kern::cpu::apply_glu_gate(s.act, p_gate[static_cast<size_t>(i)], ple_l[i]);
+      }
+      std::vector<float> p_out(static_cast<size_t>(s.n_embd));
+      ref_matvec(lw.ple_proj, p_gate.data(), p_out.data());
+      if (ll && !ll->ple_proj.empty()) model::apply_lora_linear_cpu(ll->ple_proj, p_gate.data(), s.ple_dim, 1, p_out.data(), s.n_embd);
+      if (!lw.ple_post_norm.empty()) {
+        ref_rmsnorm(p_out.data(), lw.ple_post_norm, s.n_embd, s.rms_eps, s.norm_add_unit_offset, p_out.data());
+      }
+      for (int i = 0; i < s.n_embd; ++i) x[i] += p_out[i];
+    }
+
+    if (lw.has_layer_scalar) {
+      for (int i = 0; i < s.n_embd; ++i) x[i] *= lw.layer_scalar;
+    }
   }
 
   ref_rmsnorm(x.data(), w_.output_norm, s.n_embd, s.rms_eps, s.norm_add_unit_offset, x_norm.data());
-  ref_matvec(w_.output_head, x_norm.data(), logits_out);
-  for (int i = 0; i < s.n_vocab; ++i) {
-    float v = logits_out[i] * s.output_multiplier;
-    if (s.final_logit_softcap > 0.0f) {
-      v = s.final_logit_softcap * std::tanh(v / s.final_logit_softcap);
+  last_normed_hidden_ = x_norm;
+  if (logits_out) {
+    ref_matvec(w_.output_head, x_norm.data(), logits_out);
+    if (lora_ && !lora_->output_head.empty()) {
+      model::apply_lora_linear_cpu(lora_->output_head, x_norm.data(), s.n_embd, 1, logits_out, s.n_vocab);
     }
-    logits_out[i] = v;
+    for (int i = 0; i < s.n_vocab; ++i) {
+      float v = logits_out[i] * s.output_multiplier;
+      if (s.final_logit_softcap > 0.0f) {
+        v = s.final_logit_softcap * std::tanh(v / s.final_logit_softcap);
+      }
+      logits_out[i] = v;
+    }
   }
   ++seq_len_;
 }

@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "core/kv_mode.h"
 #include "engine/hybrid_engine.h"
 #include "gguf/gguf.h"
 
@@ -99,8 +100,26 @@ struct DFlashProposal {
   float step3_rank_prob[kStep3TopK] = {};
 };
 
+struct BatchedDFlashTapSpan {
+  int slot_id = 0;
+  int start_pos = 0;
+  std::span<const int32_t> row_indices;
+};
+
+struct BatchedDFlashReq {
+  int slot_id = 0;
+  int32_t root_token = 0;
+  int verify_size = 2;       // Total block rows for this slot (`1` root + `verify_size - 1` drafted)
+  float temperature = 0.0f;
+  uint64_t rng_seed = 0;
+};
+
 bool is_dflash_gguf(const vx::gguf::ModelFiles& mf);
 uint64_t estimate_dflash_vram_bytes(const vx::gguf::ModelFiles& mf, int max_context, bool kv_int8 = true);
+uint64_t estimate_dflash_vram_bytes(const vx::gguf::ModelFiles& mf,
+                                    int max_context,
+                                    vx::KvMode kv_mode,
+                                    int max_slots = 1);
 
 class DFlashDrafter {
  public:
@@ -118,7 +137,12 @@ class DFlashDrafter {
   int selector_top_k() const;
   bool supports_sparse_proposal() const;
   int proposal_top_k() const;
+  int max_slots() const;
+  int max_batched_rows() const;
+  const engine::KvPagePool* kv_pool() const;
+  vx::KvMode kv_mode() const;
   int committed_len() const;
+  int slot_committed_len(int slot_id) const;
   double total_draft_ms() const;
   double last_propose_ms() const;
   uint64_t draft_calls() const;
@@ -126,14 +150,31 @@ class DFlashDrafter {
   void reset_kv();
   void truncate_kv(int new_len);
   bool can_reuse_kv_prefix(int prefix_len) const;
+  void reset_slot(int slot_id);
+  void truncate_slot(int slot_id, int new_len);
+  bool can_reuse_slot_prefix(int slot_id, int prefix_len) const;
+  bool fork_slot(int src_slot, int dst_slot);
+  void cache_slot_swa_snapshot(int slot_id, std::span<const int32_t> prefix_tokens);
+  bool restore_slot_swa_snapshot(int slot_id, std::span<const int32_t> matched_prefix);
   bool all_layers_swa() const;
   int swa_tail_keep_tokens() const;
 
   void ingest_contiguous_taps(const uint16_t* d_taps_bf16, int start_pos, int num_tokens);
+  void ingest_slot_contiguous_taps(int slot_id, const uint16_t* d_taps_bf16, int start_pos, int num_tokens);
 
   void ingest_indexed_taps(const uint16_t* d_taps_bf16,
                            std::span<const int32_t> row_indices,
                            int start_pos,
+                           bool sync_after = true);
+  void ingest_slot_indexed_taps(int slot_id,
+                                const uint16_t* d_taps_bf16,
+                                std::span<const int32_t> row_indices,
+                                int start_pos,
+                                bool sync_after = true);
+
+  // 1-Pass Batched Multi-Slot Tap Ingestion (`sum span.row_indices.size() <= 64` per chunk across `B` slots!):
+  void ingest_batched_taps(const uint16_t* d_taps_bf16,
+                           std::span<const BatchedDFlashTapSpan> spans,
                            bool sync_after = true);
 
   void sync_stream() const;
@@ -151,7 +192,14 @@ class DFlashDrafter {
                      int32_t* sparse_cand_ids_out = nullptr,
                      float* sparse_cand_probs_out = nullptr,
                      DFlashProposal* proposal_out = nullptr,
-                     int max_draft_out = 0);
+                     int max_draft_out = 0,
+                     int slot_id = 0);
+
+  // 1-Pass Multi-Slot Batched Block-Diffusion Drafting (`sum req.verify_size <= max_batched_rows()` across `B = 1..16` slots in ONE weight read!):
+  void propose_batched_blocks(std::span<const BatchedDFlashReq> reqs,
+                              DFlashProposal* proposals_out,
+                              int32_t* sparse_cand_ids_out = nullptr,
+                              float* sparse_cand_probs_out = nullptr);
 
   // 2-Step Semi-Autoregressive Block-Diffusion Continuation (`M = 32` single-read Target verification!):
   // Conditions `[root_token, prefix_draft_tokens...]` (`1 + P` concrete embeddings, clean prefix mask) followed by

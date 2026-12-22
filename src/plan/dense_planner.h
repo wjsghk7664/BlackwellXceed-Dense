@@ -11,9 +11,11 @@
 //   4. Optional VRAM-Gated GeGLU Dynamic Sparsity ("Runtime MoEification"): keeps `W_gate_cpu` (`1/3` of CPU FFN) in VRAM
 //      so GPU filters active GeGLU channels and CPU only reads `up + down^T` slabs for active neurons (`~30-45%`)!
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
+#include "core/kv_mode.h"
 #include "model/dense_model.h"
 #include "probe/probe.h"
 
@@ -38,7 +40,10 @@ struct HardwareEnvelope {
 struct PlanOptions {
   int max_context = 8192;
   int spec_window_m = 16;
-  bool kv_fp8_or_q8 = true;              // v0.2 default ON: INT8 KV (+fp16 head scale) rescues ~650+ MiB VRAM!
+  int parallel_slots = 1;                // Concurrent Paged KV request slots (`1..128`, auto-sized or user-unlocked)
+  bool kv_fp8_or_q8 = true;              // Legacy flag: true -> Int8 when explicit_kv_mode == false
+  bool explicit_kv_mode = false;         // When true, `kv_mode` overrides `kv_fp8_or_q8`
+  vx::KvMode kv_mode = vx::KvMode::Int8; // F16, Int8, NvFp4, or NvFp4Fwht (`0.5625 B/elem`!)
   bool unified_global_kv = true;
   uint64_t drafter_vram_bytes = 160ull * 1024 * 1024;  // Compact 1-2L DFlash2/MTP head or 0 for Suffix/Self-Spec
   uint64_t vision_vram_bytes = 0;                      // Optional VRAM reserve for VisionEncoder (--mmproj)
@@ -47,6 +52,16 @@ struct PlanOptions {
   bool enable_cpu_avx2_overlap = true;
   // Runtime GeGLU Gate-Driven Sparsity on CPU-spilled FFN neurons (`0.0` = 100% dense lossless; e.g. `0.60` = skip 60% near-zero GeGLU channels -> keep top 40% active!):
   double cpu_geglu_skip_ratio = 0.0;
+
+  vx::KvMode effective_kv_mode() const noexcept {
+    if (explicit_kv_mode) return kv_mode;
+    return kv_fp8_or_q8 ? vx::KvMode::Int8 : vx::KvMode::F16;
+  }
+  void set_kv_mode(vx::KvMode m) noexcept {
+    kv_mode = m;
+    explicit_kv_mode = true;
+    kv_fp8_or_q8 = (m != vx::KvMode::F16 && m != vx::KvMode::F32 && m != vx::KvMode::K32V16);
+  }
 };
 
 struct LayerSlicePlan {
@@ -108,6 +123,11 @@ struct SplitPlan {
 HardwareEnvelope envelope_from_probe(const vx::probe::Result& pr, int gpu_idx = 0);
 HardwareEnvelope make_preset_card(std::string_view card_slug);
 SplitPlan build_split_plan(const model::DenseModelSpec& model, const HardwareEnvelope& hw, const PlanOptions& opts);
+int recommend_max_parallel_slots(const model::DenseModelSpec& model,
+                                 const HardwareEnvelope& hw,
+                                 const PlanOptions& base_opts,
+                                 const std::function<uint64_t(int)>& drafter_vram_for_slots = {},
+                                 int max_cap = 64);
 std::string format_split_plan(const model::DenseModelSpec& model, const SplitPlan& plan);
 
 }  // namespace axd::plan

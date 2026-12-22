@@ -390,42 +390,79 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   const uint64_t free_safe = (hw.vram_free_bytes > margin) ? (hw.vram_free_bytes - margin) : (hw.vram_free_bytes / 2);
   p.usable_vram_budget = std::min(cap_total, free_safe);
 
-  // 2. Exact KV Cache sizing matching HybridDenseEngine allocations (`2 * kv_dim` per layer, SWA ring + prefill/spec margin).
-  const double elem_bytes = opts.kv_fp8_or_q8 ? 1.03125 : 2.0;
+  // 2. Exact KV Cache sizing matching HybridDenseEngine allocations (`2 * kv_dim` per layer, SWA ring + Paged Global KV Pool!).
+  const vx::KvMode eff_kv = opts.effective_kv_mode();
+  const double elem_bytes = vx::kv_elem_bytes(eff_kv);
   uint64_t kv_opt = 0;
   uint64_t kv_naive = 0;
   const int ctx = std::max(64, opts.max_context);
-  const int spec_pad = std::max(32, opts.spec_window_m) + 8;  // matches kMaxSpecWindow (32) + 8
+  const int n_slots = std::clamp(opts.parallel_slots, 1, 128);
+  auto compute_kv_opt = [&](int sr) -> uint64_t {
+    uint64_t ksum = 0;
+    const int sp_pad = sr + 8;
+    const int pg_toks = ((ctx + 63) & ~63) + n_slots * 64 + sp_pad;
+    for (int l = 0; l < m.n_layer; ++l) {
+      const auto& ls = m.layers[l];
+      if (ls.kv_shared_from_layer >= 0) continue;
+      const bool eff_swa_ring = ls.is_sliding && (ls.sliding_window > 0) && (ls.sliding_window < ctx);
+      const int swa_per_slot = ls.sliding_window + 512 + sp_pad;
+      const int swa_snap_extra = (n_slots > 1) ? (4 * (ls.sliding_window + 512)) : 0;
+      const int eff_tokens = eff_swa_ring
+                                 ? (n_slots * swa_per_slot + swa_snap_extra)
+                                 : ((n_slots > 1) ? pg_toks : (ctx + sp_pad));
+      ksum += static_cast<uint64_t>(std::ceil(static_cast<double>(eff_tokens) * 2.0 * ls.kv_dim() * elem_bytes));
+    }
+    return ksum;
+  };
   for (int l = 0; l < m.n_layer; ++l) {
     const auto& ls = m.layers[l];
-    // Naive baseline is always FP16 full-context (2 B * K + V on all layers).
-    kv_naive += static_cast<uint64_t>(ctx) * 2ull * ls.kv_dim() * 2ull;
-
-    // HybridDenseEngine allocates `sliding_window + 512 + spec_pad` for active SWA rings (`sliding_window < ctx`)
-    // and `ctx + spec_pad` for Global layers or when `sliding_window >= ctx`.
+    if (ls.kv_shared_from_layer >= 0) continue;
     const bool eff_swa_ring = ls.is_sliding && (ls.sliding_window > 0) && (ls.sliding_window < ctx);
-    const int eff_tokens = eff_swa_ring
-                               ? (ls.sliding_window + 512 + spec_pad)
-                               : (ctx + spec_pad);
-    kv_opt += static_cast<uint64_t>(std::ceil(static_cast<double>(eff_tokens) * 2.0 * ls.kv_dim() * elem_bytes));
+    const uint64_t naive_toks =
+        (n_slots > 1 && eff_swa_ring)
+            ? static_cast<uint64_t>(n_slots) * static_cast<uint64_t>(ls.sliding_window + 512)
+            : static_cast<uint64_t>(ctx);
+    kv_naive += std::max<uint64_t>(static_cast<uint64_t>(ctx), naive_toks) * 2ull * ls.kv_dim() * 2ull;
   }
+  int eff_spec_rows =
+      (n_slots > 1) ? std::min(2048, std::max(256, n_slots * std::max(16, opts.spec_window_m)))
+                    : std::max(32, opts.spec_window_m);
+  if (n_slots > 1) {
+    eff_spec_rows = std::min(eff_spec_rows, n_slots * std::max(16, opts.spec_window_m));
+  }
+  kv_opt = compute_kv_opt(eff_spec_rows);
   p.kv_cache_vram_bytes = kv_opt;
   p.naive_kv_cache_bytes = kv_naive;
 
   // 3. Exact Activation + Prefill/DMA Staging Workspace (accounts for 512-token prefill buffers + 2-slot prefill/DMA ping-pong!).
   uint64_t max_l_ffn = 0;
   for (uint64_t fb : m.layer_ffn_bytes) max_l_ffn = std::max(max_l_ffn, fb);
-  const uint64_t base_ws = 264ull * 1024 * 1024 + opts.vision_vram_bytes;
   p.drafter_vram_bytes = (opts.spec_window_m > 1) ? opts.drafter_vram_bytes : 0;
-  // HybridDenseEngine always keeps a host copy of token_embd for O(1) lookup (even when tied with lm_head).
   const uint64_t host_embd_alloc =
       (m.bytes_embd > 0) ? m.bytes_embd : (m.tied_lm_head ? m.bytes_head : 0ull);
   p.host_embd_ple_bytes = (hw.is_unified ? host_embd_alloc : m.bytes_embd) + m.bytes_ple_ram;
-  // On unified memory (DGX Spark GB10), host-resident embeddings/PLE share the exact same physical LPDDR5X RAM pool!
   const uint64_t unified_host_resident = hw.is_unified ? p.host_embd_ple_bytes : 0ull;
-  const uint64_t all_vram_needed = p.kv_cache_vram_bytes + base_ws + p.drafter_vram_bytes +
-                                   unified_host_resident +
-                                   m.bytes_head + m.bytes_norms + m.bytes_attn_total + m.bytes_ffn_total;
+  auto compute_base_ws = [&](int sr) -> uint64_t {
+    const uint64_t extra_logits =
+        (n_slots > 1 && sr > 32)
+            ? (static_cast<uint64_t>(sr - 32) * static_cast<uint64_t>(m.n_vocab) * sizeof(float))
+            : 0ull;
+    return 264ull * 1024 * 1024 + extra_logits + opts.vision_vram_bytes;
+  };
+  uint64_t base_ws = compute_base_ws(eff_spec_rows);
+  uint64_t all_vram_needed = p.kv_cache_vram_bytes + base_ws + p.drafter_vram_bytes +
+                             unified_host_resident +
+                             m.bytes_head + m.bytes_norms + m.bytes_ple_vram +
+                             m.bytes_attn_total + m.bytes_ffn_total;
+  while (eff_spec_rows > 32 && all_vram_needed > p.usable_vram_budget) {
+    eff_spec_rows = std::max(32, eff_spec_rows / 2);
+    p.kv_cache_vram_bytes = compute_kv_opt(eff_spec_rows);
+    base_ws = compute_base_ws(eff_spec_rows);
+    all_vram_needed = p.kv_cache_vram_bytes + base_ws + p.drafter_vram_bytes +
+                      unified_host_resident +
+                      m.bytes_head + m.bytes_norms + m.bytes_ple_vram +
+                      m.bytes_attn_total + m.bytes_ffn_total;
+  }
   const bool fits_all_vram = (all_vram_needed <= p.usable_vram_budget);
 
   // Reserve exact 2-layer prefill CPU-stream + decode DMA ping-pong buffers when discrete-VRAM model spills to host RAM:
@@ -457,7 +494,7 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   }
   if (p.drafter_vram_bytes > 0) {
     const uint64_t need_for_model = hw.is_unified
-                                        ? (m.bytes_head + m.bytes_norms + m.bytes_attn_total + m.bytes_ffn_total)
+                                        ? (m.bytes_head + m.bytes_norms + m.bytes_ple_vram + m.bytes_attn_total + m.bytes_ffn_total)
                                         : 0ull;
     if (rem_vram >= p.drafter_vram_bytes + need_for_model) {
       rem_vram -= p.drafter_vram_bytes;
@@ -466,13 +503,13 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
     }
   }
 
-  // Pin Head + Norms + All Attention layers in VRAM (HybridDenseEngine requires all attention + head in VRAM).
-  const uint64_t head_and_norms = m.bytes_head + m.bytes_norms;
+  // Pin Head + Norms + Model-Level PLE Projection + All Attention layers in VRAM.
+  const uint64_t head_and_norms = m.bytes_head + m.bytes_norms + m.bytes_ple_vram;
   if (consume_vram(head_and_norms)) {
     p.pinned_head_vram_bytes = head_and_norms;
   } else {
-    p.pinned_head_vram_bytes = m.bytes_norms;
-    consume_vram(std::min(rem_vram, m.bytes_norms));
+    p.pinned_head_vram_bytes = m.bytes_norms + m.bytes_ple_vram;
+    consume_vram(std::min(rem_vram, m.bytes_norms + m.bytes_ple_vram));
     p.host_avx2_ram_bytes += m.bytes_head;
   }
 
@@ -775,6 +812,40 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   return p;
 }
 
+int recommend_max_parallel_slots(const model::DenseModelSpec& m,
+                                 const HardwareEnvelope& hw,
+                                 const PlanOptions& base_opts,
+                                 const std::function<uint64_t(int)>& drafter_vram_for_slots,
+                                 int max_cap) {
+  const int cap = std::clamp(max_cap, 1, 128);
+  const uint64_t safety_headroom = hw.is_unified
+                                       ? (2048ull << 20)
+                                       : (hw.is_wddm ? (768ull << 20) : (512ull << 20));
+  auto fits_slots = [&](int cand) -> bool {
+    PlanOptions po = base_opts;
+    po.parallel_slots = cand;
+    if (drafter_vram_for_slots) {
+      po.drafter_vram_bytes = drafter_vram_for_slots(cand);
+    }
+    try {
+      const SplitPlan sp = build_split_plan(m, hw, po);
+      if (sp.host_pinned_dma_bytes > 0 || sp.host_avx2_ram_bytes > 0) return false;
+      if (po.spec_window_m > 1 && po.drafter_vram_bytes > 0 && sp.drafter_vram_bytes == 0) return false;
+      return (sp.total_vram_used_bytes + safety_headroom) <= sp.usable_vram_budget;
+    } catch (...) {
+      return false;
+    }
+  };
+  if (fits_slots(cap)) return cap;
+  static constexpr int kTiers[] = {128, 96, 64, 48, 32, 24, 16, 12, 8, 4, 2, 1};
+  for (int t : kTiers) {
+    if (t > cap) continue;
+    if (t == 1) return 1;
+    if (fits_slots(t)) return t;
+  }
+  return 1;
+}
+
 std::string format_split_plan(const model::DenseModelSpec& m, const SplitPlan& p) {
   auto gib = [](uint64_t b) { return static_cast<double>(b) / 1073741824.0; };
   auto mib = [](uint64_t b) { return static_cast<double>(b) / 1048576.0; };
@@ -790,7 +861,7 @@ std::string format_split_plan(const model::DenseModelSpec& m, const SplitPlan& p
 
   std::string out;
   out += std::format("================================================================================\n");
-  out += std::format(" BlackwellXceed-Dense v0.3 (`bxd`) sm_120a / sm_121a Full-VRAM & Hybrid Plan\n");
+  out += std::format(" BlackwellXceed-Dense v0.3.1 (`bxd`) sm_120a / sm_121a Full-VRAM & Hybrid Plan\n");
   out += std::format("================================================================================\n");
   out += std::format(" Model          : {} ({}, {}, {:.2f}B params, {} layers)\n",
                      m.name, model::family_name(m.family), model::act_name(m.act),
@@ -824,8 +895,13 @@ std::string format_split_plan(const model::DenseModelSpec& m, const SplitPlan& p
   out += std::format("--------------------------------------------------------------------------------\n");
   out += std::format(" VRAM Allocation Ledger ({:.2f} / {:.2f} GiB used):\n",
                      gib(p.total_vram_used_bytes), gib(p.usable_vram_budget));
-  out += std::format("   - {} KV Cache (ctx={}) : {:6.1f} MiB  [Saved {:.2f} GiB vs naive {:.2f} GiB FP16 KV!]\n",
-                     p.opts.kv_fp8_or_q8 ? "INT8" : "FP16", p.opts.max_context, mib(p.kv_cache_vram_bytes),
+  const vx::KvMode disp_kv = p.opts.effective_kv_mode();
+  const char* kv_label = (disp_kv == vx::KvMode::NvFp4Fwht) ? "NVFP4+FWHT"
+                       : (disp_kv == vx::KvMode::NvFp4)     ? "NVFP4"
+                       : (disp_kv == vx::KvMode::Int8)      ? "INT8"
+                                                            : "FP16";
+  out += std::format("   - {:<10} KV (ctx={}, c={}) : {:6.1f} MiB  [Saved {:.2f} GiB vs naive {:.2f} GiB FP16 KV!]\n",
+                     kv_label, p.opts.max_context, std::max(1, p.opts.parallel_slots), mib(p.kv_cache_vram_bytes),
                      gib(p.naive_kv_cache_bytes > p.kv_cache_vram_bytes ? p.naive_kv_cache_bytes - p.kv_cache_vram_bytes : 0),
                      gib(p.naive_kv_cache_bytes));
   out += std::format("   - Workspace + PingPong   : {:6.1f} MiB  (Exact 2-layer DMA ring: {:.1f} MiB)\n",
