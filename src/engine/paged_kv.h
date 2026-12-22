@@ -271,6 +271,8 @@ class PagedKvPool {
     new_mm_tags.reserve(n_pages);
     uint64_t prev_h = 0;
     bool saw_unsealed = false;
+    int32_t unsealed_tag_update_pb = -1;
+    uint64_t unsealed_tag_update_val = 0ull;
     for (size_t i = 0; i < n_pages; ++i) {
       const int32_t pb = phys_pages[i];
       if (!is_valid_block_id(pb)) {
@@ -311,7 +313,22 @@ class PagedKvPool {
           if (blk.mm_tag != 0ull && block_mm_tags[i] != blk.mm_tag) {
             vx::fail("PagedKvPool::attach_shared_prefix_pages: mm_tag mismatch on unsealed page {}", i);
           }
-          eff_tag = block_mm_tags[i];
+          if (blk.mm_tag == 0ull && block_mm_tags[i] != 0ull) {
+            // Assigning an initial non-zero mm_tag to an untagged unsealed page is ONLY safe when
+            // `slot_id` is the sole current owner (self-reattach), so we can atomically update both
+            // `PhysBlock::mm_tag` and `slot_mm_tags_` without contradicting another sharing slot.
+            const auto& cur_sb = slot_blocks_[static_cast<size_t>(slot_id)];
+            const bool is_sole_self_owner =
+                (blk.ref_count == 1) && (std::count(cur_sb.begin(), cur_sb.end(), pb) == 1);
+            if (!is_sole_self_owner) {
+              vx::fail(
+                  "PagedKvPool::attach_shared_prefix_pages: cannot assign non-zero mm_tag to shared/non-owned unsealed page {}",
+                  i);
+            }
+            unsealed_tag_update_pb = pb;
+            unsealed_tag_update_val = block_mm_tags[i];
+            eff_tag = block_mm_tags[i];
+          }
         }
         new_mm_tags.push_back(eff_tag);
       }
@@ -344,6 +361,10 @@ class PagedKvPool {
     const int prev_sz = static_cast<int>(sb.size());
     std::vector<int32_t> old_blocks = std::move(sb);
     for (int32_t old_pb : old_blocks) dec_ref(old_pb);
+
+    if (unsealed_tag_update_pb >= 0) {
+      blocks_[static_cast<size_t>(unsealed_tag_update_pb)].mm_tag = unsealed_tag_update_val;
+    }
 
     sb.assign(phys_pages.begin(), phys_pages.end());
     slot_tokens_[static_cast<size_t>(slot_id)] = std::move(new_tokens);
@@ -526,24 +547,38 @@ class PagedKvPool {
 
     auto& smm = slot_mm_tags_[s];
     const size_t total_touched = (new_len + kKvPageSize - 1) / kKvPageSize;
+    const size_t first_touched_blk = static_cast<size_t>(start_pos >> kKvPageShift);
     if (smm.size() < total_touched) smm.resize(total_touched, 0ull);
-    for (size_t i = 0; i < block_mm_tags.size() && i < total_touched; ++i) {
-      if (block_mm_tags[i] != 0ull) smm[i] = block_mm_tags[i];
+    if (!block_mm_tags.empty()) {
+      for (size_t i = 0; i < block_mm_tags.size() && i < total_touched; ++i) {
+        // Distinguish omitted tags (`block_mm_tags.empty()`) from an explicitly supplied `0` tag
+        // on a mutated page (e.g. after `truncate_slot()` removes a multimodal span): overwrite
+        // `smm[i]` with explicit tags (including `0`) for touched pages while preserving non-zero
+        // tags on untouched prefix pages.
+        if (i >= first_touched_blk || block_mm_tags[i] != 0ull) {
+          smm[i] = block_mm_tags[i];
+        }
+      }
     }
-    // Keep PhysBlock::mm_tag up to date even on unfinalized partial pages so sharing/COW before
-    // finalization never drops multimodal isolation tags!
+    // Keep PhysBlock::mm_tag synchronized on sole-owned unfinalized pages (including explicit
+    // resets to `0`) so sharing/COW before finalization never drops or stales multimodal tags!
     auto& sb = slot_blocks_[s];
     for (size_t lb = 0; lb < total_touched && lb < sb.size(); ++lb) {
       const int32_t pb = sb[lb];
-      if (is_valid_block_id(pb) && !blocks_[static_cast<size_t>(pb)].finalized && smm[lb] != 0ull) {
-        blocks_[static_cast<size_t>(pb)].mm_tag = smm[lb];
+      if (!is_valid_block_id(pb) || blocks_[static_cast<size_t>(pb)].finalized) continue;
+      auto& blk = blocks_[static_cast<size_t>(pb)];
+      if (blk.ref_count == 1) {
+        if (lb >= first_touched_blk && !block_mm_tags.empty() && lb < block_mm_tags.size()) {
+          blk.mm_tag = smm[lb];
+        } else if (smm[lb] != 0ull) {
+          blk.mm_tag = smm[lb];
+        }
       }
     }
 
     const size_t known_prefix_len =
         std::min<size_t>(stoks.size(), std::min<size_t>(new_len, static_cast<size_t>(first_unhashed)));
     const size_t total_full = known_prefix_len / kKvPageSize;
-    const size_t first_touched_blk = static_cast<size_t>(start_pos >> kKvPageShift);
 
     uint64_t prev_h = 0;
     for (size_t lb = 0; lb < total_full && lb < sb.size(); ++lb) {

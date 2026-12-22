@@ -1,6 +1,7 @@
 #include "spec/batch_scheduler.h"
 
 #include <algorithm>
+#include <stdexcept>
 #include <utility>
 
 namespace axd::spec {
@@ -45,7 +46,10 @@ void ContinuousBatchSchedulerCore::reset(const BatchSchedulerConfig& cfg) {
 
 uint64_t ContinuousBatchSchedulerCore::enqueue(BatchSlotRequest req) {
   const int prompt_len = static_cast<int>(req.prompt_tokens.size());
-  const int max_final = std::min(cfg_.max_context, prompt_len + std::max(0, req.max_new_tokens));
+  const int64_t max_final_64 =
+      std::min<int64_t>(cfg_.max_context,
+                        static_cast<int64_t>(prompt_len) + std::max<int64_t>(0, req.max_new_tokens));
+  const int max_final = static_cast<int>(max_final_64);
   const int need_total_blocks = blocks_for_tokens(max_final);
   if (prompt_len <= 0 || prompt_len > cfg_.max_context ||
       need_total_blocks > kv_pool_.total_phys_blocks()) {
@@ -72,7 +76,10 @@ int ContinuousBatchSchedulerCore::admit_pending() {
 
     BatchSlotRequest req = std::move(queue_.front());
     const int prompt_len = static_cast<int>(req.prompt_tokens.size());
-    const int cand_max_final = std::min(cfg_.max_context, prompt_len + std::max(0, req.max_new_tokens));
+    const int64_t cand_max_final_64 =
+        std::min<int64_t>(cfg_.max_context,
+                          static_cast<int64_t>(prompt_len) + std::max<int64_t>(0, req.max_new_tokens));
+    const int cand_max_final = static_cast<int>(cand_max_final_64);
     const int cand_total_blocks = blocks_for_tokens(cand_max_final);
     if (prompt_len <= 0 || prompt_len > cfg_.max_context ||
         cand_total_blocks > kv_pool_.total_phys_blocks()) {
@@ -98,18 +105,16 @@ int ContinuousBatchSchedulerCore::admit_pending() {
       }
     }
 
-    // Reserve full remaining worst-case generation blocks for every active slot + incoming candidate
-    // so multi-step decode across all admitted slots can ALWAYS complete without pool exhaustion!
+    // Reserve full remaining worst-case generation blocks (INCLUDING any CoW clones required for
+    // shared/retained trailing partial pages via `additional_blocks_needed_for_write`) for every
+    // active slot + incoming candidate so multi-step decode can ALWAYS complete without exhaustion!
     int active_full_reserve = 0;
     for (const auto& s : slots_) {
       if (!s.active) continue;
-      const int rem_gen = std::max(0, s.req.max_new_tokens - s.generated);
-      const int max_final = std::min(cfg_.max_context, s.seq_len + rem_gen);
-      const int need_total = blocks_for_tokens(max_final);
-      const int cur_blks = kv_pool_.slot_block_count(s.slot_id);
-      if (need_total > cur_blks) {
-        active_full_reserve += (need_total - cur_blks);
-      }
+      const int64_t rem_gen_64 = std::max<int64_t>(0, static_cast<int64_t>(s.req.max_new_tokens) - s.generated);
+      const int64_t max_final_64 = std::min<int64_t>(cfg_.max_context, static_cast<int64_t>(s.seq_len) + rem_gen_64);
+      const int rem_to_final = static_cast<int>(std::max<int64_t>(0, max_final_64 - s.seq_len));
+      active_full_reserve += kv_pool_.additional_blocks_needed_for_write(s.slot_id, s.seq_len, rem_to_final);
     }
 
     const int rem_prompt = std::max(0, prompt_len - reused);
@@ -168,38 +173,8 @@ int ContinuousBatchSchedulerCore::select_graph_bucket(int total_rows) const noex
 }
 
 std::vector<BatchStepCohortPlan> ContinuousBatchSchedulerCore::plan_decode_cohorts() {
-  std::vector<SlotDraftBudget> budgets;
-  budgets.reserve(static_cast<size_t>(cfg_.max_slots));
-  std::vector<int> slot_eff_b(static_cast<size_t>(cfg_.max_slots), 0);
-  int avail_blocks_budget = kv_pool_.available_blocks();
-
-  for (int sid = 0; sid < cfg_.max_slots; ++sid) {
-    auto& st = slots_[static_cast<size_t>(sid)];
-    if (!st.active) continue;
-    const int rem_gen = st.req.max_new_tokens - st.generated;
-    const int rem_ctx = cfg_.max_context - st.seq_len;
-    if (rem_gen <= 0 || rem_ctx <= 0) {
-      release_slot(sid);
-      ++completed_total_;
-      continue;
-    }
-    const int want_b = adaptive_k_.target_B(st.slot_id, st.req.prose_hint, st.req.has_grammar);
-    int eff_b = std::clamp(std::min({want_b, std::max(1, st.req.window_size), rem_gen, rem_ctx}), 1, 16);
-    // Belt-and-suspenders runtime KV block budget check: never schedule more write rows than fit in
-    // available physical pages on this step!
-    int need_blks = kv_pool_.additional_blocks_needed_for_write(sid, st.seq_len, eff_b);
-    while (eff_b > 0 && need_blks > avail_blocks_budget) {
-      --eff_b;
-      need_blks = (eff_b > 0) ? kv_pool_.additional_blocks_needed_for_write(sid, st.seq_len, eff_b) : 0;
-    }
-    if (eff_b <= 0) continue;
-    avail_blocks_budget -= need_blks;
-    slot_eff_b[static_cast<size_t>(sid)] = eff_b;
-    budgets.push_back(SlotDraftBudget{st.slot_id, eff_b});
-  }
-  if (budgets.empty()) return {};
-
-  const auto cohorts = partition_mixed_k_cohorts(budgets, cfg_.enable_mixed_k_cohorts, cfg_.min_cohort_spread);
+  // Enforce backend & graph row ceiling BEFORE per-slot budgeting so even a single active slot
+  // can NEVER exceed `max_backend_rows` (even in eager fallback).
   int max_cohort_rows = (cfg_.max_graph_rows > 0) ? cfg_.max_graph_rows : 128;
   if (cfg_.max_backend_rows > 0) {
     max_cohort_rows = std::min(max_cohort_rows, cfg_.max_backend_rows);
@@ -208,12 +183,59 @@ std::vector<BatchStepCohortPlan> ContinuousBatchSchedulerCore::plan_decode_cohor
     max_cohort_rows = std::min(max_cohort_rows, graph_buckets_.back());
   }
   max_cohort_rows = std::max(1, max_cohort_rows);
+  const int slot_row_cap = std::min(16, max_cohort_rows);
+
+  std::vector<SlotDraftBudget> budgets;
+  budgets.reserve(static_cast<size_t>(cfg_.max_slots));
+  std::vector<int> slot_eff_b(static_cast<size_t>(cfg_.max_slots), 0);
+  int avail_blocks_budget = kv_pool_.available_blocks();
+  bool has_blocked_active = false;
+
+  for (int sid = 0; sid < cfg_.max_slots; ++sid) {
+    auto& st = slots_[static_cast<size_t>(sid)];
+    if (!st.active) continue;
+    const int64_t rem_gen_64 = static_cast<int64_t>(st.req.max_new_tokens) - st.generated;
+    const int rem_ctx = cfg_.max_context - st.seq_len;
+    if (rem_gen_64 <= 0 || rem_ctx <= 0) {
+      release_slot(sid);
+      ++completed_total_;
+      continue;
+    }
+    const int rem_gen = static_cast<int>(std::min<int64_t>(rem_gen_64, rem_ctx));
+    const int want_b = adaptive_k_.target_B(st.slot_id, st.req.prose_hint, st.req.has_grammar);
+    int eff_b = std::clamp(std::min({want_b, std::max(1, st.req.window_size), rem_gen, rem_ctx}), 1, slot_row_cap);
+    // Belt-and-suspenders runtime KV block budget check: never schedule more write rows than fit in
+    // available physical pages on this step!
+    int need_blks = kv_pool_.additional_blocks_needed_for_write(sid, st.seq_len, eff_b);
+    while (eff_b > 0 && need_blks > avail_blocks_budget) {
+      --eff_b;
+      need_blks = (eff_b > 0) ? kv_pool_.additional_blocks_needed_for_write(sid, st.seq_len, eff_b) : 0;
+    }
+    if (eff_b <= 0) {
+      has_blocked_active = true;
+      continue;
+    }
+    avail_blocks_budget -= need_blks;
+    slot_eff_b[static_cast<size_t>(sid)] = eff_b;
+    budgets.push_back(SlotDraftBudget{st.slot_id, eff_b});
+  }
+  if (budgets.empty()) {
+    if (has_blocked_active) {
+      throw std::runtime_error(
+          "ContinuousBatchSchedulerCore::plan_decode_cohorts: physical KV pool exhausted "
+          "(retained/shared pages leave insufficient blocks for any active slot to make progress)");
+    }
+    return {};
+  }
+
+  const auto cohorts = partition_mixed_k_cohorts(budgets, cfg_.enable_mixed_k_cohorts, cfg_.min_cohort_spread);
 
   std::vector<BatchStepCohortPlan> plans;
   plans.reserve(cohorts.size());
   for (const auto& c : cohorts) {
+    const int capped_block_b = std::clamp(c.block_b, 1, slot_row_cap);
     BatchStepCohortPlan cur{};
-    cur.block_b = c.block_b;
+    cur.block_b = capped_block_b;
     int sub_rows = 0;
 
     auto flush_cur = [&]() {
@@ -223,12 +245,12 @@ std::vector<BatchStepCohortPlan> ContinuousBatchSchedulerCore::plan_decode_cohor
       plans.push_back(std::move(cur));
       ++cohort_dispatches_;
       cur = BatchStepCohortPlan{};
-      cur.block_b = c.block_b;
+      cur.block_b = capped_block_b;
       sub_rows = 0;
     };
 
     for (int sid : c.slot_indices) {
-      const int vsz = std::clamp(std::min(c.block_b, slot_eff_b[static_cast<size_t>(sid)]), 1, 16);
+      const int vsz = std::clamp(std::min(capped_block_b, slot_eff_b[static_cast<size_t>(sid)]), 1, slot_row_cap);
       if (!cur.slot_ids.empty() && sub_rows + vsz > max_cohort_rows) {
         flush_cur();
       }

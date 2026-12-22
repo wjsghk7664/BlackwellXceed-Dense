@@ -1586,6 +1586,7 @@ struct DFlashDrafter::Impl {
   double total_ms = 0.0;
   double last_prop_ms = 0.0;
   uint64_t calls = 0;
+  uint64_t reset_gen = 0;
 
   cudaStream_t stream = nullptr;
 
@@ -2271,12 +2272,14 @@ int DFlashDrafter::committed_len() const { return impl_->committed_len; }
 double DFlashDrafter::total_draft_ms() const { return impl_->total_ms; }
 double DFlashDrafter::last_propose_ms() const { return impl_->last_prop_ms; }
 uint64_t DFlashDrafter::draft_calls() const { return impl_->calls; }
+uint64_t DFlashDrafter::reset_generation() const { return impl_->reset_gen; }
 
 void DFlashDrafter::reset_kv() {
   impl_->committed_len = 0;
   impl_->max_committed_since_reset = 0;
   impl_->max_written_end_since_reset = 0;
   impl_->min_valid_pos = 0;
+  ++impl_->reset_gen;
 }
 
 void DFlashDrafter::truncate_kv(int new_len) {

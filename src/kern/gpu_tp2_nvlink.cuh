@@ -2880,18 +2880,24 @@ inline void launch_tp_push_and_merge_topk64_lse(
   const int r_me = std::clamp(my_rank, 0, world - 1);
   const int slot = sync_id & (kTp2Slots - 1);
   TpPeerPtrs4 ps = peers_base;
+  const size_t min_stride_u2 =
+      static_cast<size_t>(logit_rows) * static_cast<size_t>(axd::spec::ds::kTopK64ShardStrideU64);
+  if (pkt_slot_stride_u2 < min_stride_u2) {
+    throw std::invalid_argument(
+        "launch_tp_push_and_merge_topk64_lse: pkt_slot_stride_u2 smaller than logit_rows * kTopK64ShardStrideU64");
+  }
   for (int p = 0; p < world - 1; ++p) {
-    if ((peers_base.peer_topk64[p] != nullptr && peers_base.peer_topk64[p] == peers_base.peer_ll8[p]) ||
-        (peers_base.my_topk64[p] != nullptr && peers_base.my_topk64[p] == peers_base.my_ll8[p])) {
+    if (!peers_base.peer_topk64[p] || !peers_base.my_topk64[p]) {
+      throw std::invalid_argument(
+          "launch_tp_push_and_merge_topk64_lse: active peer requires non-null peer_topk64 and my_topk64 mailboxes");
+    }
+    if (peers_base.peer_topk64[p] == peers_base.peer_ll8[p] ||
+        peers_base.my_topk64[p] == peers_base.my_ll8[p]) {
       throw std::invalid_argument(
           "launch_tp_push_and_merge_topk64_lse: peer_topk64/my_topk64 MUST be physically disjoint from LL8 mailboxes");
     }
-    if (peers_base.peer_topk64[p]) {
-      ps.peer_topk64[p] = peers_base.peer_topk64[p] + static_cast<size_t>(slot) * pkt_slot_stride_u2;
-    }
-    if (peers_base.my_topk64[p]) {
-      ps.my_topk64[p] = peers_base.my_topk64[p] + static_cast<size_t>(slot) * pkt_slot_stride_u2;
-    }
+    ps.peer_topk64[p] = peers_base.peer_topk64[p] + static_cast<size_t>(slot) * pkt_slot_stride_u2;
+    ps.my_topk64[p] = peers_base.my_topk64[p] + static_cast<size_t>(slot) * pkt_slot_stride_u2;
   }
   const unsigned rows = static_cast<unsigned>(logit_rows);
   if (world == 2) {

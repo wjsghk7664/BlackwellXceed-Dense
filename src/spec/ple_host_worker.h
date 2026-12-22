@@ -91,7 +91,6 @@ class HostRamPleWorker {
       pending_gen_[s] = submitted_gen_[s];
       done_gen_[s] = submitted_gen_[s];
       completed_[s].clear();
-      active_waiters_[s].clear();
     }
     th_ = std::thread([this] { run_loop(); });
   }
@@ -148,15 +147,6 @@ class HostRamPleWorker {
       return out;
     }
     if (!th_.joinable()) return {};
-    active_waiters_[s].push_back(target_gen);
-    struct WaiterGuard {
-      std::vector<uint64_t>& vec;
-      uint64_t gen;
-      ~WaiterGuard() {
-        auto pos = std::find(vec.begin(), vec.end(), gen);
-        if (pos != vec.end()) vec.erase(pos);
-      }
-    } guard{active_waiters_[s], target_gen};
     cv_done_.wait(lk, [&] {
       return completed_[s].find(target_gen) != completed_[s].end() ||
              done_gen_[s] >= target_gen ||
@@ -179,9 +169,28 @@ class HostRamPleWorker {
     return wait_generation(s, target);
   }
 
+  // Batch-barrier semantics: waits for all currently submitted jobs on both parity slots AND
+  // reclaims all completed generation entries `<= target` so repeated `submit()+submit()+wait_all()`
+  // loops never accumulate unbounded map nodes. Use `wait_generation(slot, gen)` instead when
+  // holding individual generation handles for delayed inspection.
   void wait_all() {
-    (void)wait_slot(0);
-    (void)wait_slot(1);
+    for (int s = 0; s < 2; ++s) {
+      std::unique_lock<std::mutex> lk(mu_);
+      const uint64_t target = submitted_gen_[s];
+      if (target == 0) continue;
+      if (th_.joinable()) {
+        cv_done_.wait(lk, [&] {
+          return done_gen_[s] >= target || (stop_ && !pending_[s] && !running_[s]);
+        });
+      }
+      auto& mp = completed_[s];
+      mp.erase(mp.begin(), mp.upper_bound(target));
+    }
+  }
+
+  size_t retained_completed_count() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return completed_[0].size() + completed_[1].size();
   }
 
  private:
@@ -315,7 +324,6 @@ class HostRamPleWorker {
   bool stop_ = false;
   Job jobs_[2]{};
   std::map<uint64_t, SlotResult> completed_[2];
-  std::vector<uint64_t> active_waiters_[2];
   bool pending_[2] = {false, false};
   bool running_[2] = {false, false};
   uint64_t pending_gen_[2] = {0, 0};

@@ -463,6 +463,31 @@ void test_ple_host_worker() {
       const auto rg = worker.wait_generation(0, g);
       CHECK(rg.ran && rg.err == nullptr, "R3 P1-4: intermediate generation preserved until consumed");
     }
+    CHECK(worker.retained_completed_count() == 0u,
+          "R3 P1-4: completed map empty after consuming all delayed generations");
+
+    // R4 Item 6 (bxd R3 P1-4): Repeated `submit()+submit()+wait_all()` MUST reclaim all completed entries!
+    for (int iter = 0; iter < 100; ++iter) {
+      HostRamPleWorker::Job w1;
+      w1.ids.push_back(3);
+      w1.dsts.push_back(dst1.data());
+      w1.ple_tab = table.data();
+      w1.ple_table_rows = kVocab;
+      w1.ple_row_bytes = kRowBytes;
+      (void)worker.submit(0, std::move(w1));
+
+      HostRamPleWorker::Job w2;
+      w2.ids.push_back(5);
+      w2.dsts.push_back(dst1.data());
+      w2.ple_tab = table.data();
+      w2.ple_table_rows = kVocab;
+      w2.ple_row_bytes = kRowBytes;
+      (void)worker.submit(0, std::move(w2));
+
+      worker.wait_all();
+    }
+    CHECK(worker.retained_completed_count() == 0u,
+          "R4 Item 6: wait_all() drains all completed entries with zero unbounded map growth");
   }
 
   worker.stop();
@@ -632,6 +657,13 @@ void test_paged_kv_diff_cow_collapse() {
     CHECK(unhash_pool.match_shared_prefix(chain33, {}, matched) == 0 &&
           unhash_pool.match_shared_prefix(tail17, {}, matched) == 0,
           "R2 3B: page after unhashed boundary NEVER registered on 33-token or 17-token query");
+    // R4 Item 7 (bxd R3 P1-5): Register a legitimate `[0 x 16]` page on slot 2, then verify `chain33`
+    // matches ONLY 16 tokens (strictly proving page 2 `tail16` was NEVER registered under H(H(0, zeros16), tail16)!).
+    const std::vector<int32_t> legit_zeros16(16, 0);
+    unhash_pool.prepare_write_range(2, 0, 16, ucows);
+    unhash_pool.commit_tokens(2, 0, legit_zeros16);
+    CHECK(unhash_pool.match_shared_prefix(chain33, {}, matched) == 16,
+          "R4 Item 7: unknown-parent tail16 never registered under chained zeros16 parent hash");
   }
 
   // R2 3C (vxd P1-5/P1-6, bxd P0-3/P1-13): Multimodal mm_tag preserved on BOTH sealed AND partial pages!
@@ -676,6 +708,58 @@ void test_paged_kv_diff_cow_collapse() {
           "R3 Item 4: partial unsealed multimodal page NEVER leaks into text-only cache after COW+commit");
     CHECK(mm_pool.match_shared_prefix(part_query, part_tags, matched_img) == 16,
           "R3 Item 4: partial unsealed multimodal page matches preserved kPartTag cleanly");
+
+    // R4 Item 5A (vxd R3 P1-4 / bxd R3 P0-2): Unhashed 15-tok page tagged via sole-owner self-attach
+    // persists `PhysBlock::mm_tag` for subsequent sharers AND rejects non-owner conflicting tag!
+    PagedKvPool mm_unsealed;
+    mm_unsealed.init(/*num_slots=*/3, /*max_context=*/64, /*total_blocks=*/10);
+    std::vector<int32_t> u_toks(16);
+    std::iota(u_toks.begin(), u_toks.end(), 900);
+    const uint64_t kSelfTag = 0x1122334455667788ULL;
+    const std::vector<uint64_t> self_tags = {kSelfTag};
+    mm_unsealed.prepare_write_range(0, 0, 15, mcows);
+    mm_unsealed.advance_seq_len_unhashed(0, 15);
+    const auto p_un = mm_unsealed.get_slot_pages(0);
+    bool threw_non_owner = false;
+    try {
+      mm_unsealed.attach_shared_prefix_pages(1, p_un, std::span<const int32_t>(u_toks).subspan(0, 15), self_tags);
+    } catch (const std::runtime_error&) {
+      threw_non_owner = true;
+    }
+    CHECK(threw_non_owner, "R4 Item 5A: non-owner cannot assign non-zero mm_tag to untagged unsealed page");
+    mm_unsealed.attach_shared_prefix_pages(0, p_un, std::span<const int32_t>(u_toks).subspan(0, 15), self_tags);
+    mm_unsealed.attach_shared_prefix_pages(1, p_un, std::span<const int32_t>(u_toks).subspan(0, 15));
+    mm_unsealed.prepare_write_range(1, 15, 1, mcows);
+    const std::vector<int32_t> u_last = {u_toks[15]};
+    mm_unsealed.commit_tokens(1, 15, u_last);
+    std::vector<int32_t> u_query(u_toks);
+    u_query.push_back(999);
+    CHECK(mm_unsealed.match_shared_prefix(u_query, {}, matched_text) == 0,
+          "R4 Item 5A: self-attached unsealed mm_tag preserved on PhysBlock (no text-only cache leak)");
+    CHECK(mm_unsealed.match_shared_prefix(u_query, self_tags, matched_img) == 16,
+          "R4 Item 5A: self-attached unsealed mm_tag matches tagged query cleanly");
+
+    // R4 Item 5B (bxd R3 P1-3): `truncate_slot(0, 14)` + explicit `tags={0}` resets partial page mm_tag to 0!
+    PagedKvPool mm_trunc;
+    mm_trunc.init(/*num_slots=*/2, /*max_context=*/64, /*total_blocks=*/6);
+    std::vector<int32_t> t_toks(15);
+    std::iota(t_toks.begin(), t_toks.end(), 1200);
+    mm_trunc.prepare_write_range(0, 0, 15, mcows);
+    mm_trunc.commit_tokens(0, 0, t_toks, self_tags);
+    mm_trunc.truncate_slot(0, 14);
+    const std::vector<int32_t> txt_tok = {1299};
+    const std::vector<uint64_t> zero_tags = {0ull};
+    mm_trunc.commit_tokens(0, 14, txt_tok, zero_tags);
+    t_toks[14] = 1299;
+    const auto p_tr = mm_trunc.get_slot_pages(0);
+    bool attached_zero_ok = true;
+    try {
+      mm_trunc.attach_shared_prefix_pages(1, p_tr, t_toks, zero_tags);
+    } catch (const std::runtime_error&) {
+      attached_zero_ok = false;
+    }
+    CHECK(attached_zero_ok,
+          "R4 Item 5B: explicit zero mm_tag after truncate_slot resets PhysBlock::mm_tag so text attach succeeds");
   }
 
   PagedKvPool tiny;
@@ -1023,6 +1107,103 @@ void test_batch_cohorts_and_scheduler_core() {
     CHECK(plans128.size() == 2 && plans128[0].use_cuda_graph && plans128[1].use_cuda_graph &&
           plans128[0].graph_bucket_r == 128 && plans128[1].graph_bucket_r == 16,
           "4D generic 128-row policy: splits 9x16 into 128+16 registered buckets (never unregistered 144)");
+
+    // R4 Item 4A (vxd R3 P1-3 / bxd R3 P1-1): Single-slot `max_backend_rows` sweep {1, 4, 8, 12, 16, 32}!
+    for (int cap : {1, 4, 8, 12, 16, 32}) {
+      BatchSchedulerConfig cs{};
+      cs.max_slots = 2;
+      cs.max_context = 256;
+      cs.total_phys_blocks = 32;
+      cs.max_graph_rows = 128;
+      cs.max_backend_rows = cap;
+      cs.free_vram_bytes = 8ull << 30;
+      cs.adaptive_k.enabled = false;
+      ContinuousBatchSchedulerCore ss(cs);
+      BatchSlotRequest r{};
+      r.prompt_tokens.assign(16, 44);
+      r.max_new_tokens = 32;
+      r.window_size = 16;
+      CHECK(ss.enqueue(r) != 0 && ss.admit_pending() == 1, "4A single-slot cap: admitted");
+      const auto pl = ss.plan_decode_cohorts();
+      CHECK(pl.size() == 1 && pl[0].verify_sizes.size() == 1, "4A single-slot cap: 1 plan emitted");
+      const int v0 = pl[0].verify_sizes[0];
+      const int expect = std::min(16, cap);
+      CHECK(v0 == expect && v0 <= cap && pl[0].block_b <= cap,
+            "4A single-slot cap: single slot verify_size & block_b strictly <= max_backend_rows");
+    }
+
+    // R4 Item 4B (bxd R3 P2-1): Extreme INT_MAX `max_new_tokens` clamps via int64_t without overflow!
+    {
+      BatchSchedulerConfig c_ov{};
+      c_ov.max_slots = 2;
+      c_ov.max_context = 32;
+      c_ov.total_phys_blocks = 2;
+      ContinuousBatchSchedulerCore s_ov(c_ov);
+      BatchSlotRequest r{};
+      r.prompt_tokens.assign(16, 55);
+      r.max_new_tokens = std::numeric_limits<int>::max();
+      r.window_size = 16;
+      CHECK(s_ov.enqueue(r) != 0 && s_ov.admit_pending() == 1,
+            "4B overflow: INT_MAX max_new_tokens safely clamped via int64_t");
+      const auto pl = s_ov.plan_decode_cohorts();
+      CHECK(pl.size() == 1 && pl[0].verify_sizes[0] <= 16, "4B overflow: plans safely within max_context");
+    }
+
+    // R4 Item 4C (bxd R3 P1-2): External `retain_pages()` COW cost reserved on admission + explicit exhaustion!
+    {
+      // (a) Admission reserves COW cost of an externally-retained partial page:
+      BatchSchedulerConfig c_cow{};
+      c_cow.max_slots = 2;
+      c_cow.max_context = 32;
+      c_cow.total_phys_blocks = 4;
+      ContinuousBatchSchedulerCore s_cow(c_cow);
+      BatchSlotRequest rc0{}, rc1{};
+      rc0.prompt_tokens.assign(15, 70);
+      rc0.max_new_tokens = 17;
+      rc0.window_size = 16;
+      rc1.prompt_tokens.assign(16, 80);
+      rc1.max_new_tokens = 16;
+      rc1.window_size = 16;
+      (void)s_cow.enqueue(rc0);
+      CHECK(s_cow.admit_pending() == 1, "4C(a): slot 0 admitted (15 tok -> 1 block)");
+      const auto p0_cow = s_cow.kv_pool().get_slot_pages(0);
+      s_cow.kv_pool().retain_pages(p0_cow);  // Pin partial page -> slot 0 now needs 2 blocks (1 COW + 1 new)!
+      (void)s_cow.enqueue(rc1);  // Needs 2 blocks, avail=3 -> 3 < 2 + 2 -> MUST NOT admit!
+      CHECK(s_cow.admit_pending() == 0 && s_cow.stats().queued_requests == 1,
+            "4C(a): admission accounts for externally-retained partial page COW cost");
+      s_cow.kv_pool().release_pages(p0_cow);
+
+      // (b) Exact Codex P1-2 repro: max_context=32, total_phys_blocks=2, 15-tok prompt, max_new_tokens=17,
+      //     external retain AFTER admission -> step 2 throws explicit runtime_error instead of silent empty stall!
+      BatchSchedulerConfig c_ex{};
+      c_ex.max_slots = 1;
+      c_ex.max_context = 32;
+      c_ex.total_phys_blocks = 2;
+      ContinuousBatchSchedulerCore s_ex(c_ex);
+      BatchSlotRequest re{};
+      re.prompt_tokens.assign(15, 91);
+      re.max_new_tokens = 17;
+      re.window_size = 16;
+      (void)s_ex.enqueue(re);
+      CHECK(s_ex.admit_pending() == 1, "4C(b): 15-tok request admitted on 2-block pool");
+      const auto p_ex = s_ex.kv_pool().get_slot_pages(0);
+      s_ex.kv_pool().retain_pages(p_ex);
+      const auto pl1 = s_ex.plan_decode_cohorts();
+      CHECK(pl1.size() == 1 && pl1[0].verify_sizes[0] == 1, "4C(b): step 1 schedules 1 token (COW clone)");
+      const std::vector<int32_t> one_tok(1, 92);
+      s_ex.commit_slot_step(0, one_tok, 1, false, false);
+      bool threw_exhausted = false;
+      try {
+        (void)s_ex.plan_decode_cohorts();
+      } catch (const std::runtime_error&) {
+        threw_exhausted = true;
+      }
+      CHECK(threw_exhausted, "4C(b): external retention starvation throws explicit runtime_error (no silent stall)");
+      s_ex.kv_pool().release_pages(p_ex);
+      const auto pl2 = s_ex.plan_decode_cohorts();
+      CHECK(pl2.size() == 1 && pl2[0].verify_sizes[0] == 16,
+            "4C(b): releasing retained page immediately restores decode progress");
+    }
   }
 }
 
@@ -1200,17 +1381,44 @@ void test_r1_numerical_invariants() {
           "R2 6A: symmetric `r + (a + b)` bit-identical on both TP2 ranks (eliminating `(r+a)+b` divergence)");
   }
 
-  // R3 Item 6 (bxd P0-4): PagedAttention SWA tree ring safety guard rejects insufficient ring slack.
+  // R3 Item 6 / R4 Item 1 (axd R4 P1-1, bxd R3 P0-1): Direct SWA ring safety for BOTH linear & tree verify!
   {
+    CHECK(axd::spec::paged_attn_swa_tree_ring_safe(
+              true, false, false, true, 2048, 2048, 3, 16),
+          "R4 Item 1: tree M=3 at short prefix=16 on 2048 SWA ring allowed");
+    CHECK(axd::spec::paged_attn_swa_tree_ring_safe(
+              true, false, false, true, 2048, 2048, 3, 128),
+          "R4 Item 1: tree M=3 at prefix=128 on 2048 SWA ring allowed");
+    CHECK(axd::spec::paged_attn_swa_tree_ring_safe(
+              true, false, false, true, 2048, 2048, 3, 2045),
+          "R4 Item 1: tree M=3 at exact boundary prefix=2045 (2045+3=2048) allowed");
+    CHECK(!axd::spec::paged_attn_swa_tree_ring_safe(
+              true, false, false, true, 2048, 2048, 3, 2046),
+          "R4 Item 1: tree M=3 at prefix=2046 (2046+3=2049 > 2048) rejected");
     CHECK(!axd::spec::paged_attn_swa_tree_ring_safe(
               true, false, false, true, 2048, 2048, 3, 2048),
-          "R3 Item 6: direct SWA ring (2048) with tree M=3 rejected (would overwrite live root history)");
+          "R3 Item 6: direct SWA ring (2048) with tree M=3 at prefix=2048 rejected");
     CHECK(axd::spec::paged_attn_swa_tree_ring_safe(
               true, false, false, true, 2048, 2050, 3, 2048),
-          "R3 Item 6: direct SWA ring (2050 >= 2048+3-1) accepted");
+          "R3 Item 6: direct SWA ring (2050 >= 2047+3) accepted");
     CHECK(axd::spec::paged_attn_swa_tree_ring_safe(
               true, true, false, true, 2048, 2048, 3, 2048),
           "R3 Item 6: explicit scratch d_cur_kv_slots accepted on 2048 SWA ring");
+    CHECK(!axd::spec::paged_attn_swa_tree_ring_safe(
+              false, false, false, true, 2048, 2048, 2, 2048),
+          "R4 Item 1 (bxd P0-1): linear verify M=2 at prefix=2048 on 2048 SWA ring rejected");
+    CHECK(!axd::spec::paged_attn_swa_tree_ring_safe(
+              false, false, false, true, 2048, 2048, 2, 2047),
+          "R4 Item 1: linear verify M=2 at prefix=2047 (2047+2=2049 > 2048) rejected");
+    CHECK(axd::spec::paged_attn_swa_tree_ring_safe(
+              false, false, false, true, 2048, 2048, 2, 2046),
+          "R4 Item 1: linear verify M=2 at prefix=2046 (2046+2=2048) allowed");
+    CHECK(axd::spec::paged_attn_swa_tree_ring_safe(
+              false, false, false, true, 2048, 2048, 1, 2048),
+          "R4 Item 1: single-token decode M=1 at prefix=2048 on 2048 SWA ring allowed");
+    CHECK(axd::spec::paged_attn_swa_tree_ring_safe(
+              false, false, false, true, 2048, 2049, 2, 2048),
+          "R4 Item 1: linear verify M=2 with ring_cap=2049 (>= 2047+2) allowed");
   }
 
   // R3 Item 7 (axd P0-2 / bxd P0-1): Heterogeneous SM consensus CTA count preserves bit-identical RMSNorm sum!
