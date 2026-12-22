@@ -922,42 +922,33 @@ inline void dispatch_ggml_typed_sm120(cudaStream_t stream,
                                       const GgmlIqLutBlob* luts) {
   if (!exact_fp32 && allow_tc && M >= 16 && d_x_f16 != nullptr && d_w_unpack_scratch != nullptr &&
       unpack_scratch_bytes >= static_cast<size_t>(K) * sizeof(__half) * 64) {
-    bool segs_aligned = true;
-    for (int s = 0; s < out_segs.nseg; ++s) {
-      const int seg_start = (s == 0) ? 0 : out_segs.end_row[s - 1];
-      const int seg_rows = out_segs.end_row[s] - seg_start;
-      if (out_segs.y[s] && seg_rows > 0 && ((seg_rows & 7) != 0 || (out_segs.ldy[s] & 7) != 0)) {
-        segs_aligned = false;
-        break;
-      }
-    }
-    if (segs_aligned) {
-      const int max_rows = static_cast<int>(unpack_scratch_bytes / (static_cast<size_t>(K) * sizeof(__half))) & ~63;
-      if (max_rows >= 64) {
-        __half* d_w_f16 = static_cast<__half*>(d_w_unpack_scratch);
-        const float beta = accumulate ? 1.0f : 0.0f;
-        const int ng = K >> 5;
-        bool all_ok = true;
-        for (int s = 0; s < out_segs.nseg && all_ok; ++s) {
-          const int seg_start = (s == 0) ? 0 : out_segs.end_row[s - 1];
-          const int seg_rows = out_segs.end_row[s] - seg_start;
-          float* seg_y = out_segs.y[s];
-          const int seg_ldy = out_segs.ldy[s];
-          if (!seg_y || seg_rows <= 0) continue;
-          for (int r0 = 0; r0 < seg_rows; r0 += max_rows) {
-            const int n_strip = std::min(max_rows, seg_rows - r0);
-            const int up_grid = std::min(2048, (n_strip * ng + 255) / 256);
-            const uint8_t* w_sub = d_w + static_cast<size_t>(seg_start + r0) * rb;
-            k_unpack_ggml_strip_f16<T><<<up_grid, 256, 0, stream>>>(w_sub, rb, n_strip, K, d_w_f16, luts);
-            if (!dynamic_cublas().gemm_f16_tn_f32(stream, n_strip, M, K, out_segs.scale[s],
-                                                  d_w_f16, K, d_x_f16, K, beta, seg_y + r0, seg_ldy)) {
-              all_ok = false;
-              break;
-            }
+    // cuBLAS `gemm_f16_tn_f32` natively handles arbitrary `seg_rows >= 1` (`K` is already multiple of 32),
+    // preventing tiny non-multiple-of-8 matrices (e.g. DFlash `Conv_Proj`) from falling back to scalar GEMV!
+    const int max_rows = static_cast<int>(unpack_scratch_bytes / (static_cast<size_t>(K) * sizeof(__half))) & ~63;
+    if (max_rows >= 64) {
+      __half* d_w_f16 = static_cast<__half*>(d_w_unpack_scratch);
+      const float beta = accumulate ? 1.0f : 0.0f;
+      const int ng = K >> 5;
+      bool all_ok = true;
+      for (int s = 0; s < out_segs.nseg && all_ok; ++s) {
+        const int seg_start = (s == 0) ? 0 : out_segs.end_row[s - 1];
+        const int seg_rows = out_segs.end_row[s] - seg_start;
+        float* seg_y = out_segs.y[s];
+        const int seg_ldy = out_segs.ldy[s];
+        if (!seg_y || seg_rows <= 0) continue;
+        for (int r0 = 0; r0 < seg_rows; r0 += max_rows) {
+          const int n_strip = std::min(max_rows, seg_rows - r0);
+          const int up_grid = std::min(2048, (n_strip * ng + 255) / 256);
+          const uint8_t* w_sub = d_w + static_cast<size_t>(seg_start + r0) * rb;
+          k_unpack_ggml_strip_f16<T><<<up_grid, 256, 0, stream>>>(w_sub, rb, n_strip, K, d_w_f16, luts);
+          if (!dynamic_cublas().gemm_f16_tn_f32(stream, n_strip, M, K, out_segs.scale[s],
+                                                d_w_f16, K, d_x_f16, K, beta, seg_y + r0, seg_ldy)) {
+            all_ok = false;
+            break;
           }
         }
-        if (all_ok) return;
       }
+      if (all_ok) return;
     }
   }
   const int grid = (N + 7) / 8;

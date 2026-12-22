@@ -18,14 +18,25 @@
 #include <vector>
 
 #include "core/error.h"
+#include "core/kv_mode.h"
+#include "engine/kv_page_pool.h"
 #include "model/dense_model.h"
+#include "model/lora.h"
 #include "plan/dense_planner.h"
 #include "ref/dense_ref.h"
 
 namespace axd::engine {
 
+class DualRankExecutor;
+
 inline constexpr int kMaxSpecWindow = 32;
+inline constexpr int kMaxBatchedSpecRows = 2048;
 inline constexpr int kPrefillChunkSize = 512;
+
+enum class EmbeddingPoolMode {
+  LastToken = 0,
+  Mean = 1,
+};
 
 struct EngineConfig {
   int device = 0;
@@ -34,7 +45,14 @@ struct EngineConfig {
   bool exact_fp32_fitq = false; // true = exact FP32 rotated FITQ on GPU & CPU, false = fast Tensor Core / dp4a + vpmaddubsw
   bool allow_imma = true;       // true = use Volta sm_70 FP16 WMMA or Ampere sm_80+ INT8 IMMA Tensor Core for M >= 8 & Prefill
   bool force_wmma_fp16 = false; // true = force Volta sm_70 FP16 WMMA Tensor Core path even on sm_80+ (for kcheck parity)
-  int kv_int8_override = -1;    // -1 = follow SplitPlan.opts.kv_fp8_or_q8, 0 = force FP16 KV, 1 = force INT8 KV
+  int kv_int8_override = -1;    // -1 = follow SplitPlan.opts, 0 = force FP16 KV, 1 = force INT8 KV
+  bool explicit_kv_mode = false;
+  vx::KvMode kv_mode = vx::KvMode::Int8;
+  int max_slots = 1;            // 1..128 concurrent continuous-batching slots (variable auto-cap or user-unlocked)
+  bool enable_paged_kv = false; // Dynamic 64-token Paged KV + Radix CoW Prefix Cache (auto-enabled when max_slots > 1)
+  std::vector<int> devices;     // Optional multi-GPU device list (e.g. {0, 1} for TP=2 or {0, 1, ...} with pipeline_parallel)
+  bool pipeline_parallel = false;
+  const model::BoundLoraSet* lora = nullptr; // Optional runtime GGUF LoRA sidecar set
   bool fast_bench_init = false; // true = skip transpose re-encoding when benchmarking synthetic full-31B footprint
   uint64_t reserved_vram_after_engine = 0;  // Optional VRAM reserved for post-init modules (e.g. VisionEncoder mmproj) so prefill max_batch doesn't starve them
 };
@@ -46,10 +64,62 @@ struct TreeWindow {
   std::vector<int32_t> parent;
 };
 
+struct BatchedSlotTree {
+  int slot_id = 0;
+  TreeWindow tree;
+};
+
+struct BatchedSlotCommit {
+  int slot_id = 0;
+  std::span<const int32_t> accepted_local_nodes;
+};
+
+struct GpuSpecInferSlotReq {
+  int32_t row_offset = 0;
+  int32_t node_count = 0;
+  int32_t max_accept_draft = 0;
+  int32_t early_reject_leaf = -1;
+  int32_t early_reject_step = -1;
+  int32_t sel_top_k = 0;
+  int32_t sparse_draft_offset = -1;  // >= 0 when sparse_ids / sparse_probs apply at `(sparse_draft_offset + step) * sel_top_k`
+  int32_t top_k = 0;
+  float temperature = 1.0f;
+  float top_p = 1.0f;
+  float min_p = 0.0f;
+  int32_t num_stop_ids = 0;
+  int32_t stop_ids[16] = {};
+  int32_t tokens[kMaxSpecWindow] = {};
+  int32_t parent[kMaxSpecWindow] = {};
+  int32_t node_stoch_step[kMaxSpecWindow] = {};
+  double u_draws[kMaxSpecWindow * 2] = {};
+};
+
+struct GpuSpecInferSlotOut {
+  int32_t accepted_len = 1;
+  int32_t accepted_nodes[kMaxSpecWindow] = {};
+  int32_t bonus_tok = 0;
+  int32_t u_consumed = 0;
+};
+
 struct Top20Row {
   static constexpr int kK = 20;
   float vals[kK] = {};
   int32_t ids[kK] = {};
+  float lse = 0.0f;  // Exact full-vocab row LogSumExp (`log(sum_v exp(logit_v))`) when `want_lse == true`
+};
+
+struct BatchedPrefillSlotChunk {
+  int slot_id = 0;
+  std::span<const int32_t> tokens;
+  std::span<const uint64_t> mm_hashes;
+  bool compute_last_logits = false;
+  bool need_host_logits = false;
+};
+
+struct BatchedPrefillSlotResult {
+  int32_t argmax_token = 0;
+  int32_t logit_row_index = -1;
+  Top20Row top20{};
 };
 
 struct EngineStats {
@@ -91,6 +161,7 @@ struct DecodeGraphKey {
   uint8_t last_token_logits_only = 0;
   uint8_t need_host_logits = 0;
   uint8_t want_top20 = 0;
+  uint8_t want_lse = 0;
   uint8_t has_taps = 0;
   uint8_t vtq_gpu_embd = 0;
   uint8_t kv_split_bucket = 0;
@@ -120,7 +191,8 @@ inline DecodeGraphKey make_decode_graph_key(int M,
                                             bool vtq_gpu_embd,
                                             uint8_t kv_split_bucket,
                                             bool skip_lm_head,
-                                            bool has_vision_bidir) noexcept {
+                                            bool has_vision_bidir,
+                                            bool want_lse = false) noexcept {
   DecodeGraphKey key{};
   key.M = M;
   key.has_slots_swa = has_slots_swa ? 1 : 0;
@@ -129,6 +201,7 @@ inline DecodeGraphKey make_decode_graph_key(int M,
   key.last_token_logits_only = last_token_logits_only ? 1 : 0;
   key.need_host_logits = need_host_logits ? 1 : 0;
   key.want_top20 = want_top20 ? 1 : 0;
+  key.want_lse = want_lse ? 1 : 0;
   key.has_taps = has_taps ? 1 : 0;
   key.vtq_gpu_embd = vtq_gpu_embd ? 1 : 0;
   key.kv_split_bucket = kv_split_bucket;
@@ -228,6 +301,18 @@ class HybridDenseEngine {
   int seq_len() const;
   int device() const;
   bool uses_int8_kv() const;
+  vx::KvMode kv_mode() const;
+  int max_slots() const;
+  int max_batched_spec_rows() const;
+  int max_per_slot_prefill_chunk() const;
+  bool supports_gpu_specinfer() const;
+  bool uses_paged_kv() const;
+  bool is_tp2() const;
+  bool is_pipeline_parallel() const;
+  int num_devices() const;
+  DualRankExecutor* tp2_executor() const;
+  const KvPagePool* kv_pool() const;
+  KvPoolStats kv_pool_stats() const;
   const model::DenseModelSpec& spec() const;
   const plan::SplitPlan& split_plan() const;
   const EngineStats& stats() const;
@@ -237,21 +322,80 @@ class HybridDenseEngine {
   // Optional `mm_spans` inject pre-encoded multimodal embeddings directly into `inputs_embeds` after text embedding.
   int32_t prefill(std::span<const int32_t> prompt_tokens,
                   float* last_logits_out = nullptr,
-                  std::span<const MultimodalEmbedSpan> mm_spans = {});
+                  std::span<const MultimodalEmbedSpan> mm_spans = {},
+                  Top20Row* last_top20_out = nullptr,
+                  bool want_lse = false);
+
+  // Multi-Slot Paged KV + Radix CoW Shared-Prefix Operations (`slot_id in [0, max_slots())`):
+  void release_slot(int slot_id);
+  void truncate_slot(int slot_id, int new_seq_len);
+  int slot_seq_len(int slot_id) const;
+  bool fork_slot(int src_slot, int dst_slot);
+  void cache_slot_swa_snapshot(int slot_id);
+  KvPrefixMatch match_and_bind_slot_prefix(int slot_id,
+                                           std::span<const int32_t> prompt_tokens,
+                                           std::span<const uint64_t> pos_mm_hashes = {},
+                                           int max_match_cap = -1);
+
+  int32_t prefill_slot_chunk(int slot_id,
+                             std::span<const int32_t> chunk_tokens,
+                             bool compute_last_logits,
+                             float* last_logits_out = nullptr,
+                             Top20Row* last_top20_out = nullptr,
+                             bool want_lse = false,
+                             std::span<const MultimodalEmbedSpan> chunk_mm_spans = {},
+                             std::span<const uint64_t> chunk_mm_hashes = {});
+
+  bool can_batched_prefill_slots() const;
+  void prefill_batched_slot_chunks(std::span<const BatchedPrefillSlotChunk> chunks,
+                                   BatchedPrefillSlotResult* results_out,
+                                   float* packed_last_logits_out = nullptr,
+                                   bool want_top20 = false,
+                                   bool want_lse = false,
+                                   int* chunk_row_offsets_out = nullptr);
+
+  int32_t prefill_slot(int slot_id,
+                       std::span<const int32_t> prompt_tokens,
+                       float* last_logits_out = nullptr,
+                       std::span<const MultimodalEmbedSpan> mm_spans = {},
+                       Top20Row* last_top20_out = nullptr,
+                       bool want_lse = false);
 
   // Single-token decode step (`M = 1`): commits `token_id` at `seq_len()`, returns greedy argmax next token,
   // and optionally copies `[n_vocab]` logits to `logits_out`.
   int32_t decode_one(int32_t token_id, float* logits_out = nullptr);
 
   // Speculative Tree Window Verification (`M = 1..32`):
-  // When `top20_out != nullptr`, computes exact GPU Top-20 `(val, id)` per node (`2.5 KB` D2H, zero full-vocab D2H!).
+  // When `top20_out != nullptr`, computes exact GPU Top-20 `(val, id)` (+ optional `lse`) per node.
   void evaluate_tree(const TreeWindow& tree,
                      int32_t* argmax_per_node,
                      float* logits_out = nullptr,
-                     Top20Row* top20_out = nullptr);
+                     Top20Row* top20_out = nullptr,
+                     bool want_lse = false);
 
   // Commits the accepted chain `accepted_nodes[0 .. K-1]` from the most recent `evaluate_tree()` call into canonical KV slots.
   void commit_tree_path(std::span<const int32_t> accepted_nodes);
+
+  // 1-Pass Multi-Slot Continuous-Batched Speculative Tree Verification (`sum M_b <= max_batched_spec_rows()` across `B = 1..16` slots in ONE weight read!):
+  void evaluate_batched_trees(std::span<const BatchedSlotTree> slot_trees,
+                              int32_t* argmax_out,
+                              float* logits_out = nullptr,
+                              Top20Row* top20_out = nullptr,
+                              bool want_lse = false);
+
+  // 100% GPU-Resident Lossless SpecInfer Multi-Branch Tree Rejection Sampler (`T > 0`, 0 full-vocab D2H copy):
+  bool verify_specinfer_trees_gpu(std::span<const GpuSpecInferSlotReq> reqs,
+                                  std::span<const int32_t> sparse_ids,
+                                  std::span<const float> sparse_probs,
+                                  GpuSpecInferSlotOut* out);
+
+  bool commit_batched_trees(std::span<const BatchedSlotCommit> commits);
+
+  // Extracts last-token or mean-pooled post-`output_norm` hidden state embedding (`[n_embd]` FP32, optionally L2-normalized).
+  std::vector<float> extract_embeddings(std::span<const int32_t> tokens,
+                                        EmbeddingPoolMode pool_mode = EmbeddingPoolMode::LastToken,
+                                        bool l2_normalize = true,
+                                        int slot_id = 0);
 
   // Configures 0-indexed target layer exit taps (e.g. `{1, 12, 23, 35, 46, 57}` for Gemma 4 31B DFlash).
   // When `min_prefill_tap_pos > 0`, prefill chunks strictly before `min_prefill_tap_pos` skip tap packing & sync.
@@ -261,16 +405,22 @@ class HybridDenseEngine {
 
   // Device pointer to `[M, num_taps * n_embd]` BF16 (`uint16_t`) concatenated hidden states from the last step.
   const uint16_t* tap_buffer_bf16() const;
+  const uint16_t* tap_buffer_bf16_rank(int rank) const;
   int tap_concat_dim() const;
 
   // Read-only VRAM LM head & zero-copy GPU token embedding views + raw host token embedding helper for DFlash sharing.
   SharedHeadView shared_output_head() const;
+  SharedHeadView shared_output_head_shard(int rank) const;
   SharedHeadView shared_token_embedding() const;
   void dequant_token_embedding(int32_t token_id, float* out_f32, float scale) const;
 
  private:
   struct Impl;
+  struct Tp2Impl;
+  struct PpImpl;
   std::unique_ptr<Impl> impl_;
+  std::unique_ptr<Tp2Impl> tp2_;
+  std::unique_ptr<PpImpl> pp_;
 };
 
 }  // namespace axd::engine

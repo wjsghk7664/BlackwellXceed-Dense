@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(BlackwellXceedDense VERSION 0.3.0 LANGUAGES CXX)
+project(BlackwellXceedDense VERSION 0.3.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -104,6 +104,9 @@ if(BXD_CUDA)
   set(CMAKE_CUDA_STANDARD 20)
   set(CMAKE_CUDA_STANDARD_REQUIRED ON)
   set(CMAKE_CUDA_EXTENSIONS OFF)
+  if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.3")
+    add_compile_options("$<$<COMPILE_LANGUAGE:CUDA>:--threads=0;--split-compile=8;-Xptxas=--split-compile=8>")
+  endif()
   if(UNIX AND EXISTS "${CUDAToolkit_LIBRARY_DIR}/libcudart_static.a")
     get_target_property(_bxd_cudart_loc CUDA::cudart_static IMPORTED_LOCATION)
     if(_bxd_cudart_loc AND EXISTS "${_bxd_cudart_loc}")
@@ -155,11 +158,14 @@ add_library(bxdhost STATIC
   src/core/ggml_types.cpp
   src/core/json.cpp
   src/gguf/gguf.cpp
+  src/gguf/gguf_writer.cpp
   src/probe/probe_host.cpp
   src/quant/dequant.cpp
   src/tokenizer/tokenizer.cpp
   src/model/dense_model.cpp
+  src/model/lora.cpp
   src/plan/dense_planner.cpp
+  src/engine/kv_page_pool.cpp
   src/kern/cpu_fitq_avx2.cpp
   src/spec/json_grammar.cpp
   src/spec/prose.cpp
@@ -169,7 +175,7 @@ add_library(bxdhost STATIC
 )
 target_include_directories(bxdhost PUBLIC src third_party)
 if(WIN32)
-  target_link_libraries(bxdhost PUBLIC synchronization ws2_32 shell32)
+  target_link_libraries(bxdhost PUBLIC synchronization ws2_32 shell32 winhttp secur32 crypt32)
 else()
   find_package(Threads REQUIRED)
   target_link_libraries(bxdhost PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
@@ -182,6 +188,8 @@ if(BXD_CUDA)
     src/quant/fitq_encoder_128.cu
     src/quant/vtq_encoder_sm70.cu
     src/engine/hybrid_engine.cu
+    src/engine/tp2_engine.cu
+    src/engine/pp_engine.cu
     src/vision/vision_encoder.cu
     src/spec/dflash_drafter.cu
     src/spec/speculative.cpp

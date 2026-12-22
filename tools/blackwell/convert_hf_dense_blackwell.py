@@ -33,7 +33,9 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "fitq128"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "vtq128"))
 from convert_hf_gemma4_fitq import (  # noqa: E402
+    GGML_F16,
     GGML_F32,
+    VT_INT32,
     add_unit_offset_f32_bytes,
     align_up,
     bf16_bytes_to_f32_bytes,
@@ -48,6 +50,41 @@ from convert_hf_gemma4_fitq import (  # noqa: E402
 from convert_hf_dense_vtq import VTQ_TYPES, load_vtq_encoder_lib  # noqa: E402
 
 GGML_NVFP4 = 40  # 64 elems / 36 B: [4B UE4M3 scales][32B packed E2M1 nibbles]
+VT_UINT16 = 2
+
+
+def parse_split_size_bytes(spec: str) -> int:
+    s = (spec or "").strip()
+    if not s or s in ("0", "none", "off"):
+        return 0
+    i = 0
+    while i < len(s) and (s[i].isdigit() or s[i] == "."):
+        i += 1
+    if i == 0:
+        raise ValueError(f"Invalid --split-max-size '{spec}'")
+    val = float(s[:i])
+    if val <= 0.0:
+        return 0
+    unit = s[i:].strip().upper()
+    mults = {
+        "": 1,
+        "B": 1,
+        "K": 1024,
+        "KB": 1024,
+        "KIB": 1024,
+        "M": 1024**2,
+        "MB": 1024**2,
+        "MIB": 1024**2,
+        "G": 1024**3,
+        "GB": 1024**3,
+        "GIB": 1024**3,
+        "T": 1024**4,
+        "TB": 1024**4,
+        "TIB": 1024**4,
+    }
+    if unit not in mults:
+        raise ValueError(f"Unknown unit '{unit}' in --split-max-size '{spec}'")
+    return int(round(val * mults[unit]))
 
 PRESETS = {
     "nvfp4": {
@@ -311,7 +348,9 @@ def main():
     ap.add_argument("--name", default="", help="Optional GGUF general.name override")
     ap.add_argument("--lib", "--dll", dest="lib", default="", help="Path to libvtq_encoder.so / vtq_encoder.dll")
     ap.add_argument("--device", type=int, default=0, help="CUDA device ID for VTQ GPU encoding")
+    ap.add_argument("--split-max-size", default="0", help="Max shard size for split GGUF (e.g. 20G, 4G; 0 = single file)")
     args = ap.parse_args()
+    split_max_bytes = parse_split_size_bytes(args.split_max_size)
 
     pr = PRESETS[args.preset]
     attn_t = args.attn_type or pr["attn"]
@@ -403,9 +442,13 @@ def main():
         ncols = int(shape[1]) * 2 if src_is_nvfp4 else int(shape[1])
         n_elems = nrows * ncols
 
-        if target_tier == "NVFP4":
-            if (ncols % 64) != 0:
-                raise ValueError(f"NVFP4 requires ncols%64==0, got {ncols} for {hf_name}")
+        eff_tier = target_tier
+        if eff_tier in VTQ_TYPES and (ncols % 128) != 0:
+            eff_tier = "NVFP4" if (ncols % 64) == 0 else "F16"
+        if eff_tier == "NVFP4" and (ncols % 64) != 0:
+            eff_tier = "F16"
+
+        if eff_tier == "NVFP4":
             entry = {
                 "kind": "weight",
                 "hf_name": hf_name,
@@ -438,10 +481,8 @@ def main():
                     "dst_type": GGML_F32,
                     "dst_nbytes": 4,
                 })
-        elif target_tier in VTQ_TYPES:
-            if (ncols % 128) != 0:
-                raise ValueError(f"VTQ requires ncols%128==0, got {ncols} for {hf_name}")
-            dst_type, blk_bytes = VTQ_TYPES[target_tier]
+        elif eff_tier in VTQ_TYPES:
+            dst_type, blk_bytes = VTQ_TYPES[eff_tier]
             plan.append({
                 "kind": "weight",
                 "hf_name": hf_name,
@@ -452,13 +493,28 @@ def main():
                 "src_is_nvfp4": src_is_nvfp4,
                 "sc_key": sc_key if src_is_nvfp4 else "",
                 "sc2_key": sc2_key if src_is_nvfp4 else "",
-                "target_tier": target_tier,
+                "target_tier": eff_tier,
                 "dst_type": dst_type,
                 "blk_bytes": blk_bytes,
                 "dst_nbytes": (n_elems // 128) * blk_bytes,
             })
+        elif eff_tier == "F16":
+            plan.append({
+                "kind": "weight",
+                "hf_name": hf_name,
+                "gguf_name": gguf_name,
+                "gguf_shape": [ncols, nrows],
+                "nrows": nrows,
+                "ncols": ncols,
+                "src_is_nvfp4": src_is_nvfp4,
+                "sc_key": sc_key if src_is_nvfp4 else "",
+                "sc2_key": sc2_key if src_is_nvfp4 else "",
+                "target_tier": "F16",
+                "dst_type": GGML_F16,
+                "dst_nbytes": n_elems * 2,
+            })
         else:
-            raise ValueError(f"Unsupported target tier: {target_tier}")
+            raise ValueError(f"Unsupported target tier: {eff_tier}")
         return True
 
     head_hf = "lm_head.weight" if "lm_head.weight" in tensors else (prefix + "lm_head.weight")
@@ -472,6 +528,11 @@ def main():
         raise KeyError(f"Missing {prefix}norm.weight")
     if not tied and has_separate_head:
         add_weight_2d(head_hf, "output.weight", head_t)
+
+    # Gemma 4 Edge (`E2B` / `E4B`) Per-Layer Embeddings (`PLE`):
+    add_weight_2d(prefix + "embed_tokens_per_layer.weight", "per_layer_token_embd.weight", embd_t)
+    add_weight_2d(prefix + "per_layer_model_projection.weight", "per_layer_model_proj.weight", attn_t)
+    add_norm_tensor(prefix + "per_layer_projection_norm.weight", "per_layer_proj_norm.weight", centered_norm=centered_final_norm)
 
     qk_scale = float(tcfg.get("qk_scale_factor", 3.87))
     for l in range(n_layer):
@@ -506,6 +567,11 @@ def main():
         add_weight_2d(lp + "mlp.gate_proj.weight", f"blk.{l}.ffn_gate.weight", cur_ffn_t)
         add_weight_2d(lp + "mlp.up_proj.weight", f"blk.{l}.ffn_up.weight", cur_ffn_t)
         add_weight_2d(lp + "mlp.down_proj.weight", f"blk.{l}.ffn_down.weight", cur_ffn_t)
+
+        # Gemma 4 Edge (`E2B` / `E4B`) per-layer PLE projections & post-norm:
+        add_weight_2d(lp + "per_layer_input_gate.weight", f"blk.{l}.inp_gate.weight", attn_t)
+        add_weight_2d(lp + "per_layer_projection.weight", f"blk.{l}.proj.weight", attn_t)
+        add_norm_tensor(lp + "post_per_layer_input_norm.weight", f"blk.{l}.post_norm.weight", centered_norm=centered_layer_norm)
 
     # Exact Constant-RMS Norm Absorption for Llama/Qwen/Mistral BF16/F16 layers (skips pre-quantized ModelOpt NVFP4!)
     if not centered_layer_norm and arch in ("llama", "mistral", "qwen2", "qwen3", "phi3", "exaone"):
@@ -556,138 +622,205 @@ def main():
                 flush=True,
             )
 
-    cur_off = 0
-    for p in plan:
-        cur_off = align_up(cur_off, 32)
-        p["dst_offset"] = cur_off
-        cur_off += p["dst_nbytes"]
-
-    vram_b = sum(p["dst_nbytes"] for p in plan if (tied or not p["gguf_name"].startswith("token_embd.weight")))
+    total_est_bytes = sum(align_up(p["dst_nbytes"], 32) for p in plan)
+    vram_b = sum(
+        p["dst_nbytes"]
+        for p in plan
+        if not p["gguf_name"].startswith("per_layer_token_embd.weight")
+        and (tied or not p["gguf_name"].startswith("token_embd.weight"))
+    )
     print(
         f"[Blackwell Plan] arch={arch} preset={args.preset} ({len(plan)} tensors) -> {out_path}\n"
-        f"  File = {cur_off / (1024**3):.2f} GiB | VRAM weights = {vram_b / (1024**3):.2f} GiB (tied={tied})\n"
+        f"  File = {total_est_bytes / (1024**3):.2f} GiB | VRAM weights = {vram_b / (1024**3):.2f} GiB (tied={tied})\n"
         f"  Attn={attn_t}, GlobFFN={gffn_t}, LocFFN={ffn_t}, Head={head_t}, Embd={eff_embd_t}",
         flush=True,
     )
 
+    # Partition plan into 1 or N shards (`--split-max-size`):
+    groups = []
+    i_p = 0
+    while i_p < len(plan):
+        j_p = i_p + 1
+        pname = plan[i_p]["gguf_name"]
+        while j_p < len(plan) and plan[j_p]["gguf_name"] in (pname + ".scale2", pname + ".input_scale"):
+            j_p += 1
+        groups.append((i_p, j_p, sum(align_up(plan[k]["dst_nbytes"], 32) for k in range(i_p, j_p))))
+        i_p = j_p
+
+    shard_ranges = []
+    if split_max_bytes <= 0 or len(groups) <= 1:
+        shard_ranges.append((0, len(plan)))
+    else:
+        cur_t0 = 0
+        cur_b = 1024 * 1024
+        for g0, g1, gb in groups:
+            if g0 > cur_t0 and cur_b + gb > split_max_bytes:
+                shard_ranges.append((cur_t0, g0))
+                cur_t0 = g0
+                cur_b = 16384
+            cur_b += gb
+        shard_ranges.append((cur_t0, len(plan)))
+
+    n_shards = len(shard_ranges)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = out_path.with_name(f"{out_path.name}.tmp.{os.getpid()}")
+    stem = out_path.name[:-5] if out_path.name.lower().endswith(".gguf") else out_path.name
+    final_paths = (
+        [out_path]
+        if n_shards == 1
+        else [out_path.with_name(f"{stem}-{s + 1:05d}-of-{n_shards:05d}.gguf") for s in range(n_shards)]
+    )
+    tmp_paths = [fp.with_name(f"{fp.name}.tmp.{os.getpid()}") for fp in final_paths]
     t0 = time.time()
     file_cache = {}
     vtq_sqnr_sum, vtq_count, nvfp4_copied, nvfp4_quantized = 0.0, 0, 0, 0
 
     try:
-        with open(tmp_path, "wb", buffering=16 * 1024 * 1024) as out:
-            hdr_buf = bytearray()
-            hdr_buf += b"GGUF"
-            hdr_buf += struct.pack("<IQQ", 3, len(plan), len(kvs))
+        for s_idx, (t_beg, t_end) in enumerate(shard_ranges):
+            sub_plan = plan[t_beg:t_end]
+            cur_off = 0
+            for p in sub_plan:
+                cur_off = align_up(cur_off, 32)
+                p["dst_offset"] = cur_off
+                cur_off += p["dst_nbytes"]
 
-            class _BW:
-                def write(self, b):
-                    hdr_buf.extend(b)
+            shard_kvs = []
+            if n_shards > 1:
+                shard_kvs.append(("split.no", VT_UINT16, struct.pack("<H", s_idx)))
+                shard_kvs.append(("split.count", VT_UINT16, struct.pack("<H", n_shards)))
+                shard_kvs.append(("split.tensors.count", VT_INT32, struct.pack("<i", len(plan))))
+            if s_idx == 0:
+                shard_kvs.extend(kvs)
+            else:
+                shard_kvs.extend(kv for kv in kvs if kv[0] in ("general.architecture", "general.alignment"))
 
-            bw = _BW()
-            for k, vt, payload in kvs:
-                write_kv(bw, k, vt, payload)
-            for p in plan:
-                write_str(bw, p["gguf_name"])
-                bw.write(struct.pack("<I", len(p["gguf_shape"])))
-                for dim in p["gguf_shape"]:
-                    bw.write(struct.pack("<Q", dim))
-                bw.write(struct.pack("<IQ", p["dst_type"], p["dst_offset"]))
+            with open(tmp_paths[s_idx], "wb", buffering=16 * 1024 * 1024) as out:
+                hdr_buf = bytearray()
+                hdr_buf += b"GGUF"
+                hdr_buf += struct.pack("<IQQ", 3, len(sub_plan), len(shard_kvs))
 
-            out.write(hdr_buf)
-            data_start = align_up(len(hdr_buf), 32)
-            if data_start > len(hdr_buf):
-                out.write(b"\x00" * (data_start - len(hdr_buf)))
+                class _BW:
+                    def write(self, b):
+                        hdr_buf.extend(b)
 
-            cur_pos = 0
-            for idx, p in enumerate(plan):
-                if p["dst_offset"] > cur_pos:
-                    out.write(b"\x00" * (p["dst_offset"] - cur_pos))
-                    cur_pos = p["dst_offset"]
+                bw = _BW()
+                for k, vt, payload in shard_kvs:
+                    write_kv(bw, k, vt, payload)
+                for p in sub_plan:
+                    write_str(bw, p["gguf_name"])
+                    bw.write(struct.pack("<I", len(p["gguf_shape"])))
+                    for dim in p["gguf_shape"]:
+                        bw.write(struct.pack("<Q", dim))
+                    bw.write(struct.pack("<IQ", p["dst_type"], p["dst_offset"]))
 
-                kind = p["kind"]
-                if kind == "synth":
-                    data = p["raw_bytes"]
-                elif kind == "norm":
-                    raw, dtype, _ = read_raw(tensors, p["hf_name"], file_cache)
-                    n = p["n_elems"]
-                    if dtype == "BF16":
-                        f32b = bf16_bytes_to_f32_bytes(raw, n)
-                    elif dtype == "F16":
-                        f32b = fp16_bytes_to_f32_bytes(raw, n)
-                    else:
-                        f32b = raw[: n * 4]
-                    data = add_unit_offset_f32_bytes(f32b, n) if p["centered_norm"] else f32b
-                elif kind == "scalar_copy":
-                    val = read_scalar_f32(tensors, p["hf_name"], file_cache)
-                    data = struct.pack("<f", val)
-                elif kind == "scale2_ref":
-                    val = p["parent"]["resolved_scale2"]
-                    data = struct.pack("<f", val)
-                elif kind == "weight":
-                    nrows, ncols = p["nrows"], p["ncols"]
-                    if p["target_tier"] == "NVFP4":
-                        if p["src_is_nvfp4"]:
-                            w_raw, _, _ = read_raw(tensors, p["hf_name"], file_cache)
-                            sc_raw, _, _ = read_raw(tensors, p["sc_key"], file_cache)
-                            s2 = read_scalar_f32(tensors, p["sc2_key"], file_cache)
-                            data = pack_modelopt_nvfp4_to_ggml(w_raw, sc_raw, nrows, ncols)
-                            p["resolved_scale2"] = s2
-                            nvfp4_copied += 1
+                out.write(hdr_buf)
+                data_start = align_up(len(hdr_buf), 32)
+                if data_start > len(hdr_buf):
+                    out.write(b"\x00" * (data_start - len(hdr_buf)))
+
+                cur_pos = 0
+                for local_idx, p in enumerate(sub_plan):
+                    idx = t_beg + local_idx
+                    if p["dst_offset"] > cur_pos:
+                        out.write(b"\x00" * (p["dst_offset"] - cur_pos))
+                        cur_pos = p["dst_offset"]
+
+                    kind = p["kind"]
+                    if kind == "synth":
+                        data = p["raw_bytes"]
+                    elif kind == "norm":
+                        raw, dtype, _ = read_raw(tensors, p["hf_name"], file_cache)
+                        n = p["n_elems"]
+                        if dtype == "BF16":
+                            f32b = bf16_bytes_to_f32_bytes(raw, n)
+                        elif dtype == "F16":
+                            f32b = fp16_bytes_to_f32_bytes(raw, n)
                         else:
-                            raw, dtype, _ = read_raw(tensors, p["hf_name"], file_cache)
-                            data, s2 = quantize_raw_to_ggml_nvfp4_chunked(
-                                raw, dtype, nrows, ncols, col_scale=p.get("fold_col_scale")
-                            )
-                            p["resolved_scale2"] = s2
-                            nvfp4_quantized += 1
-                    else:
-                        if p["src_is_nvfp4"]:
-                            w_raw, _, _ = read_raw(tensors, p["hf_name"], file_cache)
-                            sc_raw, _, _ = read_raw(tensors, p["sc_key"], file_cache)
-                            s2 = read_scalar_f32(tensors, p["sc2_key"], file_cache)
-                            arr = dequant_modelopt_nvfp4_to_f32(w_raw, sc_raw, s2, nrows, ncols)
-                            data, sqnr = encode_raw_or_f32_to_vtq(enc_lib, args.device, p["dst_type"], p["blk_bytes"], arr, "F32", nrows * ncols)
-                        else:
-                            raw, dtype, _ = read_raw(tensors, p["hf_name"], file_cache)
-                            fold_scale = p.get("fold_col_scale")
-                            if fold_scale is not None:
+                            f32b = raw[: n * 4]
+                        data = add_unit_offset_f32_bytes(f32b, n) if p["centered_norm"] else f32b
+                    elif kind == "scalar_copy":
+                        val = read_scalar_f32(tensors, p["hf_name"], file_cache)
+                        data = struct.pack("<f", val)
+                    elif kind == "scale2_ref":
+                        val = p["parent"]["resolved_scale2"]
+                        data = struct.pack("<f", val)
+                    elif kind == "weight":
+                        nrows, ncols = p["nrows"], p["ncols"]
+                        if p["target_tier"] == "NVFP4":
+                            if p["src_is_nvfp4"]:
+                                w_raw, _, _ = read_raw(tensors, p["hf_name"], file_cache)
+                                sc_raw, _, _ = read_raw(tensors, p["sc_key"], file_cache)
+                                s2 = read_scalar_f32(tensors, p["sc2_key"], file_cache)
+                                data = pack_modelopt_nvfp4_to_ggml(w_raw, sc_raw, nrows, ncols)
+                                p["resolved_scale2"] = s2
+                                nvfp4_copied += 1
+                            else:
+                                raw, dtype, _ = read_raw(tensors, p["hf_name"], file_cache)
+                                data, s2 = quantize_raw_to_ggml_nvfp4_chunked(
+                                    raw, dtype, nrows, ncols, col_scale=p.get("fold_col_scale")
+                                )
+                                p["resolved_scale2"] = s2
+                                nvfp4_quantized += 1
+                        elif p["target_tier"] == "F16":
+                            if p["src_is_nvfp4"]:
+                                w_raw, _, _ = read_raw(tensors, p["hf_name"], file_cache)
+                                sc_raw, _, _ = read_raw(tensors, p["sc_key"], file_cache)
+                                s2 = read_scalar_f32(tensors, p["sc2_key"], file_cache)
+                                arr = dequant_modelopt_nvfp4_to_f32(w_raw, sc_raw, s2, nrows, ncols)
+                            else:
+                                raw, dtype, _ = read_raw(tensors, p["hf_name"], file_cache)
                                 arr = raw_strip_to_f32(raw, dtype, nrows, ncols)
-                                arr = np.ascontiguousarray(arr * fold_scale[None, :], dtype=np.float32)
+                                fold_scale = p.get("fold_col_scale")
+                                if fold_scale is not None:
+                                    arr = arr * fold_scale[None, :]
+                            data = arr.astype("<f2").tobytes()
+                        else:
+                            if p["src_is_nvfp4"]:
+                                w_raw, _, _ = read_raw(tensors, p["hf_name"], file_cache)
+                                sc_raw, _, _ = read_raw(tensors, p["sc_key"], file_cache)
+                                s2 = read_scalar_f32(tensors, p["sc2_key"], file_cache)
+                                arr = dequant_modelopt_nvfp4_to_f32(w_raw, sc_raw, s2, nrows, ncols)
                                 data, sqnr = encode_raw_or_f32_to_vtq(enc_lib, args.device, p["dst_type"], p["blk_bytes"], arr, "F32", nrows * ncols)
                             else:
-                                data, sqnr = encode_raw_or_f32_to_vtq(enc_lib, args.device, p["dst_type"], p["blk_bytes"], raw, dtype, nrows * ncols)
-                        vtq_sqnr_sum += sqnr
-                        vtq_count += 1
-                else:
-                    raise RuntimeError(f"Unknown plan kind {kind}")
+                                raw, dtype, _ = read_raw(tensors, p["hf_name"], file_cache)
+                                fold_scale = p.get("fold_col_scale")
+                                if fold_scale is not None:
+                                    arr = raw_strip_to_f32(raw, dtype, nrows, ncols)
+                                    arr = np.ascontiguousarray(arr * fold_scale[None, :], dtype=np.float32)
+                                    data, sqnr = encode_raw_or_f32_to_vtq(enc_lib, args.device, p["dst_type"], p["blk_bytes"], arr, "F32", nrows * ncols)
+                                else:
+                                    data, sqnr = encode_raw_or_f32_to_vtq(enc_lib, args.device, p["dst_type"], p["blk_bytes"], raw, dtype, nrows * ncols)
+                            vtq_sqnr_sum += sqnr
+                            vtq_count += 1
+                    else:
+                        raise RuntimeError(f"Unknown plan kind {kind}")
 
-                assert len(data) == p["dst_nbytes"], f"Size mismatch on {p['gguf_name']}: {len(data)} != {p['dst_nbytes']}"
-                out.write(data)
-                cur_pos += len(data)
-                if (idx + 1) % 80 == 0 or (idx + 1) == len(plan):
-                    dt = time.time() - t0
-                    mean_sqnr = (vtq_sqnr_sum / vtq_count) if vtq_count else 0.0
-                    print(
-                        f"  [{idx + 1}/{len(plan)}] {cur_pos / (1024**3):.2f} GiB | {dt:.1f}s "
-                        f"| nvfp4_copy={nvfp4_copied} nvfp4_q={nvfp4_quantized} vtq={vtq_count} (SQNR={mean_sqnr:.2f} dB)",
-                        flush=True,
-                    )
-        os.replace(tmp_path, out_path)
+                    assert len(data) == p["dst_nbytes"], f"Size mismatch on {p['gguf_name']}: {len(data)} != {p['dst_nbytes']}"
+                    out.write(data)
+                    cur_pos += len(data)
+                    if (idx + 1) % 80 == 0 or (idx + 1) == len(plan):
+                        dt = time.time() - t0
+                        mean_sqnr = (vtq_sqnr_sum / vtq_count) if vtq_count else 0.0
+                        print(
+                            f"  [{idx + 1}/{len(plan)}] shard {s_idx + 1}/{n_shards} ({cur_pos / (1024**3):.2f} GiB) | {dt:.1f}s "
+                            f"| nvfp4_copy={nvfp4_copied} nvfp4_q={nvfp4_quantized} vtq={vtq_count} (SQNR={mean_sqnr:.2f} dB)",
+                            flush=True,
+                        )
+        for tp, fp in zip(tmp_paths, final_paths):
+            os.replace(tp, fp)
     except Exception:
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
+        for tp in tmp_paths:
+            if tp.exists():
+                try:
+                    tp.unlink()
+                except OSError:
+                    pass
         raise
     finally:
         for f in file_cache.values():
             f.close()
 
-    print(f"[DONE] Wrote {out_path} ({os.path.getsize(out_path) / (1024**3):.2f} GiB) in {time.time() - t0:.1f}s", flush=True)
+    total_written = sum(os.path.getsize(fp) for fp in final_paths)
+    print(f"[DONE] Wrote {n_shards} shard(s) -> {final_paths[0]} ({total_written / (1024**3):.2f} GiB total) in {time.time() - t0:.1f}s", flush=True)
 
 
 if __name__ == "__main__":

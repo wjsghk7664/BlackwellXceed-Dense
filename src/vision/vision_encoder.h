@@ -125,8 +125,10 @@ class VisionEncoder {
   // Encode an already-decoded RGB image into [num_merged_tokens, text_hidden_size] FP32 text embeddings.
   VisionEncodeResult encode_rgb(const RgbImage& img);
 
-  // Convenience: load from file path or data:image/...;base64 URI and encode.
-  VisionEncodeResult encode_source(std::string_view src, bool allow_local_files = true);
+  // Convenience: load from file path, remote HTTP(S) URL (when enabled), or data:image/...;base64 URI and encode.
+  VisionEncodeResult encode_source(std::string_view src,
+                                   bool allow_local_files = true,
+                                   bool allow_remote_urls = false);
 
   // Format a concise one-line placement summary for CLI / server logs.
   std::string format_summary() const;

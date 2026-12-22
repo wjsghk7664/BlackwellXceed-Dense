@@ -89,6 +89,10 @@ struct LayerSpec {
   bool has_post_attn_norm = false;
   bool has_post_ffn_norm = false;
   bool has_layer_scalar = false;
+  int kv_shared_from_layer = -1;  // >= 0 on Gemma 4 E2B/E4B KV-shared layers reusing donor layer's KV cache
+  bool has_ple = false;           // true when layer has Gemma 4 PLE (`inp_gate` + `proj` + `post_norm`)
+  uint32_t ple_gate_type = kTypeInherit;
+  uint32_t ple_proj_type = kTypeInherit;
 
   int q_dim() const { return n_head * head_dim; }
   int kv_dim() const { return n_head_kv * head_dim; }
@@ -100,6 +104,8 @@ struct LayerSpec {
   uint32_t eff_ffn_gate_type() const { return (ffn_gate_type != kTypeInherit) ? ffn_gate_type : layer_ffn_type; }
   uint32_t eff_ffn_up_type() const { return (ffn_up_type != kTypeInherit) ? ffn_up_type : layer_ffn_type; }
   uint32_t eff_ffn_down_type() const { return (ffn_down_type != kTypeInherit) ? ffn_down_type : layer_ffn_type; }
+  uint32_t eff_ple_gate_type() const { return (ple_gate_type != kTypeInherit) ? ple_gate_type : layer_attn_type; }
+  uint32_t eff_ple_proj_type() const { return (ple_proj_type != kTypeInherit) ? ple_proj_type : layer_attn_type; }
 };
 
 struct LayerTensors {
@@ -124,7 +130,9 @@ struct LayerTensors {
   bool fused_ffn_gate_up = false;               // True when `ffn_up.weight` holds fused `[gate; up]` (`2 * n_ff` rows)
   const vx::gguf::TensorInfo* post_ffn_norm = nullptr;
   const vx::gguf::TensorInfo* layer_scalar = nullptr;
-  const vx::gguf::TensorInfo* ple_proj = nullptr;
+  const vx::gguf::TensorInfo* ple_inp_gate = nullptr;   // Gemma 4 `blk.L.inp_gate.weight` (`[n_embd, ple_dim]`)
+  const vx::gguf::TensorInfo* ple_proj = nullptr;       // Gemma 4 `blk.L.proj.weight` (`[ple_dim, n_embd]`)
+  const vx::gguf::TensorInfo* ple_post_norm = nullptr;  // Gemma 4 `blk.L.post_norm.weight` (`[n_embd]`)
 };
 
 struct DenseModelSpec {
@@ -147,13 +155,17 @@ struct DenseModelSpec {
   float final_logit_softcap = 0.0f;
   bool tied_lm_head = false;
   bool has_rope_freqs = false;     // True when standard GGUF supplies `rope_freqs.weight` frequency divisors
-  int ple_dim = 0;
+  int ple_dim = 0;                 // Gemma 4 Edge (`E2B`/`E4B`) `hidden_size_per_layer_input`
+  int ple_vocab_size = 0;          // `vocab_size_per_layer_input` (defaults to `n_vocab` when PLE active)
+  int ple_pad_id = 0;              // Padding token ID used for multimodal soft-token PLE lookup
 
   uint32_t embd_type = static_cast<uint32_t>(vx::GgmlType::F16);
   uint32_t head_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T4);
   uint32_t attn_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T4);
   uint32_t ffn_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T3P5);
   uint32_t global_ffn_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T3P5);
+  uint32_t ple_embd_type = static_cast<uint32_t>(vx::GgmlType::Q4_0);
+  uint32_t ple_model_proj_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T4);
 
   std::vector<LayerSpec> layers;
 
@@ -161,6 +173,7 @@ struct DenseModelSpec {
   uint64_t bytes_head = 0;
   uint64_t bytes_norms = 0;
   uint64_t bytes_ple_ram = 0;
+  uint64_t bytes_ple_vram = 0;
   uint64_t bytes_attn_total = 0;
   uint64_t bytes_ffn_total = 0;
   std::vector<uint64_t> layer_attn_bytes;
@@ -169,11 +182,19 @@ struct DenseModelSpec {
   float effective_post_rms_eps() const { return (post_rms_eps > 0.0f) ? post_rms_eps : rms_eps; }
   uint64_t total_params() const;
   uint64_t total_model_bytes() const {
-    return bytes_embd + bytes_head + bytes_norms + bytes_ple_ram + bytes_attn_total + bytes_ffn_total;
+    return bytes_embd + bytes_head + bytes_norms + bytes_ple_ram + bytes_ple_vram + bytes_attn_total + bytes_ffn_total;
   }
   double effective_bpw() const {
     const uint64_t p = total_params();
     return p > 0 ? (static_cast<double>(total_model_bytes()) * 8.0 / static_cast<double>(p)) : 0.0;
+  }
+  bool has_ple() const noexcept { return ple_dim > 0; }
+  int count_kv_shared_layers() const noexcept {
+    int n = 0;
+    for (const auto& l : layers) {
+      if (l.kv_shared_from_layer >= 0) ++n;
+    }
+    return n;
   }
   int count_sliding_layers() const;
   int count_global_layers() const;
@@ -207,7 +228,9 @@ struct BoundDenseModel {
   const vx::gguf::TensorInfo* token_embd = nullptr;
   const vx::gguf::TensorInfo* output_norm = nullptr;
   const vx::gguf::TensorInfo* output_head = nullptr;
-  const vx::gguf::TensorInfo* ple_table = nullptr;
+  const vx::gguf::TensorInfo* ple_table = nullptr;       // `per_layer_token_embd.weight`
+  const vx::gguf::TensorInfo* ple_model_proj = nullptr;  // `per_layer_model_proj.weight`
+  const vx::gguf::TensorInfo* ple_proj_norm = nullptr;   // `per_layer_proj_norm.weight`
   const vx::gguf::TensorInfo* rope_freqs = nullptr;  // Optional standard GGUF `rope_freqs.weight` (Llama 3.1/3.2/3.3)
   std::vector<LayerTensors> layers;
   std::vector<std::string> notes;

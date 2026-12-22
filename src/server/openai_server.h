@@ -394,10 +394,13 @@ struct ServerConfig {
   std::string model_id = "blackwellxceed-dense";
   int default_spec_window = 16;
   int max_context = 4096;
+  int max_parallel_slots = 0;          // 0 = auto `target.max_slots()` (`1..128` variable/unlockable continuous batching)
+  int prefill_chunk_tokens = 512;      // Chunked prefill interleave quantum (`--prefill-chunk`)
   float default_relax_r = 0.0f;        // Default 100% strict lossless serving
   float default_relax_r_prose = 0.0f;  // Default 100% strict lossless serving
   std::string api_key;
   bool allow_local_images = false;     // Security default: disable server-side local file reads unless opted in
+  bool allow_remote_images = false;    // Security default: disable server-side remote HTTP(S) fetches unless opted in
 };
 
 class OpenAIServer {
@@ -418,9 +421,17 @@ class OpenAIServer {
   void request_stop();
 
  private:
+  struct EmbeddingWorkItem;
+
+  void scheduler_worker_loop();
   void handle_client(uintptr_t sock_handle);
-  void handle_chat_completions(uintptr_t sock_handle, const std::string& body_str);
-  void handle_text_completions(uintptr_t sock_handle, const std::string& body_str);
+  bool handle_chat_completions(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
+  bool handle_text_completions(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
+  bool handle_embeddings(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
+  bool handle_tokenize(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
+  bool handle_detokenize(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
+  bool handle_slots(uintptr_t sock_handle, bool head_only, bool keep_alive);
+  bool handle_metrics(uintptr_t sock_handle, bool head_only, bool keep_alive);
 
   engine::HybridDenseEngine& target_;
   engine::HybridDenseEngine* companion_drafter_ = nullptr;
@@ -444,17 +455,27 @@ class OpenAIServer {
   int32_t tool_call_close_tok_id_ = -1;  // `</tool_call>` special token
   std::shared_ptr<const spec::VocabByteTrie> vocab_trie_;
 
+  std::unique_ptr<spec::MultiSlotSpecScheduler> scheduler_;
+  std::atomic<bool> stop_worker_{false};
+  std::mutex emb_mu_;
+  std::condition_variable emb_cv_;
+  std::vector<std::shared_ptr<EmbeddingWorkItem>> emb_queue_;
+  std::mutex vision_mu_;
+  std::vector<std::pair<uint64_t, std::shared_ptr<const vision::VisionEncodeResult>>> vision_lru_;
+  std::mutex trie_mu_;
+
   std::mutex engine_mu_;
   std::vector<int32_t> cached_kv_tokens_;
   std::vector<uint64_t> cached_img_hashes_;
   std::vector<std::shared_ptr<const vision::VisionEncodeResult>> cached_img_results_;
-  uint64_t req_seq_ = 0;
+  std::atomic<uint64_t> req_seq_{0};
 
   std::atomic<bool> stop_requested_{false};
   std::atomic<uintptr_t> listen_sock_{~static_cast<uintptr_t>(0)};
   std::atomic<int> active_clients_{0};
   std::mutex clients_mu_;
   std::condition_variable clients_cv_;
+  std::unique_ptr<void, void(*)(void*)> worker_thread_holder_{nullptr, +[](void*) {}};
 };
 
 #endif  // AXD_HAVE_CUDA

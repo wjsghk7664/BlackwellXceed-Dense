@@ -81,10 +81,16 @@ void populate_spec_bytes(DenseModelSpec& s) {
   s.bytes_head = tensor_bytes_exact(s.head_type, static_cast<uint64_t>(s.n_vocab) * s.n_embd);
   s.bytes_embd = s.tied_lm_head ? 0 : tensor_bytes_exact(s.embd_type, static_cast<uint64_t>(s.n_vocab) * s.n_embd);
   if (s.ple_dim > 0) {
-    s.bytes_ple_ram = tensor_bytes_exact(static_cast<uint32_t>(vx::GgmlType::Q4_0),
-                                         static_cast<uint64_t>(s.n_layer) * s.n_vocab * s.ple_dim);
+    const int pvocab = (s.ple_vocab_size > 0) ? s.ple_vocab_size : s.n_vocab;
+    s.ple_vocab_size = pvocab;
+    s.bytes_ple_ram = tensor_bytes_exact(s.ple_embd_type,
+                                         static_cast<uint64_t>(s.n_layer) * pvocab * s.ple_dim);
+    s.bytes_ple_vram = tensor_bytes_exact(s.ple_model_proj_type,
+                                          static_cast<uint64_t>(s.n_layer) * s.ple_dim * s.n_embd) +
+                       static_cast<uint64_t>(s.ple_dim) * sizeof(float);
   } else {
     s.bytes_ple_ram = 0;
+    s.bytes_ple_vram = 0;
   }
 
   s.bytes_norms = static_cast<uint64_t>(s.n_embd) * sizeof(float);
@@ -95,21 +101,29 @@ void populate_spec_bytes(DenseModelSpec& s) {
 
   for (int l = 0; l < s.n_layer; ++l) {
     const auto& ls = s.layers[l];
-    int norm_vecs = 2 + (ls.has_post_attn_norm ? 1 : 0) + (ls.has_post_ffn_norm ? 1 : 0);
+    int norm_vecs = 2 + (ls.has_post_attn_norm ? 1 : 0) + (ls.has_post_ffn_norm ? 1 : 0) + (ls.has_ple ? 1 : 0);
     s.bytes_norms += static_cast<uint64_t>(norm_vecs) * s.n_embd * sizeof(float);
-    if (ls.has_qk_norm) s.bytes_norms += 2ull * ls.head_dim * sizeof(float);
+    if (ls.has_qk_norm) {
+      s.bytes_norms += static_cast<uint64_t>((ls.kv_shared_from_layer >= 0) ? 1 : 2) * ls.head_dim * sizeof(float);
+    }
     if (ls.has_layer_scalar) s.bytes_norms += sizeof(float);
 
+    const bool owns_kv = (ls.kv_shared_from_layer < 0);
     const uint64_t q_el = static_cast<uint64_t>(ls.q_dim()) * s.n_embd;
-    const uint64_t k_el = static_cast<uint64_t>(ls.kv_dim()) * s.n_embd;
-    const uint64_t v_el = ls.k_eq_v ? 0ull : (static_cast<uint64_t>(ls.kv_dim()) * s.n_embd);
+    const uint64_t k_el = owns_kv ? (static_cast<uint64_t>(ls.kv_dim()) * s.n_embd) : 0ull;
+    const uint64_t v_el = (!owns_kv || ls.k_eq_v) ? 0ull : (static_cast<uint64_t>(ls.kv_dim()) * s.n_embd);
     const uint64_t g_el = ls.has_attn_gate ? (static_cast<uint64_t>(ls.q_dim()) * s.n_embd) : 0ull;
     const uint64_t o_el = static_cast<uint64_t>(s.n_embd) * ls.q_dim();
     uint64_t ab = tensor_bytes_exact(ls.eff_wq_type(), q_el) +
-                  tensor_bytes_exact(ls.eff_wk_type(), k_el) +
+                  (k_el ? tensor_bytes_exact(ls.eff_wk_type(), k_el) : 0ull) +
                   (v_el ? tensor_bytes_exact(ls.eff_wv_type(), v_el) : 0ull) +
                   (g_el ? tensor_bytes_exact(ls.eff_wgate_type(), g_el) : 0ull) +
                   tensor_bytes_exact(ls.eff_wo_type(), o_el);
+    if (ls.has_ple && s.ple_dim > 0) {
+      const uint64_t ple_el = static_cast<uint64_t>(s.ple_dim) * s.n_embd;
+      ab += tensor_bytes_exact(ls.eff_ple_gate_type(), ple_el) +
+            tensor_bytes_exact(ls.eff_ple_proj_type(), ple_el);
+    }
     if (ls.has_qkv_bias) {
       ab += static_cast<uint64_t>(ls.q_dim() + ls.kv_dim() + (ls.k_eq_v ? 0 : ls.kv_dim())) * sizeof(float);
     }
@@ -148,13 +162,20 @@ const char* act_name(ActKind a) {
 
 uint64_t DenseModelSpec::total_params() const {
   uint64_t p = static_cast<uint64_t>(n_vocab) * n_embd * (tied_lm_head ? 1ull : 2ull);
-  if (ple_dim > 0) p += static_cast<uint64_t>(n_layer) * n_vocab * ple_dim;
+  if (ple_dim > 0) {
+    const int pv = (ple_vocab_size > 0) ? ple_vocab_size : n_vocab;
+    p += static_cast<uint64_t>(n_layer) * pv * ple_dim;
+    p += static_cast<uint64_t>(n_layer) * ple_dim * n_embd;
+  }
   for (const auto& ls : layers) {
     p += static_cast<uint64_t>(ls.q_dim()) * n_embd;
-    p += static_cast<uint64_t>(ls.kv_dim()) * n_embd;
-    if (!ls.k_eq_v) p += static_cast<uint64_t>(ls.kv_dim()) * n_embd;
+    if (ls.kv_shared_from_layer < 0) {
+      p += static_cast<uint64_t>(ls.kv_dim()) * n_embd;
+      if (!ls.k_eq_v) p += static_cast<uint64_t>(ls.kv_dim()) * n_embd;
+    }
     if (ls.has_attn_gate) p += static_cast<uint64_t>(ls.q_dim()) * n_embd;
     p += static_cast<uint64_t>(n_embd) * ls.q_dim();
+    if (ls.has_ple && ple_dim > 0) p += 2ull * ple_dim * n_embd;
     p += 3ull * ls.n_ff * n_embd;
   }
   return p;
@@ -237,6 +258,10 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
   bm.output_norm = mf.tensor("output_norm.weight");
   bm.output_head = mf.tensor("output.weight");
   bm.ple_table = mf.tensor("per_layer_token_embd.weight");
+  bm.ple_model_proj = mf.tensor("per_layer_model_proj.weight");
+  if (!bm.ple_model_proj) bm.ple_model_proj = mf.tensor("per_layer_model_projection.weight");
+  bm.ple_proj_norm = mf.tensor("per_layer_proj_norm.weight");
+  if (!bm.ple_proj_norm) bm.ple_proj_norm = mf.tensor("per_layer_projection_norm.weight");
   bm.rope_freqs = mf.tensor("rope_freqs.weight");
   if (bm.rope_freqs) {
     if (bm.rope_freqs->shape.size() != 1 || bm.rope_freqs->n_elems == 0) {
@@ -285,11 +310,48 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
     vx::fail("bind_dense_gguf: unsupported output head quantization type {} ({})",
              vx::ggml_type_name(s.head_type), s.head_type);
   }
+  s.ple_dim = static_cast<int>(kv_int_or(mf, s.arch_str, "embedding_length_per_layer_input", 0));
+  if (const auto* pad_kv = mf.kv("tokenizer.ggml.padding_token_id"); pad_kv && pad_kv->is_int()) {
+    s.ple_pad_id = std::max(0, static_cast<int>(pad_kv->as_int()));
+  }
   if (bm.ple_table) {
-    s.bytes_ple_ram = bm.ple_table->nbytes;
-    if (s.n_layer > 0 && s.n_vocab > 0) {
-      s.ple_dim = static_cast<int>(bm.ple_table->n_elems / (static_cast<uint64_t>(s.n_layer) * s.n_vocab));
+    if (bm.ple_table->shape.size() != 2 || !vx::quant::can_dequant_type(bm.ple_table->type)) {
+      vx::fail("bind_dense_gguf: invalid per_layer_token_embd.weight shape or quant type");
     }
+    s.bytes_ple_ram = bm.ple_table->nbytes;
+    s.ple_embd_type = bm.ple_table->type;
+    s.ple_vocab_size = static_cast<int>(bm.ple_table->shape[1]);
+    if (s.n_layer > 0 && s.ple_vocab_size > 0) {
+      if ((static_cast<int>(bm.ple_table->shape[0]) % s.n_layer) != 0) {
+        vx::fail("bind_dense_gguf: per_layer_token_embd.weight cols {} not divisible by n_layer {}",
+                 bm.ple_table->shape[0], s.n_layer);
+      }
+      s.ple_dim = static_cast<int>(bm.ple_table->shape[0]) / s.n_layer;
+    }
+  } else if (bm.ple_model_proj && bm.ple_model_proj->shape.size() == 2 && s.n_layer > 0) {
+    s.ple_dim = static_cast<int>(bm.ple_model_proj->shape[1]) / s.n_layer;
+    s.ple_vocab_size = s.n_vocab;
+  }
+  if (s.ple_dim > 0) {
+    if (!bm.ple_model_proj || !bm.ple_proj_norm) {
+      vx::fail("bind_dense_gguf: PLE model (ple_dim={}) missing per_layer_model_proj.weight or per_layer_proj_norm.weight",
+               s.ple_dim);
+    }
+    if (bm.ple_model_proj->shape.size() != 2 ||
+        static_cast<int>(bm.ple_model_proj->shape[0]) != s.n_embd ||
+        static_cast<int>(bm.ple_model_proj->shape[1]) != s.n_layer * s.ple_dim ||
+        !vx::quant::can_dequant_type(bm.ple_model_proj->type)) {
+      vx::fail("bind_dense_gguf: per_layer_model_proj.weight shape/type mismatch (expected [{}, {}])",
+               s.n_embd, s.n_layer * s.ple_dim);
+    }
+    if (static_cast<int>(bm.ple_proj_norm->n_elems) != s.ple_dim) {
+      vx::fail("bind_dense_gguf: per_layer_proj_norm.weight elems {} != ple_dim {}",
+               bm.ple_proj_norm->n_elems, s.ple_dim);
+    }
+    s.ple_model_proj_type = bm.ple_model_proj->type;
+    s.bytes_ple_vram = bm.ple_model_proj->nbytes + bm.ple_proj_norm->nbytes;
+    if (s.ple_vocab_size <= 0) s.ple_vocab_size = s.n_vocab;
+    s.ple_pad_id = std::clamp(s.ple_pad_id, 0, std::max(0, s.ple_vocab_size - 1));
   }
 
   if (s.n_layer <= 0) vx::fail("bind_dense_gguf: invalid block_count={}", s.n_layer);
@@ -378,11 +440,15 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
     lt.ffn_down = find_layer_tensor(mf, l, {"ffn_down.weight"});
     lt.post_ffn_norm = find_layer_tensor(mf, l, {"post_ffw_norm.weight", "ffn_post_norm.weight"});
     lt.layer_scalar = find_layer_tensor(mf, l, {"layer_output_scale.weight", "layer_scalar.weight", "layer_scalar"});
-    lt.ple_proj = find_layer_tensor(mf, l, {"ple_proj.weight", "per_layer_proj.weight"});
+    lt.ple_inp_gate = find_layer_tensor(mf, l, {"inp_gate.weight", "per_layer_input_gate.weight", "ple_inp_gate.weight"});
+    lt.ple_proj = find_layer_tensor(mf, l, {"proj.weight", "ple_proj.weight", "per_layer_proj.weight", "per_layer_projection.weight"});
+    lt.ple_post_norm = find_layer_tensor(mf, l, {"post_norm.weight", "post_per_layer_input_norm.weight", "ple_post_norm.weight"});
 
     const bool has_split_qkv = (lt.wq != nullptr && lt.wk != nullptr);
     const bool has_fused_qkv = (lt.wqkv != nullptr);
-    if (!lt.attn_norm || (!has_split_qkv && !has_fused_qkv) || !lt.wo || !lt.ffn_norm || !lt.ffn_up || !lt.ffn_down) {
+    const bool is_kv_shared_gemma4 = (s.family == Family::Gemma4 && lt.wq != nullptr && lt.wk == nullptr && !has_fused_qkv);
+    if (!lt.attn_norm || (!has_split_qkv && !has_fused_qkv && !is_kv_shared_gemma4) ||
+        !lt.wo || !lt.ffn_norm || !lt.ffn_up || !lt.ffn_down) {
       vx::fail("bind_dense_gguf: layer {} is missing required attention or FFN tensors", l);
     }
     auto check_2d = [&](const vx::gguf::TensorInfo* ti, const char* role) {
@@ -396,6 +462,8 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
     };
     if (has_fused_qkv) {
       check_2d(lt.wqkv, "attn_qkv.weight");
+    } else if (is_kv_shared_gemma4) {
+      check_2d(lt.wq, "attn_q.weight");
     } else {
       check_2d(lt.wq, "attn_q.weight");
       check_2d(lt.wk, "attn_k.weight");
@@ -403,6 +471,25 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
     }
     if (lt.wgate) check_2d(lt.wgate, "attn_gate.weight");
     check_2d(lt.wo, "attn_output.weight");
+    if (s.ple_dim > 0) {
+      if (!lt.ple_inp_gate || !lt.ple_proj || !lt.ple_post_norm) {
+        vx::fail("bind_dense_gguf: layer {} missing PLE tensors (inp_gate / proj / post_norm) for ple_dim={}",
+                 l, s.ple_dim);
+      }
+      check_2d(lt.ple_inp_gate, "inp_gate.weight");
+      check_2d(lt.ple_proj, "proj.weight");
+      if (static_cast<int>(lt.ple_inp_gate->shape[0]) != s.n_embd ||
+          static_cast<int>(lt.ple_inp_gate->shape[1]) != s.ple_dim ||
+          static_cast<int>(lt.ple_proj->shape[0]) != s.ple_dim ||
+          static_cast<int>(lt.ple_proj->shape[1]) != s.n_embd ||
+          static_cast<int>(lt.ple_post_norm->n_elems) != s.n_embd) {
+        vx::fail("bind_dense_gguf: layer {} PLE tensor shape mismatch (n_embd={}, ple_dim={})",
+                 l, s.n_embd, s.ple_dim);
+      }
+      ls.has_ple = true;
+      ls.ple_gate_type = lt.ple_inp_gate->type;
+      ls.ple_proj_type = lt.ple_proj->type;
+    }
     if (lt.ffn_gate) {
       check_2d(lt.ffn_gate, "ffn_gate.weight");
       check_2d(lt.ffn_up, "ffn_up.weight");
@@ -422,6 +509,10 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
       ls.wq_type = lt.wqkv->type;
       ls.wk_type = lt.wqkv->type;
       ls.wv_type = lt.wqkv->type;
+    } else if (is_kv_shared_gemma4) {
+      ls.wq_type = lt.wq->type;
+      ls.wk_type = lt.wq->type;
+      ls.wv_type = lt.wq->type;
     } else {
       ls.wq_type = lt.wq->type;
       ls.wk_type = lt.wk->type;
@@ -458,6 +549,16 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
                  l, lt.wqkv->shape[0], lt.wqkv->shape[1], s.n_embd, q_dim, k_dim);
       }
       ls.k_eq_v = false;
+    } else if (is_kv_shared_gemma4) {
+      q_dim = static_cast<int>(lt.wq->shape[1]);
+      if (lt.q_norm && lt.q_norm->n_elems > 0) {
+        ls.head_dim = static_cast<int>(lt.q_norm->n_elems);
+      } else {
+        ls.head_dim = static_cast<int>(kv_int_or(mf, s.arch_str, "attention.key_length", q_dim / std::max(1, ls.n_head), l));
+      }
+      const int n_head_kv_meta = static_cast<int>(kv_int_or(mf, s.arch_str, "attention.head_count_kv", 0, l));
+      k_dim = (n_head_kv_meta > 0) ? (n_head_kv_meta * ls.head_dim) : ls.head_dim;
+      ls.k_eq_v = false;
     } else {
       q_dim = static_cast<int>(lt.wq->shape[1]);
       k_dim = static_cast<int>(lt.wk->shape[1]);
@@ -473,12 +574,14 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
     ls.qk_scale_factor = default_qk_scale;
     ls.n_ff = lt.fused_ffn_gate_up ? static_cast<int>(lt.ffn_down->shape[0]) : static_cast<int>(lt.ffn_gate->shape[1]);
 
-    if (!has_fused_qkv) {
+    if (!has_fused_qkv && !is_kv_shared_gemma4) {
       if (static_cast<int>(lt.wq->shape[0]) != s.n_embd || static_cast<int>(lt.wk->shape[0]) != s.n_embd ||
           (lt.wv && (static_cast<int>(lt.wv->shape[0]) != s.n_embd || static_cast<int>(lt.wv->shape[1]) != k_dim))) {
         vx::fail("bind_dense_gguf: layer {} attention projection shape mismatch (n_embd={}, q_dim={}, k_dim={})",
                  l, s.n_embd, q_dim, k_dim);
       }
+    } else if (is_kv_shared_gemma4 && static_cast<int>(lt.wq->shape[0]) != s.n_embd) {
+      vx::fail("bind_dense_gguf: layer {} KV-shared attn_q.weight shape mismatch (n_embd={})", l, s.n_embd);
     }
     if ((lt.wgate && (static_cast<int>(lt.wgate->shape[0]) != s.n_embd || static_cast<int>(lt.wgate->shape[1]) != q_dim)) ||
         static_cast<int>(lt.wo->shape[0]) != q_dim || static_cast<int>(lt.wo->shape[1]) != s.n_embd) {
@@ -537,6 +640,27 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
     }
     ls.is_sliding = (swa > 0);
     ls.sliding_window = std::max(0, swa);
+    if (is_kv_shared_gemma4) {
+      int donor = -1;
+      for (int d = l - 1; d >= 0; --d) {
+        if (s.layers[d].kv_shared_from_layer < 0 && s.layers[d].is_sliding == ls.is_sliding &&
+            s.layers[d].head_dim == ls.head_dim) {
+          donor = d;
+          break;
+        }
+      }
+      if (donor < 0) {
+        vx::fail("bind_dense_gguf: layer {} is KV-shared (is_sliding={}, head_dim={}) but no earlier donor layer found",
+                 l, ls.is_sliding ? 1 : 0, ls.head_dim);
+      }
+      ls.kv_shared_from_layer = donor;
+      ls.n_head_kv = s.layers[donor].n_head_kv;
+      ls.k_eq_v = s.layers[donor].k_eq_v;
+      if ((ls.n_head % ls.n_head_kv) != 0) {
+        vx::fail("bind_dense_gguf: layer {} n_head={} not divisible by donor layer {} n_head_kv={}",
+                 l, ls.n_head, donor, ls.n_head_kv);
+      }
+    }
     if (!ls.is_sliding) s.global_ffn_type = ls.layer_ffn_type;
 
     if (ls.is_sliding && (s.family == Family::Gemma4 || s.family == Family::Gemma3)) {
@@ -580,14 +704,16 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
     ls.attn_scale = static_cast<float>(kv_float_or(mf, s.arch_str, "attention.scale", default_scale, l));
     ls.attn_softcap = default_attn_softcap;
     ls.has_qkv_bias = (lt.bq != nullptr || lt.bk != nullptr || lt.bv != nullptr || lt.bqkv != nullptr);
-    ls.has_qk_norm = (lt.q_norm != nullptr && lt.k_norm != nullptr) || is_muse;
+    ls.has_qk_norm = (lt.q_norm != nullptr && (lt.k_norm != nullptr || is_kv_shared_gemma4)) || is_muse;
     ls.has_post_attn_norm = (lt.post_attn_norm != nullptr);
     ls.has_post_ffn_norm = (lt.post_ffn_norm != nullptr);
     ls.has_layer_scalar = (lt.layer_scalar != nullptr);
 
     uint64_t ab = (has_fused_qkv ? lt.wqkv->nbytes
-                                 : (lt.wq->nbytes + lt.wk->nbytes + (lt.wv ? lt.wv->nbytes : 0))) +
-                  (lt.wgate ? lt.wgate->nbytes : 0) + lt.wo->nbytes;
+                                 : (lt.wq->nbytes + (lt.wk ? lt.wk->nbytes : 0) + (lt.wv ? lt.wv->nbytes : 0))) +
+                  (lt.wgate ? lt.wgate->nbytes : 0) + lt.wo->nbytes +
+                  (lt.ple_inp_gate ? lt.ple_inp_gate->nbytes : 0) +
+                  (lt.ple_proj ? lt.ple_proj->nbytes : 0);
     if (lt.bq) ab += lt.bq->nbytes;
     if (lt.bk) ab += lt.bk->nbytes;
     if (lt.bv) ab += lt.bv->nbytes;
@@ -604,9 +730,10 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
     if (lt.q_norm) s.bytes_norms += lt.q_norm->nbytes;
     else if (ls.has_qk_norm) s.bytes_norms += static_cast<uint64_t>(ls.head_dim) * sizeof(float);
     if (lt.k_norm) s.bytes_norms += lt.k_norm->nbytes;
-    else if (ls.has_qk_norm) s.bytes_norms += static_cast<uint64_t>(ls.head_dim) * sizeof(float);
+    else if (ls.has_qk_norm && !is_kv_shared_gemma4) s.bytes_norms += static_cast<uint64_t>(ls.head_dim) * sizeof(float);
     if (lt.post_attn_norm) s.bytes_norms += lt.post_attn_norm->nbytes;
     if (lt.post_ffn_norm) s.bytes_norms += lt.post_ffn_norm->nbytes;
+    if (lt.ple_post_norm) s.bytes_norms += lt.ple_post_norm->nbytes;
     if (lt.layer_scalar) s.bytes_norms += lt.layer_scalar->nbytes;
   }
 
@@ -746,43 +873,48 @@ DenseModelSpec make_preset_spec(std::string_view preset_name,
       ls.has_post_ffn_norm = true;
       ls.has_layer_scalar = true;
     }
-  } else if (preset_name == "gemma4-e2b") {
-    s.name = "google/gemma-4-E2B-it";
+  } else if (preset_name == "gemma4-e2b" || preset_name == "gemma4-e4b") {
+    const bool is_e4b = (preset_name == "gemma4-e4b");
+    s.name = is_e4b ? "google/gemma-4-E4B-it" : "google/gemma-4-E2B-it";
     s.arch_str = "gemma4";
     s.family = Family::Gemma4;
     s.act = ActKind::GeGLU;
-    s.n_layer = 35;
-    s.n_embd = 2048;
+    s.n_layer = is_e4b ? 42 : 35;
+    s.n_embd = is_e4b ? 2560 : 2048;
     s.n_vocab = 262144;
     s.ctx_train = 131072;
     s.rms_eps = 1e-6f;
-    s.embd_scale = std::sqrt(2048.0f);
+    s.embd_scale = std::sqrt(static_cast<float>(s.n_embd));
     s.final_logit_softcap = 30.0f;
     s.tied_lm_head = true;
     s.ple_dim = 256;
-    s.layers.resize(35);
-    for (int l = 0; l < 35; ++l) {
-      auto& ls = s.layers[l];
+    s.ple_vocab_size = 262144;
+    s.ple_embd_type = local_ffn_type;
+    s.ple_model_proj_type = attn_type;
+    s.layers.resize(static_cast<size_t>(s.n_layer));
+    for (int l = 0; l < s.n_layer; ++l) {
+      auto& ls = s.layers[static_cast<size_t>(l)];
       ls.layer_idx = l;
       const bool global = (((l + 1) % 5) == 0);
       ls.is_sliding = !global;
       ls.sliding_window = global ? 0 : 512;
       ls.k_eq_v = false;
       ls.has_v_norm = true;
-      ls.n_head = 8;
+      ls.n_head = is_e4b ? 10 : 8;
       ls.n_head_kv = 2;
       ls.head_dim = 256;
       ls.rope_dim = global ? 64 : 256;
       ls.rope_proportional = global;
       ls.rope_base = global ? 1000000.0f : 10000.0f;
       ls.attn_scale = 1.0f;
-      ls.n_ff = 8192;
+      ls.n_ff = is_e4b ? 10240 : 8192;
       ls.layer_attn_type = attn_type;
       ls.layer_ffn_type = global ? s.global_ffn_type : local_ffn_type;
       ls.has_qk_norm = true;
       ls.has_post_attn_norm = true;
       ls.has_post_ffn_norm = true;
       ls.has_layer_scalar = true;
+      ls.has_ple = true;
     }
   } else if (preset_name == "qwen3-32b") {
     s.name = "Qwen/Qwen3-32B-Dense";
@@ -842,7 +974,7 @@ DenseModelSpec make_preset_spec(std::string_view preset_name,
       ls.layer_ffn_type = s.global_ffn_type;
     }
   } else {
-    vx::fail("make_preset_spec: unknown preset '{}' (expected muse-glimmer-30b, gemma4-31b, gemma4-12b, gemma4-e2b, qwen3-32b, llama3-70b)", preset_name);
+    vx::fail("make_preset_spec: unknown preset '{}' (expected muse-glimmer-30b, gemma4-31b, gemma4-12b, gemma4-e4b, gemma4-e2b, qwen3-32b, llama3-70b)", preset_name);
   }
 
   populate_spec_bytes(s);

@@ -2485,8 +2485,10 @@ const VisionSpec& VisionEncoder::spec() const { return impl_->spec; }
 const VisionPlacementSummary& VisionEncoder::placement() const { return impl_->placement; }
 
 VisionEncodeResult VisionEncoder::encode_rgb(const RgbImage& img) { return impl_->encode_rgb(img); }
-VisionEncodeResult VisionEncoder::encode_source(std::string_view src, bool allow_local_files) {
-  return impl_->encode_rgb(load_image_from_source(src, allow_local_files));
+VisionEncodeResult VisionEncoder::encode_source(std::string_view src,
+                                                bool allow_local_files,
+                                                bool allow_remote_urls) {
+  return impl_->encode_rgb(load_image_from_source(src, allow_local_files, allow_remote_urls));
 }
 
 std::string VisionEncoder::format_summary() const {
