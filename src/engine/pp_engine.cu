@@ -773,11 +773,57 @@ struct HybridDenseEngine::PpImpl::State {
     // Account for LM head weight bytes on Stage `S - 1`:
     const uint64_t total_w = prefix_bytes[static_cast<size_t>(spec.n_layer)] + spec.bytes_head;
 
+    // Compute per-stage VRAM-proportional (or user `--tensor-split`) target weight ratios:
+    std::vector<double> stage_weights(static_cast<size_t>(S), 1.0);
+    bool explicit_split = false;
+    if (!cfg.tensor_split.empty()) {
+      if (cfg.tensor_split.size() != static_cast<size_t>(S)) {
+        vx::fail("PP: --tensor-split count ({}) must match --devices count ({})", cfg.tensor_split.size(), S);
+      }
+      double wsum = 0.0;
+      for (int s = 0; s < S; ++s) {
+        const double w = static_cast<double>(cfg.tensor_split[static_cast<size_t>(s)]);
+        if (w <= 0.0 || !std::isfinite(w)) {
+          vx::fail("PP: --tensor-split weights must be positive finite numbers");
+        }
+        stage_weights[static_cast<size_t>(s)] = w;
+        wsum += w;
+      }
+      for (double& w : stage_weights) w /= wsum;
+      explicit_split = true;
+    } else {
+      bool all_same_dev = true;
+      for (int s = 1; s < S; ++s) {
+        if (stage_devs[static_cast<size_t>(s)] != stage_devs[0]) { all_same_dev = false; break; }
+      }
+      double vsum = 0.0;
+      if (!all_same_dev) {
+        for (int s = 0; s < S; ++s) {
+          size_t fb = 0, tb = 0;
+          if (cudaSetDevice(stage_devs[static_cast<size_t>(s)]) == cudaSuccess &&
+              cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb > 0) {
+            stage_weights[static_cast<size_t>(s)] = static_cast<double>(fb);
+          } else {
+            stage_weights[static_cast<size_t>(s)] = 1.0;
+          }
+          vsum += stage_weights[static_cast<size_t>(s)];
+        }
+        (void)cudaGetLastError();
+      }
+      if (vsum > 0.0 && !all_same_dev) {
+        for (double& w : stage_weights) w /= vsum;
+      } else {
+        for (double& w : stage_weights) w = 1.0 / static_cast<double>(S);
+      }
+    }
+
     std::vector<int> cuts(static_cast<size_t>(S + 1), 0);
     cuts[0] = 0;
     cuts[static_cast<size_t>(S)] = spec.n_layer;
+    double cum_ratio = 0.0;
     for (int s = 1; s < S; ++s) {
-      const uint64_t target_b = (total_w * static_cast<uint64_t>(s)) / static_cast<uint64_t>(S);
+      cum_ratio += stage_weights[static_cast<size_t>(s - 1)];
+      const uint64_t target_b = static_cast<uint64_t>(std::llround(static_cast<double>(total_w) * cum_ratio));
       int best_l = cuts[static_cast<size_t>(s - 1)] + 1;
       const int max_l = spec.n_layer - (S - s);
       uint64_t best_diff = UINT64_MAX;
@@ -792,6 +838,15 @@ struct HybridDenseEngine::PpImpl::State {
         }
       }
       cuts[static_cast<size_t>(s)] = std::clamp(best_l, cuts[static_cast<size_t>(s - 1)] + 1, max_l);
+    }
+    if (explicit_split || S >= 2) {
+      std::printf("[PP=%d] Stage layer partition (%s):", S, explicit_split ? "--tensor-split" : "auto VRAM-proportional");
+      for (int s = 0; s < S; ++s) {
+        std::printf(" GPU%d=[%d..%d)(%.0f%%)", stage_devs[static_cast<size_t>(s)],
+                    cuts[static_cast<size_t>(s)], cuts[static_cast<size_t>(s + 1)],
+                    stage_weights[static_cast<size_t>(s)] * 100.0);
+      }
+      std::printf("\n");
     }
 
     layer_to_stage.assign(static_cast<size_t>(spec.n_layer), 0);

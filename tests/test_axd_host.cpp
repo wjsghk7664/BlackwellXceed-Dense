@@ -8,6 +8,7 @@
 #include <thread>
 #include <vector>
 
+#include "cli/bundle_hub.h"
 #include "core/ggml_types.h"
 #include "core/kv_mode.h"
 #include "engine/hybrid_engine.h"
@@ -26,6 +27,8 @@
 #include "kern/fitq_sp.cuh"
 #include "kern/gpu_nvfp4_sm120.cuh"
 #include "server/openai_server.h"
+#include "server/protocol_adapters.h"
+#include "server/webui_html.h"
 #include "spec/adaptive_relax.h"
 #include "spec/dflash_act_state.h"
 #include "spec/json_grammar.h"
@@ -3875,9 +3878,9 @@ void test_v040_host_paged_kv_nvfp4_ple_lora_split_and_ssrf() {
     const auto sp = axd::plan::build_split_plan(muse, r5090, po);
     const std::string txt = axd::plan::format_split_plan(muse, sp);
     AXD_EXPECT(sp.naive_kv_cache_bytes > sp.kv_cache_vram_bytes &&
-                   txt.find("v0.3.1") != std::string::npos &&
+                   txt.find("v0.4.0") != std::string::npos &&
                    txt.find("Saved 0.00 GiB") == std::string::npos,
-               "Multi-slot SWA planner reports positive FP16 KV savings and v0.3.1 banner");
+               "Multi-slot SWA planner reports positive FP16 KV savings and v0.4.0 banner");
   }
 
   // 8) PR #7 P0 #2: Shared `prepare_atomic_batched_commit` prevents partial KV mutation on pool exhaustion (1-GPU/TP2/PP)
@@ -4131,6 +4134,285 @@ void test_v040_host_paged_kv_nvfp4_ple_lora_split_and_ssrf() {
   }
 
   std::printf(" [PASS] v0.3.1 Host Suite (Paged KV Radix CoW/Fork/LRU/SWA-SubSlice, Atomic Batch Commit, Split GGUF Rollback/DirGuard, Gemma4 Multi-Image Clamp, NVFP4+FWHT KV, SSRF Blocker, Gemma4 PLE+LoRA)\n");
+}
+
+void test_v040_usability_hub_protocols_and_webui() {
+  namespace fs = std::filesystem;
+
+  // 1) HuggingFace spec parsing & injection/traversal rejection
+  {
+    const auto s1 = axd::cli::parse_hf_spec("hf:karwin7664/BX-Gemma-4-31B-Win16G-DFlash-VTQ");
+    AXD_EXPECT(s1.valid && s1.org == "karwin7664" && s1.repo == "BX-Gemma-4-31B-Win16G-DFlash-VTQ" && s1.filter.empty(),
+               "parse_hf_spec parses hf:org/repo");
+    const auto s2 = axd::cli::parse_hf_spec("hf://Org-1/Model.Repo:Win16G");
+    AXD_EXPECT(s2.valid && s2.org == "Org-1" && s2.repo == "Model.Repo" && s2.filter == "Win16G",
+               "parse_hf_spec parses hf://org/repo:filter");
+    const auto s3 = axd::cli::parse_hf_spec("https://huggingface.co/karwin7664/BX-Muse-Glimmer-30B");
+    AXD_EXPECT(s3.valid && s3.org == "karwin7664" && s3.repo == "BX-Muse-Glimmer-30B",
+               "parse_hf_spec parses huggingface.co URL");
+    const auto s4 = axd::cli::parse_hf_spec("karwin7664/test-model", true);
+    AXD_EXPECT(s4.valid && s4.cache_slug() == "karwin7664__test-model",
+               "parse_hf_spec parses bare org/repo");
+    for (const char* bad : {"../evil/repo", "org/-leading", "org/repo;rm -rf /", "org/repo/extra", "noslash", "hf:"}) {
+      AXD_EXPECT(!axd::cli::parse_hf_spec(bad, true).valid,
+                 "parse_hf_spec rejects malformed/traversal/injection spec");
+    }
+  }
+
+  // 2) Pure C++20 FIPS 180-4 SHA-256 NIST test vectors
+  {
+    const fs::path tmp_dir = fs::temp_directory_path() /
+                             vx::platform::utf8_path("bxd_v040_test_" + std::to_string(vx::platform::now_ns()));
+    std::error_code ec;
+    fs::create_directories(tmp_dir, ec);
+    const fs::path f_abc = tmp_dir / "abc.bin";
+    const fs::path f_empty = tmp_dir / "empty.bin";
+    { std::ofstream o(f_abc, std::ios::binary); o << "abc"; }
+    { std::ofstream o(f_empty, std::ios::binary); }
+    AXD_EXPECT(axd::cli::sha256_file_hex(f_abc) ==
+                   "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+               "sha256_file_hex matches NIST FIPS 180-4 vector for 'abc'");
+    AXD_EXPECT(axd::cli::sha256_file_hex(f_empty) ==
+                   "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+               "sha256_file_hex matches NIST FIPS 180-4 vector for empty input");
+
+    // 3) Bundle Auto-Discovery + GGUF Role Classifier (including `win16g-dflash` main model edge case!)
+    auto write_dummy_gguf = [](const fs::path& p, const std::string& arch, uint32_t block_cnt, bool has_tokens) {
+      std::vector<std::pair<std::string, vx::gguf::Value>> kvs;
+      vx::gguf::Value v_arch; v_arch.type = vx::gguf::ValueType::STRING; v_arch.s = arch;
+      kvs.emplace_back("general.architecture", v_arch);
+      if (block_cnt > 0) {
+        vx::gguf::Value v_bc; v_bc.type = vx::gguf::ValueType::U32; v_bc.i = static_cast<int64_t>(block_cnt);
+        kvs.emplace_back(arch + ".block_count", v_bc);
+      }
+      if (has_tokens) {
+        vx::gguf::Value v_tok; v_tok.type = vx::gguf::ValueType::ARRAY; v_tok.elem = vx::gguf::ValueType::STRING;
+        v_tok.strings = {"<pad>", "a", "b"};
+        v_tok.count = v_tok.strings.size();
+        kvs.emplace_back("tokenizer.ggml.tokens", v_tok);
+      }
+      std::vector<uint8_t> zeros(64, 0);
+      std::vector<vx::gguf::OutTensorSlice> ts = {
+          {"blk.0.w", {16}, static_cast<uint32_t>(vx::GgmlType::F32), 64, zeros.data(), {}}
+      };
+      (void)vx::gguf::write_gguf_file_or_shards(p, kvs, ts, 0);
+    };
+
+    const fs::path bundle_dir = tmp_dir / "gemma4_win16g_bundle";
+    fs::create_directories(bundle_dir, ec);
+    const fs::path main_p = bundle_dir / "gemma4-31b-win16g-dflash.gguf";
+    const fs::path df_p = bundle_dir / "dflash2_nvfp4.gguf";
+    const fs::path vis_p = bundle_dir / "mmproj-vision-f16.gguf";
+    write_dummy_gguf(main_p, "gemma4", 60, true);
+    write_dummy_gguf(df_p, "dflash", 5, false);
+    write_dummy_gguf(vis_p, "clip", 27, false);
+
+    AXD_EXPECT(axd::cli::classify_gguf_role(main_p) == axd::cli::GgufRole::MainModel,
+               "classify_gguf_role classifies 'gemma4-31b-win16g-dflash.gguf' as MainModel (not DFlashDrafter)");
+    AXD_EXPECT(axd::cli::classify_gguf_role(df_p) == axd::cli::GgufRole::DFlashDrafter,
+               "classify_gguf_role classifies DFlash GGUF as DFlashDrafter");
+    AXD_EXPECT(axd::cli::classify_gguf_role(vis_p) == axd::cli::GgufRole::VisionMmproj,
+               "classify_gguf_role classifies clip GGUF as VisionMmproj");
+
+    const auto disc_dir = axd::cli::discover_model_bundle(bundle_dir, 16ull << 30, "", true, true);
+    AXD_EXPECT(disc_dir.main_path == main_p && disc_dir.drafter_path == df_p && disc_dir.mmproj_path == vis_p,
+               "discover_model_bundle(dir) auto-discovers MainModel + sibling DFlash + Vision mmproj");
+    const auto disc_single = axd::cli::discover_model_bundle(main_p, 16ull << 30, "", true, true);
+    AXD_EXPECT(disc_single.main_path == main_p && disc_single.drafter_path == df_p && disc_single.mmproj_path == vis_p,
+               "discover_model_bundle(main.gguf) auto-discovers sibling DFlash + Vision mmproj");
+    const auto disc_disabled = axd::cli::discover_model_bundle(main_p, 16ull << 30, "", false, false);
+    AXD_EXPECT(disc_disabled.drafter_path.empty() && disc_disabled.mmproj_path.empty(),
+               "discover_model_bundle honors --no-drafter and --no-vision suppression");
+
+    // 4) TOML & JSON Config File Loader
+    const fs::path toml_p = tmp_dir / "bxd.toml";
+    {
+      std::ofstream o(toml_p);
+      o << "# BlackwellXceed-Dense config\n"
+           "[serve]\n"
+           "host = \"0.0.0.0\"\n"
+           "port = 9090\n"
+           "ctx = \"auto\"\n"
+           "kv_mode = \"nvfp4_fwht\"\n"
+           "no-drafter = true\n";
+    }
+    const auto toml_kv = axd::cli::load_bxd_config_file(toml_p);
+    AXD_EXPECT(toml_kv.at("host") == "0.0.0.0" && toml_kv.at("port") == "9090" &&
+                   toml_kv.at("ctx") == "auto" && toml_kv.at("kv_mode") == "nvfp4_fwht" &&
+                   toml_kv.at("no_drafter") == "true",
+               "load_bxd_config_file parses TOML sections, comments, and normalizes hyphenated keys");
+
+    const fs::path json_p = tmp_dir / "bxd.json";
+    {
+      std::ofstream o(json_p);
+      o << R"({"host":"127.0.0.1","port":8181,"serve":{"alias":"my-model","pp":true}})";
+    }
+    const auto json_kv = axd::cli::load_bxd_config_file(json_p);
+    AXD_EXPECT(json_kv.at("port") == "8181" && json_kv.at("alias") == "my-model" && json_kv.at("pp") == "true",
+               "load_bxd_config_file parses nested JSON config");
+
+    fs::remove_all(tmp_dir, ec);
+  }
+
+  // 5) Strict CLI Flag Parsers, `--ctx auto`, `--tensor-split`, Levenshtein suggestions & `recommend_auto_context_length`
+  {
+    bool is_auto_ctx = false;
+    AXD_EXPECT(axd::cli::parse_ctx_flag("auto", "--ctx", is_auto_ctx) == 32768 && is_auto_ctx,
+               "parse_ctx_flag recognizes 'auto'");
+    AXD_EXPECT(axd::cli::parse_ctx_flag("16384", "--ctx", is_auto_ctx) == 16384 && !is_auto_ctx,
+               "parse_ctx_flag parses numeric context length");
+    bool ts_auto = false;
+    const auto ts_a = axd::cli::parse_tensor_split_flag("auto", ts_auto);
+    AXD_EXPECT(ts_a.empty() && ts_auto, "parse_tensor_split_flag recognizes 'auto'");
+    const auto ts_m = axd::cli::parse_tensor_split_flag("75,25", ts_auto);
+    AXD_EXPECT(ts_m.size() == 2 && !ts_auto && std::fabs(ts_m[0] - 75.0f) < 1e-4f && std::fabs(ts_m[1] - 25.0f) < 1e-4f,
+               "parse_tensor_split_flag parses '75,25'");
+    static const std::vector<std::string_view> kFlags = {"--model", "--drafter", "--mmproj", "--tensor-split", "--ctx"};
+    AXD_EXPECT(axd::cli::suggest_closest_flag("--draftre", kFlags) == "--drafter",
+               "suggest_closest_flag catches typo '--draftre' -> '--drafter'");
+
+    const auto muse = axd::model::make_preset_spec("muse-glimmer-30b");
+    const auto r5090 = axd::plan::make_preset_card("rtx5090-32g");
+    axd::plan::PlanOptions po;
+    po.set_kv_mode(vx::KvMode::Int8);
+    const int auto_c = axd::plan::recommend_auto_context_length(muse, r5090, po);
+    AXD_EXPECT(auto_c >= 8192 && auto_c <= 65536, "recommend_auto_context_length picks >= 8192 on RTX 5090 32GB");
+  }
+
+  // 6) Protocol Adapters Unit Tests: Anthropic Messages, OpenAI Responses (+ state store), Ollama Compat, WebUI HTML
+  {
+    // (a) Anthropic Messages parse + response + SSE
+    const auto anth_req = axd::server::JsonValue::parse(R"JSON({
+      "model": "claude-sonnet-4-5",
+      "max_tokens": 512,
+      "system": [{"type": "text", "text": "Be concise."}],
+      "thinking": {"type": "enabled", "budget_tokens": 2048},
+      "stop_sequences": ["STOP_NOW"],
+      "tools": [{
+        "name": "read_file",
+        "description": "Read a file",
+        "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}
+      }],
+      "tool_choice": {"type": "tool", "name": "read_file", "disable_parallel_tool_use": true},
+      "messages": [
+        {"role": "user", "content": [
+          {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}},
+          {"type": "text", "text": "Check main.cpp"}
+        ]},
+        {"role": "assistant", "content": [
+          {"type": "thinking", "thinking": "Need to open file."},
+          {"type": "tool_use", "id": "toolu_1", "name": "read_file", "input": {"path": "main.cpp"}}
+        ]},
+        {"role": "user", "content": [
+          {"type": "tool_result", "tool_use_id": "toolu_1", "content": "int main() {}"}
+        ]}
+      ]
+    })JSON");
+    axd::server::CanonicalChatInput cin;
+    std::string perr;
+    AXD_EXPECT(axd::server::parse_anthropic_messages_request(anth_req, 4096, cin, perr),
+               "parse_anthropic_messages_request succeeds on rich multimodal/thinking/tool request");
+    AXD_EXPECT(cin.messages.size() == 4 && cin.messages[0].role == "system" &&
+                   cin.messages[1].images.size() == 1 &&
+                   cin.messages[2].tool_calls.size() == 1 && cin.messages[3].role == "tool" &&
+                   cin.tool_choice == axd::server::ToolChoiceMode::Named && cin.forced_tool_name == "read_file" &&
+                   !cin.parallel_tool_calls && cin.has_explicit_thinking && cin.explicit_thinking &&
+                   cin.stop_sequences.size() == 1 && cin.stop_sequences[0] == "STOP_NOW",
+               "Anthropic Messages adapter accurately maps system, base64 image, thinking, tool_use, tool_result, and tool_choice");
+
+    axd::server::CanonicalChatOutcome out;
+    out.id = "msg_bxd_1"; out.model = "muse-30b"; out.created_unix = 1700000000;
+    out.reasoning = "checking"; out.content = "Done."; out.stop_reason = "tool_calls";
+    out.tool_calls = {{"toolu_9", "read_file", R"({"path":"a.cpp"})"}};
+    out.prompt_tokens = 120; out.cached_prompt_tokens = 80; out.completion_tokens = 15;
+    const auto anth_resp = axd::server::JsonValue::parse(axd::server::format_anthropic_message_response(out));
+    AXD_EXPECT(anth_resp.find("type")->as_string() == "message" &&
+                   anth_resp.find("stop_reason")->as_string() == "tool_use" &&
+                   anth_resp.find("content")->arr.size() == 3 &&
+                   anth_resp.find("usage")->find("cache_read_input_tokens")->as_int64() == 80,
+               "format_anthropic_message_response emits thinking/text/tool_use content blocks and cache_read_input_tokens");
+
+    axd::server::AnthropicSseFormatter asse("msg_1", "muse-30b", 100, 50);
+    std::string astream = asse.emit_start() + asse.emit_thinking_delta("step") +
+                          asse.emit_text_delta("hello") + asse.emit_tool_call(out.tool_calls[0]) +
+                          asse.emit_finish("tool_calls", 15);
+    AXD_EXPECT(astream.find("event: message_start") != std::string::npos &&
+                   astream.find("thinking_delta") != std::string::npos &&
+                   astream.find("text_delta") != std::string::npos &&
+                   astream.find("input_json_delta") != std::string::npos &&
+                   astream.find("event: message_stop") != std::string::npos,
+               "AnthropicSseFormatter emits complete Anthropic SSE event sequence");
+
+    // (b) OpenAI Responses + ResponseStateStore chaining
+    axd::server::ResponseStateStore store;
+    axd::server::StoredResponseRecord prev;
+    prev.response_id = "resp_prev_1";
+    prev.model = "muse-30b";
+    prev.conversation = {{"user", "Hi", "", "", "", {}, {}}, {"assistant", "Hello!", "", "", "", {}, {}}};
+    prev.response_json = R"({"id":"resp_prev_1","object":"response","status":"completed"})";
+    store.put(prev);
+
+    const auto r_req = axd::server::JsonValue::parse(R"JSON({
+      "model": "muse-30b",
+      "previous_response_id": "resp_prev_1",
+      "instructions": "Speak briefly",
+      "input": "Follow up question",
+      "reasoning": {"effort": "low"},
+      "max_output_tokens": 256,
+      "stream": true
+    })JSON");
+    axd::server::CanonicalChatInput rcin;
+    int rcode = 0;
+    std::string rerr;
+    AXD_EXPECT(axd::server::parse_openai_responses_request(r_req, store, 4096, rcin, rcode, rerr) &&
+                   rcin.messages.size() == 4 && rcin.messages[0].role == "system" &&
+                   rcin.messages[1].content == "Hi" && rcin.messages[3].content == "Follow up question" &&
+                   rcin.max_tokens == 256 && rcin.stream,
+               "parse_openai_responses_request chains previous_response_id history + instructions");
+
+    axd::server::ResponsesSseFormatter rsse("resp_2", "muse-30b", 1700000001);
+    const std::string rstream = rsse.emit_start() + rsse.emit_reasoning_delta("hmm") +
+                                rsse.emit_text_delta("ok") + rsse.emit_completed(out);
+    AXD_EXPECT(rstream.find("event: response.created") != std::string::npos &&
+                   rstream.find("event: response.reasoning_summary_text.delta") != std::string::npos &&
+                   rstream.find("event: response.output_text.delta") != std::string::npos &&
+                   rstream.find("event: response.completed") != std::string::npos,
+               "ResponsesSseFormatter emits OpenAI Responses SSE event sequence");
+    AXD_EXPECT(store.erase("resp_prev_1") && !store.get("resp_prev_1", prev),
+               "ResponseStateStore DELETE removes stored response");
+
+    // (c) Ollama compat
+    const auto o_req = axd::server::JsonValue::parse(R"JSON({
+      "model": "gemma4:latest",
+      "messages": [{"role": "user", "content": "Hello", "images": ["AAAA"]}],
+      "format": "json",
+      "options": {"temperature": 0.6, "repeat_penalty": 1.15, "num_predict": 128}
+    })JSON");
+    axd::server::CanonicalChatInput ocin;
+    std::string oerr;
+    AXD_EXPECT(axd::server::parse_ollama_chat_request(o_req, 4096, ocin, oerr) &&
+                   ocin.stream && ocin.messages.size() == 1 && ocin.messages[0].images.size() == 1 &&
+                   !ocin.response_schema_json.empty() && ocin.max_tokens == 128 &&
+                   std::fabs(ocin.repetition_penalty - 1.15f) < 1e-4f,
+               "parse_ollama_chat_request defaults stream=true and maps format/images/options");
+
+    const std::string nd = axd::server::format_ollama_chat_chunk_ndjson("gemma4", "hi", "think", {}, true, &out);
+    AXD_EXPECT(!nd.empty() && nd.back() == '\n' && nd.find("\"done\":true") != std::string::npos &&
+                   nd.find("\"eval_count\":15") != std::string::npos,
+               "format_ollama_chat_chunk_ndjson emits valid NDJSON with eval_count");
+
+    // (d) Modern Zero-CDN WebUI sanity checks
+    const auto& html = axd::server::webui_playground_html();
+    AXD_EXPECT(html.find("e.isComposing") != std::string::npos &&
+                   html.find("e.keyCode !== 229") != std::string::npos &&
+                   html.find("AbortController") != std::string::npos &&
+                   html.find("localStorage") != std::string::npos &&
+                   html.find("/v1/models/load") != std::string::npos &&
+                   html.find("addEventListener(\"paste\"") != std::string::npos,
+               "webui_playground_html includes Korean IME guard, AbortController, localStorage, Router switcher, and clipboard paste");
+  }
+
+  std::printf(" [PASS] v0.4.0 Usability Suite (Bundle Hub, SHA-256, TOML/JSON Config, Auto-Ctx, Anthropic/Responses/Ollama Adapters, KO/EN WebUI)\n");
 }
 
 #if defined(AXD_HAVE_CUDA)
@@ -5257,6 +5539,263 @@ void test_v040_live_gpu_batching_tp2_pp2_and_server() {
       srv_th.join();
       std::printf(" [PASS] v0.3.1 Live OpenAIServer (Keep-Alive, /tokenize, /detokenize, /slots, /metrics, /v1/embeddings, n=2+logprobs, tools+schema, c=4 + Disconnect Cancel)\n");
     }
+
+    // 7) v0.4.0 Heterogeneous Multi-GPU Asymmetric Split Parity (TP=2 75:25 & PP=2 70:30 vs 1-GPU!)
+    {
+      axd::engine::EngineConfig cfg_ref;
+      cfg_ref.device = 0;
+      cfg_ref.max_context = 256;
+      cfg_ref.exact_fp32_fitq = true;
+      cfg_ref.explicit_kv_mode = true;
+      cfg_ref.kv_mode = vx::KvMode::F16;
+      axd::engine::HybridDenseEngine eng_ref(syn_ple, plan_f16, cfg_ref);
+
+      axd::engine::EngineConfig cfg_tp_asym = cfg_ref;
+      cfg_tp_asym.devices = {0, 0};
+      cfg_tp_asym.tensor_split = {75.0f, 25.0f};
+      axd::engine::HybridDenseEngine eng_tp_asym(syn_ple, plan_f16, cfg_tp_asym);
+
+      axd::engine::EngineConfig cfg_pp_asym = cfg_ref;
+      cfg_pp_asym.devices = {0, 0};
+      cfg_pp_asym.pipeline_parallel = true;
+      cfg_pp_asym.tensor_split = {70.0f, 30.0f};
+      axd::engine::HybridDenseEngine eng_pp_asym(syn_ple, plan_f16, cfg_pp_asym);
+
+      const std::vector<int32_t> prompt = {2, 5, 9, 14, 21, 33, 41};
+      std::vector<float> lg_ref(64), lg_tp(64), lg_pp(64);
+      const int32_t a_ref = eng_ref.prefill(prompt, lg_ref.data());
+      const int32_t a_tp = eng_tp_asym.prefill(prompt, lg_tp.data());
+      const int32_t a_pp = eng_pp_asym.prefill(prompt, lg_pp.data());
+      float max_tp_diff = 0.0f, max_pp_diff = 0.0f;
+      for (int i = 0; i < 64; ++i) {
+        max_tp_diff = std::max(max_tp_diff, std::fabs(lg_ref[static_cast<size_t>(i)] - lg_tp[static_cast<size_t>(i)]));
+        max_pp_diff = std::max(max_pp_diff, std::fabs(lg_ref[static_cast<size_t>(i)] - lg_pp[static_cast<size_t>(i)]));
+      }
+      AXD_EXPECT(a_tp == a_ref && max_tp_diff < 1e-3f,
+                 "Asymmetric TP=2 (75:25) prefill logits & argmax match single-GPU reference");
+      AXD_EXPECT(a_pp == a_ref && max_pp_diff < 1e-3f,
+                 "Asymmetric PP=2 (70:30) prefill logits & argmax match single-GPU reference");
+
+      // Multi-step decode parity:
+      const int32_t d_ref = eng_ref.decode_one(a_ref, lg_ref.data());
+      const int32_t d_tp = eng_tp_asym.decode_one(a_tp, lg_tp.data());
+      const int32_t d_pp = eng_pp_asym.decode_one(a_pp, lg_pp.data());
+      AXD_EXPECT(d_tp == d_ref && d_pp == d_ref,
+                 "Asymmetric TP=2 (75:25) and PP=2 (70:30) decode step matches single-GPU argmax");
+      std::printf(" [PASS] v0.4.0 Live GPU Asymmetric TP=2 (75:25, max_diff=%.2e) & PP=2 (70:30, max_diff=%.2e) Parity\n",
+                  static_cast<double>(max_tp_diff), static_cast<double>(max_pp_diff));
+    }
+
+    // 8) v0.4.0 Live Multi-Protocol HTTP E2E (Early /health 503->200, x-api-key + CORS, Anthropic, Responses, Ollama, /props, Router Swap, Fast <2.5s Shutdown)
+    {
+      axd::engine::EngineConfig ecfg;
+      ecfg.device = 0;
+      ecfg.max_context = 256;
+      ecfg.explicit_kv_mode = true;
+      ecfg.kv_mode = vx::KvMode::F16;
+      ecfg.max_slots = 2;
+      ecfg.enable_paged_kv = true;
+      axd::engine::HybridDenseEngine eng_a(syn_ple, plan_f16, ecfg);
+      axd::engine::HybridDenseEngine eng_b(syn_ple, plan_f16, ecfg);
+
+      axd::tok::VocabConfig vc;
+      vc.tokens.resize(64);
+      vc.scores.assign(64, 0.0f);
+      vc.types.assign(64, axd::tok::kTokNormal);
+      vc.bos_id = 1; vc.eos_id = 2; vc.pad_id = 0; vc.unk_id = 0;
+      vc.tokens[0] = "<unk>"; vc.tokens[1] = "<bos>"; vc.tokens[2] = "<eos>";
+      vc.types[0] = axd::tok::kTokControl; vc.types[1] = axd::tok::kTokControl; vc.types[2] = axd::tok::kTokControl;
+      const char* alpha = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ";
+      for (int i = 3; i < 64; ++i) vc.tokens[static_cast<size_t>(i)] = std::string(1, alpha[(i - 3) % 63]);
+      axd::tok::Tokenizer tok(std::move(vc));
+
+      const uint16_t port = static_cast<uint16_t>(28600 + (vx::platform::now_ns() % 10000));
+      axd::server::ServerConfig scfg;
+      scfg.host = "127.0.0.1";
+      scfg.port = port;
+      scfg.model_id = "model-alpha";
+      scfg.max_context = 256;
+      scfg.max_parallel_slots = 2;
+      scfg.api_key = "bxd-secret-test-key";
+      scfg.cors_origin = "https://local.bxd.test";
+      scfg.router_mode = true;
+
+      axd::server::OpenAIServer srv(scfg);
+      axd::server::ModelCatalogInfo ma; ma.id = "model-alpha"; ma.family = "gemma4"; ma.context_length = 256;
+      axd::server::ModelCatalogInfo mb; mb.id = "model-beta"; mb.family = "gemma4"; mb.context_length = 256;
+      srv.set_model_catalog({ma, mb});
+      srv.set_model_loader([&](const std::string& req_id) {
+        axd::server::LoadedModelRuntime rt;
+        rt.model_id = req_id;
+        rt.family_name = "gemma4";
+        rt.max_context = 256;
+        rt.target = (req_id == "model-beta") ? &eng_b : &eng_a;
+        rt.tokenizer = &tok;
+        return rt;
+      });
+      srv.set_loading_state(true, "model-alpha");
+      srv.bind_listening_socket();
+      std::thread srv_th([&]() { srv.serve_forever(); });
+
+#if defined(_WIN32)
+      using TstSock2 = SOCKET;
+      constexpr TstSock2 kBad2 = INVALID_SOCKET;
+      auto close2 = [](TstSock2 s) { if (s != kBad2) ::closesocket(s); };
+#else
+      using TstSock2 = int;
+      constexpr TstSock2 kBad2 = -1;
+      auto close2 = [](TstSock2 s) { if (s >= 0) ::close(s); };
+#endif
+      auto dial = [&]() -> TstSock2 {
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        for (int attempt = 0; attempt < 40; ++attempt) {
+          TstSock2 s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+          if (s != kBad2 && ::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) return s;
+          close2(s);
+          std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        return kBad2;
+      };
+      auto http_once = [&](const std::string& method, const std::string& path,
+                           const std::string& extra_hdrs, const std::string& body) -> std::pair<int, std::string> {
+        TstSock2 s = dial();
+        if (s == kBad2) return {-1, ""};
+        std::string req = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n" + extra_hdrs;
+        if (!body.empty()) req += "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
+        req += "\r\n" + body;
+#if defined(_WIN32)
+        (void)::send(s, req.data(), static_cast<int>(req.size()), 0);
+#else
+        (void)::send(s, req.data(), req.size(), 0);
+#endif
+        std::string resp;
+        char buf[4096];
+        while (true) {
+#if defined(_WIN32)
+          const int n = ::recv(s, buf, static_cast<int>(sizeof(buf)), 0);
+#else
+          const ssize_t n = ::recv(s, buf, sizeof(buf), 0);
+#endif
+          if (n <= 0) break;
+          resp.append(buf, static_cast<size_t>(n));
+        }
+        close2(s);
+        int code = 0;
+        if (const size_t sp = resp.find(' '); sp != std::string::npos) code = std::atoi(resp.c_str() + sp + 1);
+        return {code, resp};
+      };
+      auto body_of = [](const std::string& raw) -> std::string {
+        const size_t p = raw.find("\r\n\r\n");
+        return (p == std::string::npos) ? std::string() : raw.substr(p + 4);
+      };
+
+      // (a) Early /health 503 loading readiness BEFORE model installed:
+      const auto [c_load, r_load] = http_once("GET", "/health", "", "");
+      AXD_EXPECT(c_load == 503 && body_of(r_load).find("\"loading\"") != std::string::npos &&
+                     r_load.find("Access-Control-Allow-Origin: https://local.bxd.test") != std::string::npos,
+                 "Early /health returns 503 loading + custom --cors-origin before weights finish loading");
+
+      // Install model-alpha -> /health flips to 200 ok!
+      {
+        axd::server::LoadedModelRuntime rt;
+        rt.model_id = "model-alpha"; rt.family_name = "gemma4"; rt.max_context = 256;
+        rt.target = &eng_a; rt.tokenizer = &tok;
+        srv.install_runtime(std::move(rt));
+      }
+      const auto [c_ok, r_ok] = http_once("GET", "/health", "", "");
+      AXD_EXPECT(c_ok == 200 && body_of(r_ok).find("\"ok\"") != std::string::npos,
+                 "/health transitions cleanly from 503 loading to 200 ok");
+
+      // (b) Auth: missing key -> 401; x-api-key -> 200; Bearer -> 200!
+      const auto [c_unauth, r_unauth] = http_once("GET", "/v1/models", "", "");
+      const auto [c_xkey, r_xkey] = http_once("GET", "/v1/models", "x-api-key: bxd-secret-test-key\r\n", "");
+      const auto [c_props, r_props] = http_once("GET", "/props", "Authorization: Bearer bxd-secret-test-key\r\n", "");
+      AXD_EXPECT(c_unauth == 401 && c_xkey == 200 && c_props == 200 &&
+                     body_of(r_xkey).find("\"context_length\"") != std::string::npos &&
+                     body_of(r_props).find("\"BlackwellXceed-Dense v0.4.0\"") != std::string::npos,
+                 "Auth accepts both Bearer & x-api-key, /v1/models reports rich metadata, and /props returns 200");
+
+      const std::string auth_x = "x-api-key: bxd-secret-test-key\r\n";
+      const std::string auth_b = "Authorization: Bearer bxd-secret-test-key\r\n";
+
+      // (c) Anthropic Messages API (/v1/messages/count_tokens + non-stream + SSE stream)
+      const auto [c_ct, r_ct] = http_once(
+          "POST", "/v1/messages/count_tokens", auth_x,
+          R"({"model":"model-alpha","messages":[{"role":"user","content":"Hello"}]})");
+      const auto [c_am, r_am] = http_once(
+          "POST", "/v1/messages", auth_x,
+          R"({"model":"model-alpha","max_tokens":4,"messages":[{"role":"user","content":"Hello"}]})");
+      const auto [c_ams, r_ams] = http_once(
+          "POST", "/v1/messages", auth_x,
+          R"({"model":"model-alpha","max_tokens":4,"stream":true,"messages":[{"role":"user","content":"Hello"}]})");
+      AXD_EXPECT(c_ct == 200 && body_of(r_ct).find("\"input_tokens\"") != std::string::npos &&
+                     c_am == 200 && body_of(r_am).find("\"type\":\"message\"") != std::string::npos &&
+                     c_ams == 200 && r_ams.find("event: message_start") != std::string::npos &&
+                     r_ams.find("event: message_stop") != std::string::npos,
+                 "Live Anthropic /v1/messages (non-stream + SSE + count_tokens) works with x-api-key");
+
+      // (d) OpenAI Responses API (POST turn 1 -> GET -> POST turn 2 with previous_response_id + SSE -> DELETE -> GET 404)
+      const auto [c_rp1, r_rp1] = http_once(
+          "POST", "/v1/responses", auth_b,
+          R"({"model":"model-alpha","input":"Hello","max_output_tokens":4})");
+      std::string resp1_id;
+      if (c_rp1 == 200) {
+        const auto d1 = axd::server::JsonValue::parse(body_of(r_rp1));
+        if (const auto* iv = d1.find("id")) resp1_id = iv->as_string("");
+      }
+      const auto [c_rp_get, r_rp_get] = http_once("GET", "/v1/responses/" + resp1_id, auth_b, "");
+      const auto [c_rp2, r_rp2] = http_once(
+          "POST", "/v1/responses", auth_b,
+          "{\"model\":\"model-alpha\",\"previous_response_id\":\"" + resp1_id +
+              "\",\"input\":\"Next\",\"max_output_tokens\":4,\"stream\":true}");
+      const auto [c_rp_del, r_rp_del] = http_once("DELETE", "/v1/responses/" + resp1_id, auth_b, "");
+      const auto [c_rp_404, r_rp_404] = http_once("GET", "/v1/responses/" + resp1_id, auth_b, "");
+      AXD_EXPECT(c_rp1 == 200 && !resp1_id.empty() && c_rp_get == 200 &&
+                     c_rp2 == 200 && r_rp2.find("event: response.completed") != std::string::npos &&
+                     c_rp_del == 200 && c_rp_404 == 404,
+                 "Live OpenAI /v1/responses supports stateful previous_response_id chaining, SSE, GET, and DELETE");
+
+      // (e) Ollama Compatibility API (/api/version, /api/tags, /api/ps, /api/show, /api/chat, /api/generate)
+      const auto [c_ov, r_ov] = http_once("GET", "/api/version", "", "");
+      const auto [c_ot, r_ot] = http_once("GET", "/api/tags", auth_b, "");
+      const auto [c_op, r_op] = http_once("GET", "/api/ps", auth_b, "");
+      const auto [c_os, r_os] = http_once("POST", "/api/show", auth_b, R"({"model":"model-alpha"})");
+      const auto [c_oc, r_oc] = http_once(
+          "POST", "/api/chat", auth_b,
+          R"({"model":"model-alpha","stream":false,"messages":[{"role":"user","content":"Hi"}],"options":{"num_predict":4}})");
+      const auto [c_og, r_og] = http_once(
+          "POST", "/api/generate", auth_b,
+          R"({"model":"model-alpha","stream":true,"prompt":"Hi","options":{"num_predict":4}})");
+      AXD_EXPECT(c_ov == 200 && c_ot == 200 && c_op == 200 && c_os == 200 &&
+                     c_oc == 200 && body_of(r_oc).find("\"done\":true") != std::string::npos &&
+                     c_og == 200 && r_og.find("application/x-ndjson") != std::string::npos &&
+                     r_og.find("\"done\":true") != std::string::npos,
+                 "Live Ollama /api/version, /api/tags, /api/ps, /api/show, /api/chat, and NDJSON /api/generate work");
+
+      // (f) Router Mode on-demand model swap (`model-alpha` -> `model-beta`) + `/v1/completions` include_usage + `repeat_penalty`
+      const auto [c_swap, r_swap] = http_once(
+          "POST", "/v1/completions", auth_b,
+          R"({"model":"model-beta","prompt":"hi","max_tokens":3,"repeat_penalty":1.1,"stream":true,"stream_options":{"include_usage":true}})");
+      const auto [c_unld, r_unld] = http_once("POST", "/v1/models/unload", auth_b, "{}");
+      AXD_EXPECT(c_swap == 200 && r_swap.find("\"model\":\"model-beta\"") != std::string::npos &&
+                     r_swap.find("\"usage\":") != std::string::npos && c_unld == 200,
+                 "Live Router Mode hot-swaps to model-beta on demand, emits /v1/completions stream usage, and unloads cleanly");
+
+      // (g) Fast graceful shutdown (< 2.5s) even while an idle Keep-Alive TCP socket stays open!
+      TstSock2 idle_ka = dial();
+      AXD_EXPECT(idle_ka != kBad2, "Opened idle Keep-Alive socket before shutdown");
+      const auto t_stop0 = std::chrono::steady_clock::now();
+      srv.request_stop();
+      srv_th.join();
+      const double stop_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_stop0).count();
+      close2(idle_ka);
+      AXD_EXPECT(stop_ms < 2500.0, "Graceful shutdown wakes idle Keep-Alive socket in < 2.5s (not 30s!)");
+      std::printf(" [PASS] v0.4.0 Live Multi-Protocol Server E2E (503->200, x-api-key+CORS, Anthropic, Responses, Ollama, Router Swap, Shutdown=%.0f ms)\n",
+                  stop_ms);
+    }
   }
 }
 #endif
@@ -5290,6 +5829,7 @@ int main() {
     test_v030_dgx_spark_unified_and_dflash_m32();
     test_v030_pr5_p1_regressions();
     test_v040_host_paged_kv_nvfp4_ple_lora_split_and_ssrf();
+    test_v040_usability_hub_protocols_and_webui();
 #if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();

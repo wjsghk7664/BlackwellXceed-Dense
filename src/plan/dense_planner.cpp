@@ -846,6 +846,48 @@ int recommend_max_parallel_slots(const model::DenseModelSpec& m,
   return 1;
 }
 
+int recommend_auto_context_length(const model::DenseModelSpec& m,
+                                  const HardwareEnvelope& hw,
+                                  const PlanOptions& base_opts,
+                                  const std::function<uint64_t(int)>& drafter_vram_for_ctx,
+                                  int preferred_cap) {
+  const int model_max = (m.ctx_train > 0) ? m.ctx_train : 131072;
+  const int hw_cap = hw.is_unified
+                         ? 131072
+                         : ((hw.vram_total_bytes >= (28ull << 30)) ? 65536 : 32768);
+  const int upper = std::min({model_max, std::max(4096, preferred_cap), hw_cap});
+  const uint64_t safety_headroom = hw.is_unified
+                                       ? (2048ull << 20)
+                                       : (hw.is_wddm ? (512ull << 20) : (384ull << 20));
+  auto fits_ctx = [&](int cand, bool require_full_vram) -> bool {
+    PlanOptions po = base_opts;
+    po.max_context = cand;
+    if (drafter_vram_for_ctx) {
+      po.drafter_vram_bytes = drafter_vram_for_ctx(cand);
+    }
+    try {
+      const SplitPlan sp = build_split_plan(m, hw, po);
+      if (po.spec_window_m > 1 && po.drafter_vram_bytes > 0 && sp.drafter_vram_bytes == 0) return false;
+      if (require_full_vram && (sp.host_pinned_dma_bytes > 0 || sp.host_avx2_ram_bytes > 0)) return false;
+      return (sp.total_vram_used_bytes + safety_headroom) <= sp.usable_vram_budget;
+    } catch (...) {
+      return false;
+    }
+  };
+  static constexpr int kCtxTiers[] = {262144, 131072, 65536, 32768, 16384, 8192, 4096};
+  // Pass 1: largest 100% Full-VRAM context tier within `upper`.
+  for (int c : kCtxTiers) {
+    if (c > upper) continue;
+    if (fits_ctx(c, /*require_full_vram=*/true)) return c;
+  }
+  // Pass 2: if model requires hybrid offload (e.g. 12 GB GPU), pick a clean hybrid tier without KV OOM.
+  for (int c : {16384, 8192, 4096}) {
+    if (c > upper) continue;
+    if (fits_ctx(c, /*require_full_vram=*/false)) return c;
+  }
+  return std::min(4096, model_max);
+}
+
 std::string format_split_plan(const model::DenseModelSpec& m, const SplitPlan& p) {
   auto gib = [](uint64_t b) { return static_cast<double>(b) / 1073741824.0; };
   auto mib = [](uint64_t b) { return static_cast<double>(b) / 1048576.0; };
@@ -861,7 +903,7 @@ std::string format_split_plan(const model::DenseModelSpec& m, const SplitPlan& p
 
   std::string out;
   out += std::format("================================================================================\n");
-  out += std::format(" BlackwellXceed-Dense v0.3.1 (`bxd`) sm_120a / sm_121a Full-VRAM & Hybrid Plan\n");
+  out += std::format(" BlackwellXceed-Dense v0.4.0 (`bxd`) sm_120a / sm_121a Full-VRAM & Hybrid Plan\n");
   out += std::format("================================================================================\n");
   out += std::format(" Model          : {} ({}, {}, {:.2f}B params, {} layers)\n",
                      m.name, model::family_name(m.family), model::act_name(m.act),

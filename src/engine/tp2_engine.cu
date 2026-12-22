@@ -768,6 +768,66 @@ struct HybridDenseEngine::Tp2Impl::State {
     if (rk.stream) { (void)cudaStreamDestroy(rk.stream); rk.stream = nullptr; }
   }
 
+  float split_r0 = 0.5f;
+
+  static float resolve_tp2_split_ratio(int d0,
+                                       int d1,
+                                       bool same_dev,
+                                       const std::vector<float>& user_split,
+                                       uint64_t total_model_bytes) {
+    if (!user_split.empty()) {
+      if (user_split.size() != 2) {
+        vx::fail("TP2: --tensor-split expects exactly 2 weights for 2 GPUs (got {})", user_split.size());
+      }
+      const double w0 = static_cast<double>(user_split[0]);
+      const double w1 = static_cast<double>(user_split[1]);
+      if (w0 <= 0.0 || w1 <= 0.0 || !std::isfinite(w0) || !std::isfinite(w1)) {
+        vx::fail("TP2: --tensor-split weights must be positive finite numbers");
+      }
+      return static_cast<float>(std::clamp(w0 / (w0 + w1), 0.10, 0.90));
+    }
+    if (same_dev) return 0.5f;
+
+    size_t free0 = 0, tot0 = 0, free1 = 0, tot1 = 0;
+    int clk0 = 0, bus0 = 0, clk1 = 0, bus1 = 0;
+    if (cudaSetDevice(d0) == cudaSuccess) {
+      (void)cudaMemGetInfo(&free0, &tot0);
+      (void)cudaDeviceGetAttribute(&clk0, cudaDevAttrMemoryClockRate, d0);
+      (void)cudaDeviceGetAttribute(&bus0, cudaDevAttrGlobalMemoryBusWidth, d0);
+    }
+    if (cudaSetDevice(d1) == cudaSuccess) {
+      (void)cudaMemGetInfo(&free1, &tot1);
+      (void)cudaDeviceGetAttribute(&clk1, cudaDevAttrMemoryClockRate, d1);
+      (void)cudaDeviceGetAttribute(&bus1, cudaDevAttrGlobalMemoryBusWidth, d1);
+    }
+    (void)cudaGetLastError();
+
+    const double bw0 = (clk0 > 0 && bus0 > 0) ? (static_cast<double>(clk0) * static_cast<double>(bus0)) : 0.0;
+    const double bw1 = (clk1 > 0 && bus1 > 0) ? (static_cast<double>(clk1) * static_cast<double>(bus1)) : 0.0;
+    const double r_vram = (free0 + free1 > 0)
+                              ? (static_cast<double>(free0) / static_cast<double>(free0 + free1))
+                              : 0.5;
+    const double r_bw = (bw0 > 0.0 && bw1 > 0.0) ? (bw0 / (bw0 + bw1)) : r_vram;
+    if (std::abs(r_bw - 0.5) <= 0.05 && std::abs(r_vram - 0.5) <= 0.05) {
+      return 0.5f;
+    }
+    double r = r_bw;
+    if (total_model_bytes > 0 && free0 > 0 && free1 > 0) {
+      const double margin = static_cast<double>(512ull << 20);
+      const double usable0 = std::max(static_cast<double>(256ull << 20), static_cast<double>(free0) - margin);
+      const double usable1 = std::max(static_cast<double>(256ull << 20), static_cast<double>(free1) - margin);
+      const double denom = static_cast<double>(total_model_bytes);
+      const double max_r0 = std::min(0.85, usable0 / denom);
+      const double min_r0 = std::max(0.15, 1.0 - (usable1 / denom));
+      if (min_r0 <= max_r0) {
+        r = std::clamp(r, min_r0, max_r0);
+      } else {
+        r = std::clamp(r_vram, 0.15, 0.85);
+      }
+    }
+    return static_cast<float>(std::clamp(r, 0.15, 0.85));
+  }
+
   void init(const ref::RawDenseWeights& rw) {
     ranks[0].rank = 0; ranks[0].dev = dev0;
     ranks[1].rank = 1; ranks[1].dev = dev1;
@@ -802,15 +862,24 @@ struct HybridDenseEngine::Tp2Impl::State {
     }
     for (int l = 0; l < spec.n_layer; ++l) {
       const auto& ls = spec.layers[l];
-      if ((ls.n_head % 2) != 0) {
-        vx::fail("TP2: layer {} n_head={} must be divisible by 2", l, ls.n_head);
+      if (ls.n_head < 2) {
+        vx::fail("TP2: layer {} n_head={} must be >= 2", l, ls.n_head);
       }
-      if (ls.n_head_kv > 1 && (ls.n_head_kv % 2) != 0) {
-        vx::fail("TP2: layer {} n_head_kv={} must be 1 or divisible by 2", l, ls.n_head_kv);
+      if (ls.n_head_kv > 1 && (ls.n_head % ls.n_head_kv) != 0) {
+        vx::fail("TP2: layer {} n_head={} must be divisible by n_head_kv={}", l, ls.n_head, ls.n_head_kv);
       }
       const int hd = ls.head_dim;
       if (vx::is_nvfp4_kv(kv_mode) && (hd % 32) != 0) kv_mode = vx::KvMode::Int8;
       if (kv_mode == vx::KvMode::NvFp4Fwht && (hd % 128) != 0) kv_mode = vx::KvMode::NvFp4;
+    }
+    const uint64_t est_model_bytes =
+        spec.bytes_attn_total + spec.bytes_ffn_total + spec.bytes_head + spec.bytes_norms + spec.bytes_ple_vram;
+    split_r0 = resolve_tp2_split_ratio(dev0, dev1, same_device, cfg.tensor_split, est_model_bytes);
+    if (std::abs(split_r0 - 0.5f) > 0.005f || !cfg.tensor_split.empty()) {
+      std::printf("[TP2] Asymmetric heterogeneous split: GPU%d=%.1f%% / GPU%d=%.1f%% (%s)\n",
+                  dev0, static_cast<double>(split_r0) * 100.0,
+                  dev1, static_cast<double>(1.0f - split_r0) * 100.0,
+                  cfg.tensor_split.empty() ? "auto BW+VRAM" : "explicit --tensor-split");
     }
     kv_int8 = (kv_mode == vx::KvMode::Int8);
     num_slots = std::clamp(cfg.max_slots, 1, kMaxBatchedSlots);
@@ -907,9 +976,13 @@ struct HybridDenseEngine::Tp2Impl::State {
       if (kern::gpu::ggml_gpu::needs_iq_tables(t)) rk.any_iq_weights = true;
     };
 
-    const int v0 = (spec.n_vocab <= 1)
-                       ? spec.n_vocab
-                       : std::clamp(((spec.n_vocab / 2 + 7) / 8) * 8, 1, spec.n_vocab - 1);
+    int v0 = spec.n_vocab;
+    if (spec.n_vocab > 1) {
+      const int raw_v0 = static_cast<int>(std::lround(spec.n_vocab * static_cast<double>(split_r0)));
+      const int aligned_v0 = ((raw_v0 + 4) / 8) * 8;
+      v0 = (spec.n_vocab >= 16) ? std::clamp(aligned_v0, 8, spec.n_vocab - 8)
+                                : std::clamp(raw_v0, 1, spec.n_vocab - 1);
+    }
     rk.vocab_start = (r == 0) ? 0 : v0;
     rk.vocab_count = (r == 0) ? v0 : (spec.n_vocab - v0);
 
@@ -949,19 +1022,36 @@ struct HybridDenseEngine::Tp2Impl::State {
       const auto& lw = rw.layers[l];
       auto& ly = rk.layers[static_cast<size_t>(l)];
 
-      ly.n_head_local = ls.n_head / 2;
-      ly.n_head_kv_local = (ls.n_head_kv == 1) ? 1 : (ls.n_head_kv / 2);
+      if (ls.n_head_kv >= 2) {
+        const int gqa_group = ls.n_head / ls.n_head_kv;
+        const int kv0 = std::clamp(static_cast<int>(std::lround(ls.n_head_kv * static_cast<double>(split_r0))),
+                                   1, ls.n_head_kv - 1);
+        const int h0 = kv0 * gqa_group;
+        ly.n_head_local = (r == 0) ? h0 : (ls.n_head - h0);
+        ly.n_head_kv_local = (r == 0) ? kv0 : (ls.n_head_kv - kv0);
+        ly.q_off = (r == 0) ? 0 : (h0 * ls.head_dim);
+        ly.kv_off = (r == 0) ? 0 : (kv0 * ls.head_dim);
+      } else {
+        const int h0 = std::clamp(static_cast<int>(std::lround(ls.n_head * static_cast<double>(split_r0))),
+                                  1, ls.n_head - 1);
+        ly.n_head_local = (r == 0) ? h0 : (ls.n_head - h0);
+        ly.n_head_kv_local = 1;
+        ly.q_off = (r == 0) ? 0 : (h0 * ls.head_dim);
+        ly.kv_off = 0;
+      }
       ly.q_dim_local = ly.n_head_local * ls.head_dim;
       ly.kv_dim_local = ly.n_head_kv_local * ls.head_dim;
-      ly.q_off = r * ly.q_dim_local;
-      ly.kv_off = (ls.n_head_kv == 1) ? 0 : (r * ly.kv_dim_local);
 
       const int align_g = tp2_quant_block_cols(lw.ffn_gate.type);
       const int align_u = tp2_quant_block_cols(lw.ffn_up.type);
       const int align_d = tp2_quant_block_cols(lw.ffn_down.type);
       const int ffn_align = std::lcm(std::lcm(align_g, align_u), align_d);
-      int n_ff0 = ((ls.n_ff / 2) / ffn_align) * ffn_align;
-      if (n_ff0 <= 0 || n_ff0 >= ls.n_ff) n_ff0 = ls.n_ff / 2;
+      int n_ff0 = static_cast<int>(std::lround((ls.n_ff * static_cast<double>(split_r0)) / ffn_align)) * ffn_align;
+      if (ls.n_ff >= 2 * ffn_align) {
+        n_ff0 = std::clamp(n_ff0, ffn_align, ls.n_ff - ffn_align);
+      } else {
+        n_ff0 = std::clamp(static_cast<int>(std::lround(ls.n_ff * static_cast<double>(split_r0))), 1, ls.n_ff - 1);
+      }
       ly.n_ff_local = (r == 0) ? n_ff0 : (ls.n_ff - n_ff0);
       ly.ff_off = (r == 0) ? 0 : n_ff0;
 

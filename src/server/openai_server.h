@@ -23,8 +23,10 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -372,6 +374,25 @@ class StopSequenceFilter {
 // Resolves default `max_tokens` for OpenAI endpoints & Playground (`4096`, overridable via `BXD_DEFAULT_MAX_TOKENS`).
 int resolve_default_max_tokens();
 
+// Model catalog metadata shared by `/v1/models`, `/props`, Ollama `/api/tags|ps|show`, and Router Mode.
+struct ModelCatalogInfo {
+  std::string id;
+  std::string family;
+  std::string quant;
+  uint64_t size_bytes = 0;
+  int context_length = 4096;
+  bool loaded = false;
+  bool has_vision = false;
+  bool has_tools = true;
+  bool has_thinking = true;
+  bool has_drafter = false;
+  uint64_t vram_bytes = 0;
+};
+
+class ResponseStateStore;
+struct CanonicalChatInput;
+struct CanonicalChatOutcome;
+
 #if defined(AXD_HAVE_CUDA)
 
 // Expands each single `vision_spec.image_token_id` (`<|patch|>`) placeholder in `raw_prompt_ids` into
@@ -399,32 +420,95 @@ struct ServerConfig {
   float default_relax_r = 0.0f;        // Default 100% strict lossless serving
   float default_relax_r_prose = 0.0f;  // Default 100% strict lossless serving
   std::string api_key;
+  std::string cors_origin = "*";       // Configurable `Access-Control-Allow-Origin` (`--cors-origin`)
   bool allow_local_images = false;     // Security default: disable server-side local file reads unless opted in
   bool allow_remote_images = false;    // Security default: disable server-side remote HTTP(S) fetches unless opted in
+  bool router_mode = false;            // True when serving a multi-model catalog with on-demand load/unload
+  int models_max = 1;                  // Max concurrently resident models in Router Mode (currently 1)
 };
+
+// Runtime bundle installed into `OpenAIServer` (either non-owning pointers from the classic constructor
+// or owning `owner_keepalive` from async startup / Router Mode dynamic loader).
+struct LoadedModelRuntime {
+  std::string model_id;
+  std::string family_name;
+  std::string quant_name;
+  int max_context = 4096;
+  uint64_t size_bytes = 0;
+  uint64_t vram_bytes = 0;
+  int64_t loaded_unix = 0;
+  std::shared_ptr<void> owner_keepalive;
+  engine::HybridDenseEngine* target = nullptr;
+  engine::HybridDenseEngine* companion_drafter = nullptr;
+  spec::DFlashDrafter* dflash_drafter = nullptr;
+  vision::VisionEncoder* vision_encoder = nullptr;
+  const tok::Tokenizer* tokenizer = nullptr;
+};
+
+using RouterModelLoader = std::function<LoadedModelRuntime(const std::string& model_id)>;
 
 class OpenAIServer {
  public:
+  // Classic synchronous constructor (100% backwards-compatible: model is already loaded).
   OpenAIServer(engine::HybridDenseEngine& target,
                engine::HybridDenseEngine* companion_drafter,
                spec::DFlashDrafter* dflash_drafter,
                const tok::Tokenizer& tokenizer,
                ServerConfig cfg,
                vision::VisionEncoder* vision_encoder = nullptr);
+
+  // Async-loading / Router Mode constructor: allows binding the HTTP socket BEFORE weights finish loading
+  // (so `/health` immediately serves `503 {"status":"loading"}`) and hot-swapping models on demand.
+  explicit OpenAIServer(ServerConfig cfg);
   ~OpenAIServer();
 
   OpenAIServer(const OpenAIServer&) = delete;
   OpenAIServer& operator=(const OpenAIServer&) = delete;
 
-  // Binds listening TCP socket and serves HTTP/1.1 + SSE requests until `request_stop()` or process termination.
+  // Sets the discoverable model catalog (Router Mode / `/v1/models` / Ollama `/api/tags`).
+  void set_model_catalog(std::vector<ModelCatalogInfo> catalog);
+
+  // Registers the dynamic model loader callback used by Router Mode (`POST /v1/models/load` & auto-swap).
+  void set_model_loader(RouterModelLoader loader);
+
+  // Updates early startup loading status (`/health` returns `503 {"status":"loading"}` while `loading == true`).
+  void set_loading_state(bool loading, std::string pending_model = "", std::string load_error = "");
+
+  // Installs a newly loaded model runtime atomically (drains active requests & frees any previous runtime first).
+  void install_runtime(LoadedModelRuntime rt);
+
+  // Drains active requests and unloads the currently resident GPU model runtime.
+  void unload_runtime();
+
+  // Optionally binds the TCP listening socket early before calling `serve_forever()` on another or the same thread.
+  void bind_listening_socket();
+
+  // Binds listening TCP socket (if not already bound) and serves HTTP/1.1 + SSE requests until `request_stop()`.
   void serve_forever();
   void request_stop();
 
  private:
+  struct ActiveRuntime;
   struct EmbeddingWorkItem;
+  enum class CanonicalWire : uint8_t { Anthropic, Responses, OllamaChat, OllamaGenerate };
 
-  void scheduler_worker_loop();
   void handle_client(uintptr_t sock_handle);
+  bool ensure_model_for_request(uintptr_t sock_handle,
+                                std::string_view requested_model,
+                                bool keep_alive,
+                                std::shared_lock<std::shared_mutex>& out_lock,
+                                ActiveRuntime*& out_rt);
+  bool ensure_model_loaded_locked_swap(const std::string& model_id, std::string& err_out);
+  std::string resolve_catalog_model_id_unlocked(std::string_view requested) const;
+  std::vector<ModelCatalogInfo> snapshot_catalog_unlocked() const;
+
+  bool run_canonical_chat(ActiveRuntime& rt,
+                          uintptr_t sock_handle,
+                          const CanonicalChatInput& cin,
+                          CanonicalWire wire,
+                          bool keep_alive,
+                          CanonicalChatOutcome* out_outcome = nullptr);
+
   bool handle_chat_completions(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
   bool handle_text_completions(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
   bool handle_embeddings(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
@@ -432,42 +516,33 @@ class OpenAIServer {
   bool handle_detokenize(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
   bool handle_slots(uintptr_t sock_handle, bool head_only, bool keep_alive);
   bool handle_metrics(uintptr_t sock_handle, bool head_only, bool keep_alive);
+  bool handle_props(uintptr_t sock_handle, bool head_only, bool keep_alive);
+  bool handle_anthropic_messages(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
+  bool handle_anthropic_count_tokens(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
+  bool handle_openai_responses_post(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
+  bool handle_openai_responses_get(uintptr_t sock_handle, std::string_view resp_id, bool keep_alive);
+  bool handle_openai_responses_delete(uintptr_t sock_handle, std::string_view resp_id, bool keep_alive);
+  bool handle_ollama_tags(uintptr_t sock_handle, bool keep_alive);
+  bool handle_ollama_ps(uintptr_t sock_handle, bool keep_alive);
+  bool handle_ollama_show(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
+  bool handle_ollama_chat(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
+  bool handle_ollama_generate(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
+  bool handle_router_load(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
+  bool handle_router_unload(uintptr_t sock_handle, bool keep_alive);
 
-  engine::HybridDenseEngine& target_;
-  engine::HybridDenseEngine* companion_drafter_ = nullptr;
-  spec::DFlashDrafter* dflash_drafter_ = nullptr;
-  vision::VisionEncoder* vision_encoder_ = nullptr;
-  const tok::Tokenizer& tok_;
   ServerConfig cfg_;
-  ChatTemplateStyle template_style_ = ChatTemplateStyle::Auto;
+  int64_t server_start_unix_ = 0;
 
-  std::vector<int32_t> extra_eos_ids_;
-  std::vector<int32_t> all_end_toks_;
-  int32_t start_tok_id_ = -1;          // `<|start|>` on Muse Glimmer
-  int32_t thought_end_tok_id_ = -1;    // `<channel|>` (Gemma 4) or `<|eom|>` (Muse Glimmer)
-  int32_t content_start_tok_id_ = -1;  // `<|message|>` on Muse Glimmer
-  Gemma4ControlTokens gemma4_ctrl_;    // Native Gemma 4 control token IDs
-  int32_t think_open_tok_id_ = -1;     // `<think>` special token (Qwen3 / DeepSeek-R1 / Phi-4-reasoning)
-  int32_t think_close_tok_id_ = -1;    // `</think>` special token
-  int32_t thought_open_tok_id_ = -1;   // `<thought>` special token
-  int32_t thought_close_tok_id_ = -1;  // `</thought>` special token
-  int32_t tool_call_open_tok_id_ = -1;   // `<tool_call>` special token (Qwen2.5 / Qwen3 / Hermes)
-  int32_t tool_call_close_tok_id_ = -1;  // `</tool_call>` special token
-  std::shared_ptr<const spec::VocabByteTrie> vocab_trie_;
+  mutable std::shared_mutex runtime_mu_;
+  std::mutex swap_mu_;
+  std::unique_ptr<ActiveRuntime> active_;
+  std::vector<ModelCatalogInfo> catalog_;
+  RouterModelLoader router_loader_;
+  std::atomic<bool> loading_{false};
+  std::string loading_model_;
+  std::string load_error_;
 
-  std::unique_ptr<spec::MultiSlotSpecScheduler> scheduler_;
-  std::atomic<bool> stop_worker_{false};
-  std::mutex emb_mu_;
-  std::condition_variable emb_cv_;
-  std::vector<std::shared_ptr<EmbeddingWorkItem>> emb_queue_;
-  std::mutex vision_mu_;
-  std::vector<std::pair<uint64_t, std::shared_ptr<const vision::VisionEncodeResult>>> vision_lru_;
-  std::mutex trie_mu_;
-
-  std::mutex engine_mu_;
-  std::vector<int32_t> cached_kv_tokens_;
-  std::vector<uint64_t> cached_img_hashes_;
-  std::vector<std::shared_ptr<const vision::VisionEncodeResult>> cached_img_results_;
+  std::unique_ptr<ResponseStateStore> response_store_;
   std::atomic<uint64_t> req_seq_{0};
 
   std::atomic<bool> stop_requested_{false};
@@ -475,7 +550,6 @@ class OpenAIServer {
   std::atomic<int> active_clients_{0};
   std::mutex clients_mu_;
   std::condition_variable clients_cv_;
-  std::unique_ptr<void, void(*)(void*)> worker_thread_holder_{nullptr, +[](void*) {}};
 };
 
 #endif  // AXD_HAVE_CUDA

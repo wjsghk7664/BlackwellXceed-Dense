@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(BlackwellXceedDense VERSION 0.3.1 LANGUAGES CXX)
+project(BlackwellXceedDense VERSION 0.4.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -169,7 +169,9 @@ add_library(bxdhost STATIC
   src/kern/cpu_fitq_avx2.cpp
   src/spec/json_grammar.cpp
   src/spec/prose.cpp
+  src/cli/bundle_hub.cpp
   src/server/openai_server.cpp
+  src/server/protocol_adapters.cpp
   src/ref/dense_ref.cpp
   src/vision/vision_image.cpp
 )
