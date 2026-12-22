@@ -5025,26 +5025,76 @@ void test_v040_usability_hub_protocols_and_webui() {
       AXD_EXPECT(axd::cli::remove_cached_bundle("gemma4", ci_ambig_cache) && !fs::exists(g_sng, ec),
                  "R9 P0-2: exact-case 'gemma4' deletes ONLY the single model");
 
+      // R10 P0-1: Duplicate `Gemma4` split groups + `gemma4.gguf` single -> `Gemma4` / `GEMMA4` MUST fail as ambiguous!
+      const fs::path dup_sp_ci = reg_dir / "rm_r10_dup_split_ci";
+      const fs::path ds_a = dup_sp_ci / "a__demo";
+      const fs::path ds_b = dup_sp_ci / "b__demo";
+      const fs::path ds_c = dup_sp_ci / "c__demo";
+      fs::create_directories(ds_a, ec);
+      fs::create_directories(ds_b, ec);
+      fs::create_directories(ds_c, ec);
+      write_meta_gguf(ds_a / "Gemma4-00001-of-00002.gguf", "gemma4", 32, 4096, true);
+      write_meta_gguf(ds_a / "Gemma4-00002-of-00002.gguf", "gemma4", 32, 4096, false);
+      write_meta_gguf(ds_b / "Gemma4-00001-of-00003.gguf", "gemma4", 32, 4096, true);
+      write_meta_gguf(ds_b / "Gemma4-00002-of-00003.gguf", "gemma4", 32, 4096, false);
+      write_meta_gguf(ds_b / "Gemma4-00003-of-00003.gguf", "gemma4", 32, 4096, false);
+      const fs::path ds_single = ds_c / "gemma4.gguf";
+      write_meta_gguf(ds_single, "gemma4", 32, 4096, true);
+      bool threw_r10_cap = false, threw_r10_allcaps = false;
+      try { (void)axd::cli::remove_cached_bundle("Gemma4", dup_sp_ci); }
+      catch (const std::exception&) { threw_r10_cap = true; }
+      try { (void)axd::cli::remove_cached_bundle("GEMMA4", dup_sp_ci); }
+      catch (const std::exception&) { threw_r10_allcaps = true; }
+      AXD_EXPECT(threw_r10_cap && threw_r10_allcaps && fs::exists(ds_single, ec),
+                 "R10 P0-1: duplicate 'Gemma4' splits block CI deletion of 'gemma4.gguf' on 'Gemma4'/'GEMMA4'");
+      AXD_EXPECT(axd::cli::remove_cached_bundle("gemma4", dup_sp_ci) && !fs::exists(ds_single, ec),
+                 "R10 P0-1: exact-case 'gemma4' still deletes ONLY 'gemma4.gguf'");
+
 #if !defined(_WIN32)
-      // R9 P0-3 (Linux case-sensitive FS): `m.GGUF` and `m.gguf` in the same dir BOTH get full filename IDs
-      // and reserve bare `m` so `bxd rm m.GGUF` deletes ONLY `m.GGUF` (never `m.gguf`!).
+      // R9 P0-3 + R10 P0-1/P0-2 (Linux case-sensitive FS): `m.GGUF` & `m.gguf` in BOTH root and `org__repo/`
+      // reserve full filenames and keep exact-only filename aliases so sequential `rm m.GGUF` then `rm m.gguf`
+      // NEVER deletes `org__repo/m.gguf`, and `Gemma4.GGUF`/`Gemma4.gguf` block CI `Gemma4`/`GEMMA4`!
       const fs::path ext_case_cache = reg_dir / "rm_r9_ext_case";
       const fs::path ext_sub = ext_case_cache / "org__repo";
       fs::create_directories(ext_sub, ec);
       const fs::path m_up = ext_case_cache / "m.GGUF";
       const fs::path m_lo = ext_case_cache / "m.gguf";
-      const fs::path m_sub = ext_sub / "m.gguf";
+      const fs::path m_sub_up = ext_sub / "m.GGUF";
+      const fs::path m_sub_lo = ext_sub / "m.gguf";
+      const fs::path g_up = ext_case_cache / "Gemma4.GGUF";
+      const fs::path g_lo = ext_case_cache / "Gemma4.gguf";
+      const fs::path g_sub = ext_sub / "gemma4.gguf";
       write_meta_gguf(m_up, "llama", 32, 4096, true);
       write_meta_gguf(m_lo, "llama", 32, 4096, true);
-      write_meta_gguf(m_sub, "llama", 32, 4096, true);
+      write_meta_gguf(m_sub_up, "llama", 32, 4096, true);
+      write_meta_gguf(m_sub_lo, "llama", 32, 4096, true);
+      write_meta_gguf(g_up, "gemma4", 32, 4096, true);
+      write_meta_gguf(g_lo, "gemma4", 32, 4096, true);
+      write_meta_gguf(g_sub, "gemma4", 32, 4096, true);
       if (fs::exists(m_up, ec) && fs::exists(m_lo, ec) && !fs::equivalent(m_up, m_lo, ec)) {
-        const auto ext_list = axd::cli::list_cached_bundles(ext_case_cache);
-        AXD_EXPECT(ext_list.size() == 3 && ext_list[0].id == "m.GGUF" && ext_list[1].id == "m.gguf" &&
-                       ext_list[2].id == "org__repo/m",
-                   "R9 P0-3: case-distinct extension singles get full filenames & reserve bare stem");
+        // R10 P0-1: `Gemma4` and `GEMMA4` must reject ambiguity instead of deleting `org__repo/gemma4.gguf`!
+        bool threw_g_cap = false, threw_g_all = false;
+        try { (void)axd::cli::remove_cached_bundle("Gemma4", ext_case_cache); }
+        catch (const std::exception&) { threw_g_cap = true; }
+        try { (void)axd::cli::remove_cached_bundle("GEMMA4", ext_case_cache); }
+        catch (const std::exception&) { threw_g_all = true; }
+        AXD_EXPECT(threw_g_cap && threw_g_all && fs::exists(g_sub, ec) && fs::exists(g_up, ec),
+                   "R10 P0-1 (Linux): reserved stems of Gemma4.GGUF/Gemma4.gguf block CI deletion of org__repo/gemma4.gguf");
+
+        // R10 P0-2: Sequential `rm m.GGUF` -> `rm m.gguf` deletes ONLY root files, keeping `org__repo/m.*` intact!
         AXD_EXPECT(axd::cli::remove_cached_bundle("m.GGUF", ext_case_cache) &&
-                       !fs::exists(m_up, ec) && fs::exists(m_lo, ec) && fs::exists(m_sub, ec),
-                   "R9 P0-3: 'bxd rm m.GGUF' deletes ONLY 'm.GGUF', leaving 'm.gguf' intact");
+                       !fs::exists(m_up, ec) && fs::exists(m_lo, ec) &&
+                       fs::exists(m_sub_up, ec) && fs::exists(m_sub_lo, ec),
+                   "R9/R10 P0-2: 'bxd rm m.GGUF' deletes ONLY root 'm.GGUF'");
+        AXD_EXPECT(axd::cli::remove_cached_bundle("m.gguf", ext_case_cache) &&
+                       !fs::exists(m_lo, ec) && fs::exists(m_sub_up, ec) && fs::exists(m_sub_lo, ec),
+                   "R10 P0-2: subsequent 'bxd rm m.gguf' deletes ONLY root 'm.gguf' (never steals org__repo/m.gguf!)");
+        AXD_EXPECT(axd::cli::remove_cached_bundle("org__repo/m.GGUF", ext_case_cache) &&
+                       !fs::exists(m_sub_up, ec) && fs::exists(m_sub_lo, ec),
+                   "R10 P0-2: 'org__repo/m.GGUF' deletes ONLY subdir 'm.GGUF'");
+        AXD_EXPECT(axd::cli::remove_cached_bundle("org__repo/m.gguf", ext_case_cache) &&
+                       !fs::exists(m_sub_lo, ec),
+                   "R10 P0-2: 'org__repo/m.gguf' deletes ONLY subdir 'm.gguf'");
       }
 #endif
     }

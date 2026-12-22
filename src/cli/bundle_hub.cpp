@@ -1114,8 +1114,13 @@ std::vector<DiscoveredBundle> discover_all_models_in_dirs(const std::vector<std:
           id = intrinsic_name + "-" + std::to_string(suffix++);
         }
       }
-      if (dup_ext_single) {
-        used_ids.insert(raw_stem);
+      if (!e.is_split) {
+        // Always reserve the single file's full filename (e.g. `m.gguf`) so that if a same-dir case-ext sibling
+        // (`m.GGUF`) is deleted and this file's display ID simplifies to `m`, NO later subdirectory can steal `m.gguf`!
+        used_ids.insert(vx::platform::path_to_utf8(e.path.filename()));
+        if (dup_ext_single) {
+          used_ids.insert(raw_stem);
+        }
       }
       b.id = id;
 
@@ -2022,6 +2027,7 @@ bool remove_cached_bundle(std::string_view query, const std::filesystem::path& c
   std::vector<const DiscoveredBundle*> display_exact_matches;
   std::vector<const DiscoveredBundle*> alias_exact_matches;
   std::vector<const DiscoveredBundle*> combined_ci_matches;
+  std::set<std::string> first_single_filename_owners;
   bool has_repo_conflict_model = false;
 
   for (const auto& b : bundles) {
@@ -2029,6 +2035,7 @@ bool remove_cached_bundle(std::string_view query, const std::filesystem::path& c
     const bool in_subdir = is_direct_child_of_canonical_root(sd, root);
     const std::string dir_lbl = dir_label_for_model_id(sd);
     const std::string shard1_stem = vx::platform::path_to_utf8(b.main_path.stem());
+    const std::string raw_filename = vx::platform::path_to_utf8(b.main_path.filename());
     const bool stem_unique_in_dir = (dir_stem_counts[{b.source_dir, b.display_name}] == 1);
 
     // 1. Primary display ID exact match (always unique per bundle in `discover_all_models_in_dirs`):
@@ -2036,12 +2043,17 @@ bool remove_cached_bundle(std::string_view query, const std::filesystem::path& c
 
     // 2. Non-colliding physical & short aliases (NEVER allowed to shadow any bundle's primary display ID!):
     std::set<std::string> exact_aliases;
+    std::set<std::string> exact_only_aliases;
     std::set<std::string> ci_aliases;
     auto add_alias = [&](const std::string& a, bool allow_exact, bool allow_ci) {
       if (a.empty() || a == b.id) return;
       if (allow_exact && all_display_ids_exact.count(a) == 0) exact_aliases.insert(a);
       const std::string al = to_lower_ascii(a);
       if (allow_ci && all_display_ids_ci.count(al) == 0) ci_aliases.insert(al);
+    };
+    auto add_exact_only_alias = [&](const std::string& a) {
+      if (a.empty() || a == b.id) return;
+      if (all_display_ids_exact.count(a) == 0) exact_only_aliases.insert(a);
     };
     if (in_subdir && !dir_lbl.empty()) {
       if (b.id.find('/') == std::string::npos) {
@@ -2051,6 +2063,15 @@ bool remove_cached_bundle(std::string_view query, const std::filesystem::path& c
       if (stem_unique_in_dir) {
         add_alias(dir_lbl + "/" + b.display_name, true, true);
       }
+      if (b.num_shards == 1) {
+        add_exact_only_alias(dir_lbl + "/" + raw_filename);
+      }
+    }
+    if (b.num_shards == 1 && first_single_filename_owners.insert(raw_filename).second) {
+      // The first single file in deterministic scan order (`root`, then sorted `subdirs`) owns bare `raw_filename`
+      // (matching `used_ids.insert(raw_filename)` in `discover_all_models_in_dirs`), preserving its full filename
+      // as an exact-only deletion alias even after a same-dir case-ext sibling is deleted and `b.id` simplifies!
+      add_exact_only_alias(raw_filename);
     }
     if (b.num_shards > 1) {
       // Short `base_name` alias for split models ONLY when globally unique across the entire cache!
@@ -2059,7 +2080,9 @@ bool remove_cached_bundle(std::string_view query, const std::filesystem::path& c
       add_alias(b.display_name, glob_exact, glob_ci);
     }
 
-    if (exact_aliases.count(q) > 0) alias_exact_matches.push_back(&b);
+    if (exact_aliases.count(q) > 0 || exact_only_aliases.count(q) > 0) {
+      alias_exact_matches.push_back(&b);
+    }
 
     // Case-insensitive stage combines `b.id`, every valid `exact_aliases` entry (lowered), AND `ci_aliases`
     // so an ambiguous CI query (e.g. `GEMMA4` when `Gemma4` split + `gemma4` single coexist) is ALWAYS rejected!
@@ -2078,7 +2101,7 @@ bool remove_cached_bundle(std::string_view query, const std::filesystem::path& c
     //    gating!) plus unified root/subdir qualified IDs and every registered alias so bare `org__demo` or `org/m`
     //    can NEVER silently `remove_all` a repo directory when any colliding model exists!
     if (!has_repo_conflict_model) {
-      if (exact_aliases.count(q) > 0 || ci_aliases.count(q_low) > 0) {
+      if (exact_aliases.count(q) > 0 || exact_only_aliases.count(q) > 0 || ci_aliases.count(q_low) > 0) {
         has_repo_conflict_model = true;
       } else {
         std::set<std::string> conflict_ids;
@@ -2118,7 +2141,29 @@ bool remove_cached_bundle(std::string_view query, const std::filesystem::path& c
     vx::fail("bxd rm: ambiguous model ID '{}' matches {} cached models; use the exact listed ID or 'hf:org/repo'",
              query, alias_exact_matches.size());
   } else if (combined_ci_matches.size() == 1) {
-    target = combined_ci_matches[0];
+    // Before accepting a case-insensitive fallback match, ensure NO OTHER bundle collides with `q_low` via
+    // its `display_name`, `filename`, or `<dir>/<display_name>` (e.g. reserved stems of `Gemma4.GGUF`/`Gemma4.gguf`
+    // or duplicate `Gemma4` split groups whose short aliases were gated off)!
+    const DiscoveredBundle* cand = combined_ci_matches[0];
+    size_t ci_conflicts = 0;
+    for (const auto& other : bundles) {
+      if (&other == cand) continue;
+      const fs::path osd = vx::platform::utf8_path(other.source_dir);
+      const std::string odir = is_direct_child_of_canonical_root(osd, root) ? dir_label_for_model_id(osd) : std::string();
+      const std::string ofn = vx::platform::path_to_utf8(other.main_path.filename());
+      bool collides = (to_lower_ascii(other.display_name) == q_low) || (to_lower_ascii(ofn) == q_low);
+      if (!collides && !odir.empty()) {
+        collides = (to_lower_ascii(odir + "/" + other.display_name) == q_low) ||
+                   (to_lower_ascii(odir + "/" + ofn) == q_low);
+      }
+      if (collides) ++ci_conflicts;
+    }
+    if (ci_conflicts > 0) {
+      vx::fail("bxd rm: ambiguous model ID '{}' matches {} cached models with different casing; "
+               "specify exact case or 'hf:org/repo'",
+               query, ci_conflicts + 1);
+    }
+    target = cand;
   } else if (combined_ci_matches.size() > 1) {
     vx::fail("bxd rm: ambiguous model ID '{}' matches {} cached models with different casing; "
              "specify exact case or 'hf:org/repo'",
