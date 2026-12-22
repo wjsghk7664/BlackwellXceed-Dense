@@ -624,4 +624,54 @@ int KvPagePool::count_unique_pages(std::span<const int> slot_ids) const {
   return uniq;
 }
 
+bool prepare_atomic_batched_commit(const KvPagePool& pool,
+                                   std::span<const PendingSlotBatchEntry> last_entries,
+                                   std::span<const BatchedSlotCommit> commits,
+                                   int max_context,
+                                   const char* caller_tag,
+                                   BatchedCommitPlan& out_plan) {
+  out_plan.items.clear();
+  out_plan.items.reserve(commits.size());
+  out_plan.total_pages_needed = 0;
+
+  const char* tag = (caller_tag && *caller_tag) ? caller_tag : "commit_batched_trees";
+  for (const auto& cm : commits) {
+    if (cm.accepted_local_nodes.empty()) continue;
+    const PendingSlotBatchEntry* ent = nullptr;
+    for (const auto& e : last_entries) {
+      if (e.slot_id == cm.slot_id) {
+        ent = &e;
+        break;
+      }
+    }
+    if (!ent) {
+      vx::fail("{}: slot {} was not in last evaluate_batched_trees", tag, cm.slot_id);
+    }
+    const int K = static_cast<int>(cm.accepted_local_nodes.size());
+    const int old_len = pool.slot_seq_len(cm.slot_id);
+    if (old_len + K > max_context) {
+      vx::fail("{}: slot {} seq_len {} + {} exceeds max_context {}", tag, cm.slot_id, old_len, K, max_context);
+    }
+    for (int step = 0; step < K; ++step) {
+      const int loc = cm.accepted_local_nodes[static_cast<size_t>(step)];
+      if (loc < 0 || loc >= ent->node_count) {
+        vx::fail("{}: local node {} out of [0, {}) on slot {}", tag, loc, ent->node_count, cm.slot_id);
+      }
+    }
+    const int need = pool.pages_needed_for_capacity(cm.slot_id, old_len + K);
+    if (need < 0) {
+      out_plan.items.clear();
+      return false;
+    }
+    out_plan.total_pages_needed += need;
+    out_plan.items.push_back(BatchedCommitPlan::Item{cm.slot_id, ent, old_len, cm.accepted_local_nodes});
+  }
+
+  if (out_plan.total_pages_needed > pool.available_allocatable_pages()) {
+    out_plan.items.clear();
+    return false;
+  }
+  return true;
+}
+
 }  // namespace axd::engine

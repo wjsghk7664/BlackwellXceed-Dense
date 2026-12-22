@@ -634,12 +634,6 @@ struct HybridDenseEngine::Tp2Impl::State {
   std::vector<int> slot_max_seq_since_reset;
   std::vector<int32_t> h_page_table_flat;
 
-  struct PendingSlotBatchEntry {
-    int slot_id = 0;
-    int row_offset = 0;
-    int node_count = 0;
-    std::vector<int32_t> tokens;
-  };
   std::vector<PendingSlotBatchEntry> last_batched_entries;
 
   uint32_t embd_type = 0;
@@ -2246,7 +2240,11 @@ int32_t HybridDenseEngine::Tp2Impl::prefill_slot_chunk(int slot_id,
   if (slot_id < 0 || slot_id >= st->num_slots) vx::fail("TP2 prefill_slot_chunk: invalid slot {}", slot_id);
 
   const auto t0 = std::chrono::steady_clock::now();
-  const size_t pf_cap = static_cast<size_t>(st->max_batch);
+  const int swa_safe_cap =
+      (st->ranks[0].n_swa_kv_layers > 0 && st->uniform_swa_ring_cap > st->max_swa_win)
+          ? std::min(st->max_batch, st->uniform_swa_ring_cap - st->max_swa_win)
+          : st->max_batch;
+  const size_t pf_cap = static_cast<size_t>(std::max(1, swa_safe_cap));
   validate_prefill_mm_spans(st->spec.family, st->spec.n_embd, chunk_tokens.size(), pf_cap, chunk_mm_spans);
 
   const int base_seq = st->kv_pool->slot_seq_len(slot_id);
@@ -2375,7 +2373,11 @@ int32_t HybridDenseEngine::Tp2Impl::prefill(std::span<const int32_t> prompt_toke
   if (st->seq_len + static_cast<int>(prompt_tokens.size()) > st->cfg.max_context) {
     vx::fail("TP2 prefill: seq_len {} + {} > max_context {}", st->seq_len, prompt_tokens.size(), st->cfg.max_context);
   }
-  const size_t pf_cap = static_cast<size_t>(st->max_batch);
+  const int swa_safe_cap =
+      (st->ranks[0].n_swa_kv_layers > 0 && st->uniform_swa_ring_cap > st->max_swa_win)
+          ? std::min(st->max_batch, st->uniform_swa_ring_cap - st->max_swa_win)
+          : st->max_batch;
+  const size_t pf_cap = static_cast<size_t>(std::max(1, swa_safe_cap));
   validate_prefill_mm_spans(st->spec.family, st->spec.n_embd, prompt_tokens.size(), pf_cap, mm_spans);
 
   const auto t0 = std::chrono::steady_clock::now();
@@ -2660,7 +2662,7 @@ void HybridDenseEngine::Tp2Impl::evaluate_batched_trees(std::span<const BatchedS
       st->last_slots_glob[static_cast<size_t>(g)] = st->glob_scratch_base + g;
       st->last_slots_swa[static_cast<size_t>(g)] = st->swa_scratch_base + g;
     }
-    State::PendingSlotBatchEntry ent;
+    PendingSlotBatchEntry ent;
     ent.slot_id = sid;
     ent.row_offset = cursor;
     ent.node_count = mb;
@@ -2693,47 +2695,45 @@ bool HybridDenseEngine::Tp2Impl::commit_batched_trees(std::span<const BatchedSlo
     return false;
   }
 
+  BatchedCommitPlan plan;
+  if (!prepare_atomic_batched_commit(
+          *st->kv_pool, st->last_batched_entries, commits, st->cfg.max_context,
+          "TP2 commit_batched_trees", plan)) {
+    return false;
+  }
+
   std::vector<KvPageCopyOp> all_cow_ops;
   std::vector<int2> glob_pairs;
   std::vector<int2> swa_pairs;
   uint64_t total_accepted = 0;
 
-  for (const auto& cm : commits) {
-    if (cm.accepted_local_nodes.empty()) continue;
-    const State::PendingSlotBatchEntry* ent = nullptr;
-    for (const auto& e : st->last_batched_entries) {
-      if (e.slot_id == cm.slot_id) { ent = &e; break; }
-    }
-    if (!ent) vx::fail("TP2 commit_batched_trees: slot {} not in last batch", cm.slot_id);
-
-    const int K = static_cast<int>(cm.accepted_local_nodes.size());
-    const int old_len = st->kv_pool->slot_seq_len(cm.slot_id);
-    if (old_len + K > st->cfg.max_context) {
-      vx::fail("TP2 commit_batched_trees: slot {} seq {} + {} > max_context {}",
-               cm.slot_id, old_len, K, st->cfg.max_context);
-    }
+  for (const auto& item : plan.items) {
+    const int K = static_cast<int>(item.accepted_local_nodes.size());
+    const int old_len = item.old_len;
     std::vector<KvPageCopyOp> cow_ops;
-    if (!st->kv_pool->ensure_capacity(cm.slot_id, old_len + K, &cow_ops)) return false;
+    if (!st->kv_pool->ensure_capacity(item.slot_id, old_len + K, &cow_ops)) {
+      vx::fail("TP2 commit_batched_trees: unexpected KV pool exhaustion after atomic pre-flight on slot {}",
+               item.slot_id);
+    }
     all_cow_ops.insert(all_cow_ops.end(), cow_ops.begin(), cow_ops.end());
 
     std::vector<int32_t> acc_toks(static_cast<size_t>(K));
-    const int swa_base = cm.slot_id * st->uniform_swa_ring_cap;
+    const int swa_base = item.slot_id * st->uniform_swa_ring_cap;
     for (int step = 0; step < K; ++step) {
-      const int loc = cm.accepted_local_nodes[static_cast<size_t>(step)];
-      if (loc < 0 || loc >= ent->node_count) vx::fail("TP2 commit_batched_trees: bad local node");
-      const int g = ent->row_offset + loc;
-      acc_toks[static_cast<size_t>(step)] = ent->tokens[static_cast<size_t>(loc)];
+      const int loc = item.accepted_local_nodes[static_cast<size_t>(step)];
+      const int g = item.entry->row_offset + loc;
+      acc_toks[static_cast<size_t>(step)] = item.entry->tokens[static_cast<size_t>(loc)];
       const int lp = old_len + step;
       glob_pairs.push_back(make_int2(st->last_slots_glob[static_cast<size_t>(g)],
-                                     st->kv_pool->translate_logical_pos(cm.slot_id, lp)));
+                                     st->kv_pool->translate_logical_pos(item.slot_id, lp)));
       if (st->ranks[0].n_swa_kv_layers > 0) {
         swa_pairs.push_back(make_int2(st->last_slots_swa[static_cast<size_t>(g)],
                                       swa_base + (lp % st->uniform_swa_ring_cap)));
       }
     }
-    st->kv_pool->commit_tokens(cm.slot_id, acc_toks);
-    st->slot_max_seq_since_reset[static_cast<size_t>(cm.slot_id)] =
-        std::max(st->slot_max_seq_since_reset[static_cast<size_t>(cm.slot_id)], old_len + K);
+    st->kv_pool->commit_tokens(item.slot_id, acc_toks);
+    st->slot_max_seq_since_reset[static_cast<size_t>(item.slot_id)] =
+        std::max(st->slot_max_seq_since_reset[static_cast<size_t>(item.slot_id)], old_len + K);
     total_accepted += static_cast<uint64_t>(K);
   }
 
@@ -2766,7 +2766,11 @@ std::vector<float> HybridDenseEngine::Tp2Impl::extract_embeddings(std::span<cons
     st->sync_page_table_both_if_dirty();
   }
 
-  const size_t pf_cap = static_cast<size_t>(st->max_batch);
+  const int swa_safe_cap =
+      (st->ranks[0].n_swa_kv_layers > 0 && st->uniform_swa_ring_cap > st->max_swa_win)
+          ? std::min(st->max_batch, st->uniform_swa_ring_cap - st->max_swa_win)
+          : st->max_batch;
+  const size_t pf_cap = static_cast<size_t>(std::max(1, swa_safe_cap));
   const size_t total = tokens.size();
   const int D = st->spec.n_embd;
   std::vector<double> accum(static_cast<size_t>(D), 0.0);

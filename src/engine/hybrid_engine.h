@@ -69,11 +69,6 @@ struct BatchedSlotTree {
   TreeWindow tree;
 };
 
-struct BatchedSlotCommit {
-  int slot_id = 0;
-  std::span<const int32_t> accepted_local_nodes;
-};
-
 struct GpuSpecInferSlotReq {
   int32_t row_offset = 0;
   int32_t node_count = 0;

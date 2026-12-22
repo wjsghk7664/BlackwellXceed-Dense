@@ -330,13 +330,60 @@ std::vector<fs::path> write_gguf_file_or_shards(
       out.close();
     }
 
-    for (size_t s = 0; s < final_paths.size(); ++s) {
-      std::error_code ec;
-      fs::remove(final_paths[s], ec);
-      fs::rename(tmp_paths[s], final_paths[s], ec);
-      if (ec) {
-        fail("write_gguf_file_or_shards: failed renaming '{}' -> '{}': {}",
-             platform::path_to_utf8(tmp_paths[s]), platform::path_to_utf8(final_paths[s]), ec.message());
+    // Atomic backup-and-swap across all shards: never destroy an existing shard set if a later shard fails to swap!
+    std::vector<fs::path> backup_paths(final_paths.size());
+    std::vector<bool> has_backup(final_paths.size(), false);
+    std::vector<bool> placed_new(final_paths.size(), false);
+    const std::string bak_tag = ".bxd_bak_" + std::to_string(platform::now_ns());
+
+    auto rollback_swaps = [&]() {
+      std::error_code rec;
+      for (size_t k = 0; k < final_paths.size(); ++k) {
+        if (placed_new[k]) {
+          fs::remove(final_paths[k], rec);
+          placed_new[k] = false;
+        }
+        if (has_backup[k] && fs::exists(backup_paths[k], rec)) {
+          fs::rename(backup_paths[k], final_paths[k], rec);
+          has_backup[k] = false;
+        }
+      }
+    };
+
+    try {
+      for (size_t s = 0; s < final_paths.size(); ++s) {
+        std::error_code ec;
+        if (fs::exists(final_paths[s], ec)) {
+          fs::path bp = final_paths[s];
+          bp += platform::utf8_path(bak_tag + "_" + std::to_string(s));
+          fs::rename(final_paths[s], bp, ec);
+          if (ec) {
+            fail("write_gguf_file_or_shards: failed backing up existing '{}' -> '{}': {}",
+                 platform::path_to_utf8(final_paths[s]), platform::path_to_utf8(bp), ec.message());
+          }
+          backup_paths[s] = std::move(bp);
+          has_backup[s] = true;
+        }
+      }
+      for (size_t s = 0; s < final_paths.size(); ++s) {
+        std::error_code ec;
+        fs::rename(tmp_paths[s], final_paths[s], ec);
+        if (ec) {
+          fail("write_gguf_file_or_shards: failed renaming '{}' -> '{}': {}",
+               platform::path_to_utf8(tmp_paths[s]), platform::path_to_utf8(final_paths[s]), ec.message());
+        }
+        placed_new[s] = true;
+      }
+    } catch (...) {
+      rollback_swaps();
+      throw;
+    }
+
+    // All shards swapped cleanly: remove backups last.
+    for (size_t s = 0; s < backup_paths.size(); ++s) {
+      if (has_backup[s]) {
+        std::error_code ec;
+        fs::remove(backup_paths[s], ec);
       }
     }
   } catch (...) {

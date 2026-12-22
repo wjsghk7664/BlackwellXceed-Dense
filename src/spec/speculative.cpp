@@ -1698,7 +1698,7 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
   res.reused_prefix_tokens = reuse_n;
   res.prefilled_tokens = static_cast<int>(pf_span.size());
   const bool pf_use_gpu_sample =
-      (!greedy) && (active_grammar == nullptr) && (!use_logit_mods) &&
+      (!greedy) && (!want_logprobs) && (active_grammar == nullptr) && (!use_logit_mods) &&
       target.supports_gpu_specinfer() && can_gpu_stop_ids;
   const bool pf_need_host_logits = (!greedy && !pf_use_gpu_sample) || (active_grammar != nullptr) || use_logit_mods;
   std::vector<float> first_logits(pf_need_host_logits ? static_cast<size_t>(V) : 0);
@@ -1875,7 +1875,7 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
     }
     const bool has_grammar = (active_grammar != nullptr);
     const bool round_gpu_specinfer =
-        (!greedy) && (!has_grammar) && (!use_logit_mods) && (!use_dense_q_any) &&
+        (!greedy) && (!want_logprobs) && (!has_grammar) && (!use_logit_mods) && (!use_dense_q_any) &&
         target.supports_gpu_specinfer() && can_gpu_stop_ids;
     const bool need_host_logits = (!greedy && !round_gpu_specinfer) || has_grammar || use_logit_mods;
     if (need_host_logits && target_logits.size() < static_cast<size_t>(M_cap) * static_cast<size_t>(V)) {
@@ -2695,6 +2695,8 @@ struct MultiSlotSpecScheduler::Impl {
   std::vector<ActiveSlot> slots;
   std::vector<SlotStatusSnapshot> snapshots;
   SchedulerTelemetrySnapshot telem{};
+  std::vector<int32_t> nonpaged_cached_tokens;
+  std::vector<uint64_t> nonpaged_cached_mm_hashes;
 
   Impl(engine::HybridDenseEngine& tgt, DFlashDrafter* df, const MultiSlotSchedulerConfig& scfg)
       : target(tgt), dflash(df) {
@@ -2855,6 +2857,25 @@ struct MultiSlotSpecScheduler::Impl {
     }
   }
 
+  void invalidate_nonpaged_prefix_cache() {
+    nonpaged_cached_tokens.clear();
+    nonpaged_cached_mm_hashes.clear();
+  }
+
+  static void notify_pending_item_failure(const PendingItem& item,
+                                          const std::string& err_msg,
+                                          bool kv_exh) {
+    if (!item.req || !item.req->on_completion_done) return;
+    const int n_f = std::max(1, item.fork_count);
+    for (int fk = 0; fk < n_f; ++fk) {
+      SpecResult r{};
+      r.failed = true;
+      r.kv_exhausted = kv_exh;
+      r.error_message = err_msg;
+      item.req->on_completion_done(item.comp_idx + fk, std::move(r));
+    }
+  }
+
   void retire_slot(int slot_id, bool was_cancelled) {
     auto& sl = slots[static_cast<size_t>(slot_id)];
     if (sl.phase == SlotRunPhase::Idle) return;
@@ -2865,7 +2886,23 @@ struct MultiSlotSpecScheduler::Impl {
     sl.res.committed_kv_len = target.slot_seq_len(slot_id);
     sl.res.cancelled = was_cancelled;
 
-    if (!sl.cfg.preserve_kv_on_exit || max_slots > 1) {
+    const bool keep_single_kv =
+        sl.cfg.preserve_kv_on_exit && (max_slots == 1) && !was_cancelled && !sl.res.failed &&
+        (sl.res.committed_kv_len > 0);
+    if (keep_single_kv && !target.uses_paged_kv() && sl.req) {
+      nonpaged_cached_tokens.assign(sl.req->prompt.begin(), sl.req->prompt.end());
+      nonpaged_cached_tokens.insert(nonpaged_cached_tokens.end(), sl.res.tokens.begin(), sl.res.tokens.end());
+      nonpaged_cached_mm_hashes.assign(nonpaged_cached_tokens.size(), 0ull);
+      const size_t copy_mm = std::min(sl.cfg.pos_mm_hashes.size(), sl.req->prompt.size());
+      for (size_t i = 0; i < copy_mm; ++i) nonpaged_cached_mm_hashes[i] = sl.cfg.pos_mm_hashes[i];
+      if (static_cast<size_t>(sl.res.committed_kv_len) <= nonpaged_cached_tokens.size()) {
+        nonpaged_cached_tokens.resize(static_cast<size_t>(sl.res.committed_kv_len));
+        nonpaged_cached_mm_hashes.resize(static_cast<size_t>(sl.res.committed_kv_len));
+      } else {
+        invalidate_nonpaged_prefix_cache();
+      }
+    } else if (!keep_single_kv) {
+      if (max_slots == 1 && !target.uses_paged_kv()) invalidate_nonpaged_prefix_cache();
       sync_dflash_if_pending();
       target.release_slot(slot_id);
       if (dflash) dflash->reset_slot(slot_id);
@@ -2873,7 +2910,11 @@ struct MultiSlotSpecScheduler::Impl {
 
     auto done_req = sl.req;
     const int done_comp = sl.comp_idx;
-    const int leftover_forks = (was_cancelled && sl.phase == SlotRunPhase::Prefilling) ? (sl.fork_count - 1) : 0;
+    const bool notify_leftover = (was_cancelled || sl.res.failed) && (sl.phase == SlotRunPhase::Prefilling);
+    const int leftover_forks = notify_leftover ? std::max(0, sl.fork_count - 1) : 0;
+    const bool done_failed = sl.res.failed;
+    const bool done_kv_exh = sl.res.kv_exhausted;
+    const std::string done_err = sl.res.error_message;
     SpecResult done_res = std::move(sl.res);
     const uint64_t gen_n = static_cast<uint64_t>(done_res.tokens.size());
 
@@ -2888,7 +2929,7 @@ struct MultiSlotSpecScheduler::Impl {
     {
       std::lock_guard<std::mutex> lk(mu);
       if (was_cancelled) {
-        telem.cancelled_requests += static_cast<uint64_t>(1 + std::max(0, leftover_forks));
+        telem.cancelled_requests += static_cast<uint64_t>(1 + leftover_forks);
       } else {
         telem.completed_requests += 1;
       }
@@ -2898,12 +2939,24 @@ struct MultiSlotSpecScheduler::Impl {
 
     if (done_req && done_req->on_completion_done) {
       for (int fk = 1; fk <= leftover_forks; ++fk) {
-        SpecResult cancel_copy{};
-        cancel_copy.cancelled = true;
-        done_req->on_completion_done(done_comp + fk, std::move(cancel_copy));
+        SpecResult sibling_res{};
+        sibling_res.cancelled = was_cancelled;
+        sibling_res.failed = done_failed;
+        sibling_res.kv_exhausted = done_kv_exh;
+        sibling_res.error_message = done_err;
+        done_req->on_completion_done(done_comp + fk, std::move(sibling_res));
       }
       done_req->on_completion_done(done_comp, std::move(done_res));
     }
+  }
+
+  void fail_slot(int slot_id, std::string err_msg, bool kv_exh = false) {
+    auto& sl = slots[static_cast<size_t>(slot_id)];
+    if (sl.phase == SlotRunPhase::Idle) return;
+    sl.res.failed = true;
+    sl.res.kv_exhausted = kv_exh;
+    sl.res.error_message = std::move(err_msg);
+    retire_slot(slot_id, /*was_cancelled=*/false);
   }
 
   // Samples first token after prefill for `sl` (mutating a local copy of `base_logits` when host logits are used)
@@ -3112,14 +3165,86 @@ struct MultiSlotSpecScheduler::Impl {
         continue;
       }
 
+      const int prompt_len = static_cast<int>(item.req->prompt.size());
+      const size_t phys_pf_cap = static_cast<size_t>(std::max(
+          1, target.uses_paged_kv() ? target.max_per_slot_prefill_chunk() : target.stats().max_batch));
+
+      // Upfront Gemma 4 bidirectional vision block capacity check (fail cleanly instead of splitting mid-image!).
+      if (target.spec().family == model::Family::Gemma4) {
+        bool mm_too_large = false;
+        int bad_mm_toks = 0;
+        for (const auto& sp : item.req->cfg.mm_spans) {
+          if (sp.num_tokens > 0 && static_cast<size_t>(sp.num_tokens) > phys_pf_cap) {
+            mm_too_large = true;
+            bad_mm_toks = sp.num_tokens;
+            break;
+          }
+        }
+        if (mm_too_large) {
+          notify_pending_item_failure(
+              item,
+              "Gemma 4 image span (" + std::to_string(bad_mm_toks) +
+                  " tokens) exceeds per-slot prefill capacity (" + std::to_string(phys_pf_cap) + ")",
+              /*kv_exh=*/false);
+          continue;
+        }
+      }
+
+      // Compute active slots & reserved pages for all currently in-flight slots BEFORE touching `s`:
+      bool any_other_active = false;
+      int target_inflight_reserved = 0;
+      int df_inflight_reserved = 0;
+      const engine::KvPagePool* tpool = target.uses_paged_kv() ? target.kv_pool() : nullptr;
+      const engine::KvPagePool* dfpool = (dflash != nullptr) ? dflash->kv_pool() : nullptr;
+      for (int p = 0; p < max_slots; ++p) {
+        if (p == s) continue;
+        const auto& act = slots[static_cast<size_t>(p)];
+        if (act.phase == SlotRunPhase::Idle || !act.req) continue;
+        any_other_active = true;
+        const int act_plen = static_cast<int>(act.req->prompt.size());
+        if (tpool) {
+          if (act.phase == SlotRunPhase::Prefilling) {
+            const int rem_p = tpool->pages_needed_for_capacity(p, act_plen);
+            if (rem_p > 0) target_inflight_reserved += rem_p;
+          }
+          if (act.req->max_new_tokens > 1) target_inflight_reserved += 1;
+        }
+        if (dfpool) {
+          if (act.phase == SlotRunPhase::Prefilling) {
+            const int rem_df = dfpool->pages_needed_for_capacity(p, act_plen);
+            if (rem_df > 0) df_inflight_reserved += rem_df;
+          }
+          if (act.req->max_new_tokens > 1) df_inflight_reserved += 1;
+        }
+      }
+
+      const int prompt_pages_ub = (prompt_len + engine::kKvPageMask) >> engine::kKvPageShift;
+      if (tpool && (prompt_pages_ub > tpool->total_pages() || prompt_pages_ub > tpool->max_pages_per_slot())) {
+        notify_pending_item_failure(
+            item,
+            "Prompt (" + std::to_string(prompt_len) + " tokens, " + std::to_string(prompt_pages_ub) +
+                " pages) exceeds paged KV pool capacity (" + std::to_string(tpool->total_pages()) + " pages)",
+            /*kv_exh=*/true);
+        continue;
+      }
+      if (dfpool && (prompt_pages_ub > dfpool->total_pages() || prompt_pages_ub > dfpool->max_pages_per_slot())) {
+        notify_pending_item_failure(
+            item,
+            "Prompt (" + std::to_string(prompt_len) + " tokens) exceeds DFlash paged KV pool capacity",
+            /*kv_exh=*/true);
+        continue;
+      }
+
       sync_dflash_if_pending();
-      target.release_slot(s);
-      if (dflash) dflash->reset_slot(s);
+      const bool nonpaged_single = (max_slots == 1) && !target.uses_paged_kv();
+      if (!nonpaged_single) {
+        target.release_slot(s);
+        if (dflash) dflash->reset_slot(s);
+      }
 
       auto& sl = slots[static_cast<size_t>(s)];
       init_slot_common_state(sl, item.req, item.comp_idx, item.fork_count);
 
-      const int prompt_len = static_cast<int>(item.req->prompt.size());
       int max_match = std::max(0, prompt_len - 1);
       if (target.spec().family == model::Family::Gemma4) {
         for (const auto& sp : sl.cfg.mm_spans) {
@@ -3135,6 +3260,55 @@ struct MultiSlotSpecScheduler::Impl {
         if (reuse_n > 0 && dflash != nullptr) {
           (void)dflash->restore_slot_swa_snapshot(
               s, std::span<const int32_t>(item.req->prompt.data(), static_cast<size_t>(reuse_n)));
+        }
+      } else if (nonpaged_single) {
+        // Restore v0.3.0 single-slot non-paged LCP prefix reuse (checking tokens, image hashes, target & drafter bounds).
+        auto mm_at = [](const std::vector<uint64_t>& v, int idx) -> uint64_t {
+          return (static_cast<size_t>(idx) < v.size()) ? v[static_cast<size_t>(idx)] : 0ull;
+        };
+        int lcp = 0;
+        const int lim = std::min(max_match, static_cast<int>(nonpaged_cached_tokens.size()));
+        while (lcp < lim &&
+               nonpaged_cached_tokens[static_cast<size_t>(lcp)] == item.req->prompt[static_cast<size_t>(lcp)] &&
+               mm_at(nonpaged_cached_mm_hashes, lcp) == mm_at(sl.cfg.pos_mm_hashes, lcp)) {
+          ++lcp;
+        }
+        if (lcp > 0 && target.can_reuse_kv_prefix(lcp) &&
+            (!dflash || dflash->can_reuse_kv_prefix(lcp))) {
+          target.truncate_slot(0, lcp);
+          if (dflash) dflash->truncate_slot(0, lcp);
+          reuse_n = lcp;
+        } else {
+          invalidate_nonpaged_prefix_cache();
+          target.release_slot(0);
+          if (dflash) dflash->reset_slot(0);
+          reuse_n = 0;
+        }
+      }
+
+      // Admission KV page-budget gate (after Radix prefix binding so shared pages are accurately deduplicated!).
+      if (tpool || dfpool) {
+        const int t_need = tpool ? tpool->pages_needed_for_capacity(s, prompt_len) : 0;
+        const int t_avail = tpool ? (tpool->available_allocatable_pages() - target_inflight_reserved) : 0;
+        const int df_need = dfpool ? dfpool->pages_needed_for_capacity(s, prompt_len) : 0;
+        const int df_avail = dfpool ? (dfpool->available_allocatable_pages() - df_inflight_reserved) : 0;
+        const bool target_fits = (!tpool) || (t_need >= 0 && t_need <= t_avail);
+        const bool df_fits = (!dfpool) || (df_need >= 0 && df_need <= df_avail);
+        if (!target_fits || !df_fits) {
+          target.release_slot(s);
+          if (dflash) dflash->reset_slot(s);
+          sl.req.reset();
+          sl.grammar_switcher = {};
+          sl.active_grammar = nullptr;
+          if (any_other_active) {
+            std::lock_guard<std::mutex> lk(mu);
+            pending_queue.push_front(std::move(item));
+            telem.queued_requests = static_cast<uint64_t>(pending_queue.size());
+            refresh_locked_snapshots();
+            break;
+          }
+          notify_pending_item_failure(item, "Paged KV pool cannot fit request prompt", /*kv_exh=*/true);
+          continue;
         }
       }
 
@@ -3214,6 +3388,7 @@ struct MultiSlotSpecScheduler::Impl {
       if (dst_slot >= 0) {
         auto& child = slots[static_cast<size_t>(dst_slot)];
         init_slot_common_state(child, shared_req, child_comp, /*fork_count=*/1);
+        child.phase = SlotRunPhase::Prefilling;
         child.pf_cursor = prompt_len;
         child.res.reused_prefix_tokens = prompt_len;
         child.res.prefilled_tokens = 0;
@@ -3238,7 +3413,24 @@ struct MultiSlotSpecScheduler::Impl {
     const int prompt_len = static_cast<int>(prompt.size());
     const int cur_off = sl.pf_cursor;
     const int limit_pos = (sl.swa_snap_boundary > cur_off) ? sl.swa_snap_boundary : prompt_len;
-    const size_t step_cap = static_cast<size_t>(std::max(1, token_budget));
+    const size_t phys_cap = static_cast<size_t>(std::max(
+        1, target.uses_paged_kv() ? target.max_per_slot_prefill_chunk() : target.stats().max_batch));
+    size_t step_cap = std::min(phys_cap, static_cast<size_t>(std::max(1, token_budget)));
+    if (target.spec().family == model::Family::Gemma4 && !sl.cfg.mm_spans.empty()) {
+      for (const auto& sp : sl.cfg.mm_spans) {
+        if (sp.num_tokens <= 0) continue;
+        if (static_cast<size_t>(sp.num_tokens) > phys_cap) {
+          vx::fail("MultiSlotSpecScheduler: Gemma 4 image span ({} tokens) exceeds per-slot prefill capacity ({})",
+                   sp.num_tokens, phys_cap);
+        }
+        // When `cur_off` begins at or inside a bidirectional Gemma 4 image span, expand scheduling budget up to
+        // physical capacity so the entire image block is ingested atomically in ONE chunk.
+        if (sp.token_offset <= cur_off && cur_off < sp.token_offset + sp.num_tokens) {
+          step_cap = phys_cap;
+          break;
+        }
+      }
+    }
 
     size_t chunk_sz = engine::plan_prefill_chunk_size(
         target.spec().family,
@@ -3254,11 +3446,13 @@ struct MultiSlotSpecScheduler::Impl {
           static_cast<size_t>(cur_off),
           static_cast<size_t>(limit_pos),
           cur_off,
-          static_cast<size_t>(std::max(step_cap, static_cast<size_t>(target.stats().max_batch))),
+          phys_cap,
           /*l2_adaptive_pf_chunk=*/false,
           sl.cfg.mm_spans);
     }
-    if (chunk_sz == 0) chunk_sz = static_cast<size_t>(limit_pos - cur_off);
+    if (chunk_sz == 0) {
+      chunk_sz = std::min(phys_cap, static_cast<size_t>(limit_pos - cur_off));
+    }
 
     const int chunk_end = cur_off + static_cast<int>(chunk_sz);
     const bool is_final_chunk = (chunk_end >= prompt_len);
@@ -3311,7 +3505,7 @@ struct MultiSlotSpecScheduler::Impl {
     int32_t n_stop_ids = 0;
     const bool ok_gpu_stops = collect_gpu_stop_ids(sl.req->eos_id, sl.cfg.extra_eos_ids, stop_ids, n_stop_ids);
     const bool use_gpu_sample =
-        is_final_chunk && (!greedy) && (sl.active_grammar == nullptr) &&
+        is_final_chunk && (!greedy) && (!sl.cfg.collect_logprobs) && (sl.active_grammar == nullptr) &&
         (!has_logit_modifiers(sl.cfg)) && (sl.fork_count == 1) &&
         target.supports_gpu_specinfer() && ok_gpu_stops;
     const bool need_host_logits =
@@ -3489,8 +3683,8 @@ struct MultiSlotSpecScheduler::Impl {
           const bool greedy = (sl.cfg.temperature <= 0.0f);
           const bool ok_stops = collect_gpu_stop_ids(sl.req->eos_id, sl.cfg.extra_eos_ids, pe.stop_ids, pe.n_stop_ids);
           pe.use_gpu_sample =
-              (!greedy) && (sl.active_grammar == nullptr) && (!has_logit_modifiers(sl.cfg)) &&
-              (sl.fork_count == 1) && target.supports_gpu_specinfer() && ok_stops;
+              (!greedy) && (!sl.cfg.collect_logprobs) && (sl.active_grammar == nullptr) &&
+              (!has_logit_modifiers(sl.cfg)) && (sl.fork_count == 1) && target.supports_gpu_specinfer() && ok_stops;
           pe.need_host_logits =
               (!greedy && !pe.use_gpu_sample) || (sl.active_grammar != nullptr) ||
               has_logit_modifiers(sl.cfg) || (sl.fork_count > 1);
@@ -3648,13 +3842,25 @@ struct MultiSlotSpecScheduler::Impl {
   }
 
   void run_batched_decode_tick() {
-    std::vector<int> dec_slots;
-    dec_slots.reserve(static_cast<size_t>(max_slots));
+    std::vector<int> all_dec_slots;
+    all_dec_slots.reserve(static_cast<size_t>(max_slots));
     for (int s = 0; s < max_slots; ++s) {
       if (slots[static_cast<size_t>(s)].phase == SlotRunPhase::Decoding) {
-        dec_slots.push_back(s);
+        all_dec_slots.push_back(s);
       }
     }
+    if (all_dec_slots.empty()) return;
+
+    const int eng_spec_cap = std::max(1, target.max_batched_spec_rows());
+    for (size_t sub_base = 0; sub_base < all_dec_slots.size(); sub_base += static_cast<size_t>(eng_spec_cap)) {
+      const size_t sub_end = std::min(all_dec_slots.size(), sub_base + static_cast<size_t>(eng_spec_cap));
+      std::vector<int> dec_slots(all_dec_slots.begin() + static_cast<ptrdiff_t>(sub_base),
+                                 all_dec_slots.begin() + static_cast<ptrdiff_t>(sub_end));
+      run_batched_decode_subbatch(dec_slots, eng_spec_cap);
+    }
+  }
+
+  void run_batched_decode_subbatch(const std::vector<int>& dec_slots, int eng_spec_cap) {
     if (dec_slots.empty()) return;
 
     const int B = static_cast<int>(dec_slots.size());
@@ -3663,10 +3869,9 @@ struct MultiSlotSpecScheduler::Impl {
     const int sel_top_k = dflash2_sparse ? dflash->proposal_top_k() : 0;
     TargetBucketEwma bucket_ewma = get_target_bucket_ewma(&target);
 
-    // 1) Goodput-optimal marginal allocation of up to `max_batched_spec_rows()` (`256`) across `B` active decode slots:
-    const int eng_spec_cap = target.max_batched_spec_rows();
+    // 1) Goodput-optimal marginal allocation strictly bounded by `eng_spec_cap` (32 on TP2/PP, up to 2048 on 1-GPU):
     const int df_spec_cap = (dflash != nullptr) ? dflash->max_batched_rows() : eng_spec_cap;
-    const int max_total_rows = std::max(B, eng_spec_cap);
+    const int max_total_rows = eng_spec_cap;
     std::vector<int> win_budgets(static_cast<size_t>(B), 1);
     std::vector<int> max_wants(static_cast<size_t>(B), 1);
     std::vector<double> slot_etau(static_cast<size_t>(B), 1.0);
@@ -3785,7 +3990,7 @@ struct MultiSlotSpecScheduler::Impl {
       pl.use_mods = has_logit_modifiers(sl.cfg);
       const bool ok_stops = collect_gpu_stop_ids(sl.req->eos_id, sl.cfg.extra_eos_ids, pl.gpu_stop_ids, pl.num_gpu_stop_ids);
       pl.can_gpu_specinfer =
-          (!pl.greedy) && (!pl.has_grammar) && (!pl.use_mods) &&
+          (!pl.greedy) && (!sl.cfg.collect_logprobs) && (!pl.has_grammar) && (!pl.use_mods) &&
           target.supports_gpu_specinfer() && ok_stops;
       pl.need_host_logits = (!pl.greedy && !pl.can_gpu_specinfer) || pl.has_grammar || pl.use_mods;
       const bool prose_now = (!pl.has_grammar) && sl.prose_state && sl.prose_state->prose();
@@ -4331,7 +4536,7 @@ struct MultiSlotSpecScheduler::Impl {
           std::remove_if(commits.begin(), commits.end(),
                          [&](const engine::BatchedSlotCommit& cm) { return cm.slot_id == victim_sid; }),
           commits.end());
-      retire_slot(victim_sid, /*was_cancelled=*/false);
+      fail_slot(victim_sid, "Paged KV pool exhausted during decode", /*kv_exh=*/true);
     }
 
     if (dflash && !commits.empty()) {
@@ -4399,26 +4604,41 @@ void MultiSlotSpecScheduler::enqueue_request(BatchRequestSpec req) {
 }
 
 bool MultiSlotSpecScheduler::step_tick() {
-  impl_->sweep_cancellations();
-  impl_->admit_pending_requests();
+  try {
+    impl_->sweep_cancellations();
+    impl_->admit_pending_requests();
 
-  bool any_pf = false;
-  bool any_dec = false;
-  for (int s = 0; s < impl_->max_slots; ++s) {
-    const auto ph = impl_->slots[static_cast<size_t>(s)].phase;
-    if (ph == SlotRunPhase::Prefilling) any_pf = true;
-    if (ph == SlotRunPhase::Decoding) any_dec = true;
-  }
-  if (!any_pf && !any_dec) {
-    return has_active_work();
-  }
+    bool any_pf = false;
+    bool any_dec = false;
+    for (int s = 0; s < impl_->max_slots; ++s) {
+      const auto ph = impl_->slots[static_cast<size_t>(s)].phase;
+      if (ph == SlotRunPhase::Prefilling) any_pf = true;
+      if (ph == SlotRunPhase::Decoding) any_dec = true;
+    }
+    if (!any_pf && !any_dec) {
+      return has_active_work();
+    }
 
-  if (any_pf) {
-    impl_->run_prefill_phase(any_dec);
+    if (any_pf) {
+      impl_->run_prefill_phase(any_dec);
+    }
+    impl_->sweep_cancellations();
+    impl_->run_batched_decode_tick();
+  } catch (const std::exception& e) {
+    // Isolate any unexpected engine/runtime exception to currently active slots so the server worker never terminates.
+    const std::string msg = e.what();
+    std::fprintf(stderr, "[SCHEDULER] Isolated runtime error: %s\n", msg.c_str());
+    for (int s = 0; s < impl_->max_slots; ++s) {
+      if (impl_->slots[static_cast<size_t>(s)].phase != SlotRunPhase::Idle) {
+        impl_->fail_slot(s, msg, msg.find("KV pool") != std::string::npos);
+      }
+    }
   }
-  impl_->sweep_cancellations();
-  impl_->run_batched_decode_tick();
   return has_active_work();
+}
+
+void MultiSlotSpecScheduler::invalidate_nonpaged_prefix_cache() {
+  impl_->invalidate_nonpaged_prefix_cache();
 }
 
 bool MultiSlotSpecScheduler::wait_for_work(int timeout_ms) {

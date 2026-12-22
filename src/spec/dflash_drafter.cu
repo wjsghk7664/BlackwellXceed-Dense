@@ -2901,6 +2901,7 @@ bool DFlashDrafter::supports_sparse_proposal() const { return true; }
 int DFlashDrafter::proposal_top_k() const { return impl_->proposal_top_k_val; }
 int DFlashDrafter::max_slots() const { return impl_->max_slots; }
 int DFlashDrafter::max_batched_rows() const { return impl_->max_spec_rows; }
+const engine::KvPagePool* DFlashDrafter::kv_pool() const { return impl_->kv_pool.get(); }
 vx::KvMode DFlashDrafter::kv_mode() const { return impl_->kv_mode; }
 int DFlashDrafter::committed_len() const { return slot_committed_len(0); }
 int DFlashDrafter::slot_committed_len(int slot_id) const {

@@ -805,8 +805,39 @@ def main():
                             f"| nvfp4_copy={nvfp4_copied} nvfp4_q={nvfp4_quantized} vtq={vtq_count} (SQNR={mean_sqnr:.2f} dB)",
                             flush=True,
                         )
-        for tp, fp in zip(tmp_paths, final_paths):
-            os.replace(tp, fp)
+        # Atomic backup-and-swap across all shards so a mid-swap failure restores any prior shard set intact.
+        bak_tag = f".bxd_bak_{os.getpid()}_{int(time.time() * 1e6)}"
+        backup_paths = [None] * len(final_paths)
+        placed_new = [False] * len(final_paths)
+        try:
+            for s_idx, fp in enumerate(final_paths):
+                if fp.exists():
+                    bp = fp.with_name(fp.name + f"{bak_tag}_{s_idx}")
+                    os.replace(fp, bp)
+                    backup_paths[s_idx] = bp
+            for s_idx, (tp, fp) in enumerate(zip(tmp_paths, final_paths)):
+                os.replace(tp, fp)
+                placed_new[s_idx] = True
+        except Exception:
+            for s_idx, fp in enumerate(final_paths):
+                if placed_new[s_idx] and fp.exists():
+                    try:
+                        fp.unlink()
+                    except OSError:
+                        pass
+                bp = backup_paths[s_idx]
+                if bp is not None and bp.exists():
+                    try:
+                        os.replace(bp, fp)
+                    except OSError:
+                        pass
+            raise
+        for bp in backup_paths:
+            if bp is not None and bp.exists():
+                try:
+                    bp.unlink()
+                except OSError:
+                    pass
     except Exception:
         for tp in tmp_paths:
             if tp.exists():

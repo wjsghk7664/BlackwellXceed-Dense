@@ -90,6 +90,9 @@ struct SpecResult {
   bool hit_stop_token = false;
   bool stopped_by_callback = false;
   bool cancelled = false;
+  bool failed = false;
+  bool kv_exhausted = false;
+  std::string error_message;
 
   double mean_tau() const { return rounds > 0 ? (static_cast<double>(total_accepted) / rounds) : 1.0; }
   double tok_per_sec() const {
@@ -273,6 +276,7 @@ class MultiSlotSpecScheduler {
   bool wait_for_work(int timeout_ms = 50);
   void notify_work();
   void notify_shutdown();
+  void invalidate_nonpaged_prefix_cache();
 
   bool has_active_work() const;
   std::vector<SlotStatusSnapshot> slots_snapshot() const;

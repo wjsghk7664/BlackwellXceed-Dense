@@ -3880,7 +3880,120 @@ void test_v040_host_paged_kv_nvfp4_ple_lora_split_and_ssrf() {
                "Multi-slot SWA planner reports positive FP16 KV savings and v0.3.1 banner");
   }
 
-  std::printf(" [PASS] v0.3.1 Host Suite (Paged KV Radix CoW/Fork/LRU/SWA-SubSlice, NVFP4+FWHT KV, SSRF Blocker, Gemma4 PLE+LoRA, Split GGUF)\n");
+  // 8) PR #7 P0 #2: Shared `prepare_atomic_batched_commit` prevents partial KV mutation on pool exhaustion (1-GPU/TP2/PP)
+  {
+    axd::engine::KvPagePool pool(/*max_slots=*/2, /*total_pages=*/34, /*max_pages_per_slot=*/32);
+    std::vector<int32_t> s0_toks(1024, 11);
+    std::vector<int32_t> s1_toks(1088, 22);
+    for (int i = 0; i < 1024; ++i) s0_toks[static_cast<size_t>(i)] = 1000 + i;
+    for (int i = 0; i < 1088; ++i) s1_toks[static_cast<size_t>(i)] = 5000 + i;
+    AXD_EXPECT(pool.ensure_capacity(0, 1024) && pool.ensure_capacity(1, 1088),
+               "P0 #2: 16 + 17 = 33 pages allocated out of 34");
+    pool.commit_tokens(0, s0_toks);
+    pool.commit_tokens(1, s1_toks);
+    AXD_EXPECT(pool.available_allocatable_pages() == 1, "P0 #2: exactly 1 free page remains");
+
+    std::vector<axd::engine::PendingSlotBatchEntry> entries = {
+        {0, 0, 1, {777}},
+        {1, 1, 1, {888}},
+    };
+    const std::array<int32_t, 1> acc0 = {0};
+    const std::array<int32_t, 1> acc1 = {0};
+    const std::array<axd::engine::BatchedSlotCommit, 2> commits = {{
+        {0, acc0},
+        {1, acc1},
+    }};
+    axd::engine::BatchedCommitPlan plan{};
+    AXD_EXPECT(!axd::engine::prepare_atomic_batched_commit(pool, entries, commits, 2048, "test_atomic", plan) &&
+                   plan.items.empty() &&
+                   pool.slot_seq_len(0) == 1024 && pool.slot_seq_len(1) == 1088 &&
+                   pool.available_allocatable_pages() == 1,
+               "P0 #2: prepare_atomic_batched_commit rejects batch needing 2 pages when 1 free with ZERO slot mutation");
+
+    // After releasing slot 1, committing slot 0 alone succeeds cleanly!
+    pool.release_slot(1);
+    const std::array<axd::engine::BatchedSlotCommit, 1> commit0 = {{{0, acc0}}};
+    AXD_EXPECT(axd::engine::prepare_atomic_batched_commit(pool, entries, commit0, 2048, "test_atomic", plan) &&
+                   plan.items.size() == 1 && plan.total_pages_needed == 1,
+               "P0 #2: single-slot commit succeeds atomically after victim eviction");
+  }
+
+  // 9) PR #7 P0 #4: Split GGUF atomic overwrite & rollback preserves prior shard set on failure
+  {
+    const fs::path base_p = fs::temp_directory_path() /
+                            vx::platform::utf8_path("bxd_split_atomic_" + std::to_string(vx::platform::now_ns()) + ".gguf");
+    vx::gguf::Value arch_val{};
+    arch_val.type = vx::gguf::ValueType::STRING;
+    arch_val.s = "llama";
+    std::vector<std::pair<std::string, vx::gguf::Value>> kvs = {{"general.architecture", arch_val}};
+    std::vector<std::vector<uint8_t>> v1_data(4, std::vector<uint8_t>(1024, 0x3A));
+    std::vector<vx::gguf::OutTensorSlice> v1_tensors;
+    for (int i = 0; i < 4; ++i) {
+      v1_tensors.push_back(vx::gguf::OutTensorSlice{
+          "blk." + std::to_string(i) + ".w", {256}, static_cast<uint32_t>(vx::GgmlType::F32),
+          1024, v1_data[static_cast<size_t>(i)].data(), {}});
+    }
+    const auto v1_paths = vx::gguf::write_gguf_file_or_shards(base_p, kvs, v1_tensors, /*split_max_bytes=*/2048);
+    AXD_EXPECT(v1_paths.size() >= 2, "P0 #4: initial multi-shard v1 GGUF created");
+
+    // Attempt overwrite with a failing stream_writer on the final tensor -> existing v1 shards must stay intact!
+    std::vector<std::vector<uint8_t>> v2_data(4, std::vector<uint8_t>(1024, 0x7C));
+    std::vector<vx::gguf::OutTensorSlice> bad_tensors;
+    for (int i = 0; i < 4; ++i) {
+      if (i < 3) {
+        bad_tensors.push_back(vx::gguf::OutTensorSlice{
+            "blk." + std::to_string(i) + ".w", {256}, static_cast<uint32_t>(vx::GgmlType::F32),
+            1024, v2_data[static_cast<size_t>(i)].data(), {}});
+      } else {
+        bad_tensors.push_back(vx::gguf::OutTensorSlice{
+            "blk." + std::to_string(i) + ".w", {256}, static_cast<uint32_t>(vx::GgmlType::F32),
+            1024, nullptr, [](std::ostream&) { vx::fail("simulated shard write failure"); }});
+      }
+    }
+    bool threw_fail = false;
+    try {
+      (void)vx::gguf::write_gguf_file_or_shards(base_p, kvs, bad_tensors, /*split_max_bytes=*/2048);
+    } catch (const std::exception&) {
+      threw_fail = true;
+    }
+    AXD_EXPECT(threw_fail, "P0 #4: failing split GGUF overwrite throws cleanly");
+    {
+      const auto mf = vx::gguf::ModelFiles::open(v1_paths[0]);
+      bool all_v1 = (mf.tensors().size() == 4);
+      for (int i = 0; i < 4 && all_v1; ++i) {
+        const auto* ti = mf.tensor("blk." + std::to_string(i) + ".w");
+        if (!ti || std::memcmp(mf.tensor_data(*ti), v1_data[static_cast<size_t>(i)].data(), 1024) != 0) {
+          all_v1 = false;
+        }
+      }
+      AXD_EXPECT(all_v1, "P0 #4: failed overwrite leaves ALL prior v1 split GGUF shards 100% intact");
+    }
+
+    // Valid atomic overwrite v1 -> v2 succeeds cleanly!
+    std::vector<vx::gguf::OutTensorSlice> v2_tensors;
+    for (int i = 0; i < 4; ++i) {
+      v2_tensors.push_back(vx::gguf::OutTensorSlice{
+          "blk." + std::to_string(i) + ".w", {256}, static_cast<uint32_t>(vx::GgmlType::F32),
+          1024, v2_data[static_cast<size_t>(i)].data(), {}});
+    }
+    const auto v2_paths = vx::gguf::write_gguf_file_or_shards(base_p, kvs, v2_tensors, /*split_max_bytes=*/2048);
+    {
+      const auto mf = vx::gguf::ModelFiles::open(v2_paths[0]);
+      bool all_v2 = (mf.tensors().size() == 4);
+      for (int i = 0; i < 4 && all_v2; ++i) {
+        const auto* ti = mf.tensor("blk." + std::to_string(i) + ".w");
+        if (!ti || std::memcmp(mf.tensor_data(*ti), v2_data[static_cast<size_t>(i)].data(), 1024) != 0) {
+          all_v2 = false;
+        }
+      }
+      AXD_EXPECT(all_v2, "P0 #4: successful atomic split GGUF overwrite updates all shards cleanly");
+    }
+    std::error_code ec;
+    for (const auto& p : v1_paths) fs::remove(p, ec);
+    for (const auto& p : v2_paths) fs::remove(p, ec);
+  }
+
+  std::printf(" [PASS] v0.3.1 Host Suite (Paged KV Radix CoW/Fork/LRU/SWA-SubSlice, Atomic Batch Commit, Split GGUF Rollback, NVFP4+FWHT KV, SSRF Blocker, Gemma4 PLE+LoRA)\n");
 }
 
 #if defined(AXD_HAVE_CUDA)
@@ -4385,6 +4498,122 @@ void test_v040_live_gpu_batching_tp2_pp2_and_server() {
         AXD_EXPECT(rec_5090 >= 32 && rec_spark == 64 && rec_5060 < rec_5090,
                    "recommend_max_parallel_slots scales cleanly across RTX 5060 Ti 16GB < RTX 5090 32GB <= DGX Spark 128GB");
       }
+
+      // Regression test 4 (PR #7 P0 #1 + P1 #5 + P1 #9 + P1 #10):
+      //   - P0 #1: Tight shared KV pool (max_context=128, max_slots=2 -> 4 pages) cleanly queues 2 disjoint 110-tok prompts
+      //   - P1 #5: `n=2, max_tokens=1` and `n=3, max_tokens=1` fork child slots complete ALL callbacks (zero hang!)
+      //   - P1 #9: `T=1.5` stochastic `logprobs` computes exact full-vocab logprob (no rank-20 floor clamping)
+      //   - P1 #10: Single-slot non-paged scheduler preserves & reuses LCP prefix across sequential turns
+      {
+        axd::engine::EngineConfig tight_cfg;
+        tight_cfg.device = 0;
+        tight_cfg.max_context = 128;
+        tight_cfg.max_slots = 2;
+        tight_cfg.enable_paged_kv = true;
+        tight_cfg.kv_mode = vx::KvMode::F16;
+        axd::engine::HybridDenseEngine tight_eng(syn_ple, plan_f16, tight_cfg);
+
+        std::vector<int32_t> long_a(110), long_b(110);
+        for (int i = 0; i < 110; ++i) {
+          long_a[static_cast<size_t>(i)] = 10 + (i % 40);
+          long_b[static_cast<size_t>(i)] = 20 + ((i * 3) % 40);
+        }
+        std::vector<axd::spec::BatchRequestSpec> qreqs(2);
+        qreqs[0].request_id = 501;
+        qreqs[0].prompt = long_a;
+        qreqs[0].max_new_tokens = 4;
+        qreqs[0].cfg.window_size = 1;
+        qreqs[1].request_id = 502;
+        qreqs[1].prompt = long_b;
+        qreqs[1].max_new_tokens = 4;
+        qreqs[1].cfg.window_size = 1;
+        axd::spec::MultiSlotSchedulerConfig sc_tight;
+        sc_tight.max_parallel_slots = 2;
+        sc_tight.prefill_chunk_tokens = 64;
+        const auto tight_sum = axd::spec::run_batch_speculative(tight_eng, nullptr, std::move(qreqs), sc_tight);
+        AXD_EXPECT(tight_sum.results.size() == 2 &&
+                       !tight_sum.results[0].failed && !tight_sum.results[1].failed &&
+                       tight_sum.results[0].tokens.size() == 4 && tight_sum.results[1].tokens.size() == 4,
+                   "P0 #1: Tight shared KV pool queues overlapping prompts cleanly without crashing or dropping tokens");
+
+        // P1 #5: `n=2, max_tokens=1` and `n=3, max_tokens=1` fork callback completeness:
+        std::vector<axd::spec::BatchRequestSpec> nreqs(2);
+        nreqs[0].request_id = 601;
+        nreqs[0].prompt = {11, 12, 13, 14};
+        nreqs[0].max_new_tokens = 1;
+        nreqs[0].num_completions = 2;
+        nreqs[0].cfg.window_size = 1;
+        nreqs[1].request_id = 602;
+        nreqs[1].prompt = {15, 16, 17, 18};
+        nreqs[1].max_new_tokens = 1;
+        nreqs[1].num_completions = 3;
+        nreqs[1].cfg.window_size = 1;
+        axd::spec::MultiSlotSchedulerConfig sc_n;
+        sc_n.max_parallel_slots = 4;
+        const auto n_sum = axd::spec::run_batch_speculative(eng_1g, nullptr, std::move(nreqs), sc_n);
+        bool all_n_ok = (n_sum.results.size() == 5);
+        for (const auto& sr : n_sum.results) {
+          if (sr.failed || sr.tokens.size() != 1) all_n_ok = false;
+        }
+        AXD_EXPECT(all_n_ok, "P1 #5: n=2 and n=3 with max_tokens=1 deliver completion callbacks for every child slot");
+
+        // P1 #9: Stochastic T=1.5 logprobs exactness check:
+        std::vector<axd::spec::BatchRequestSpec> lpreqs(1);
+        lpreqs[0].request_id = 701;
+        lpreqs[0].prompt = {11, 12, 13, 14, 15};
+        lpreqs[0].max_new_tokens = 4;
+        lpreqs[0].cfg.window_size = 1;
+        lpreqs[0].cfg.temperature = 1.5f;
+        lpreqs[0].cfg.collect_logprobs = true;
+        lpreqs[0].cfg.top_logprobs = 5;
+        lpreqs[0].cfg.seed = 9991;
+        const auto lp_sum = axd::spec::run_batch_speculative(eng_1g, nullptr, std::move(lpreqs), sc_n);
+        AXD_EXPECT(lp_sum.results.size() == 1 && lp_sum.results[0].logprobs.size() == 4 &&
+                       std::isfinite(lp_sum.results[0].logprobs[0].logprob) &&
+                       lp_sum.results[0].logprobs[0].logprob <= 0.0f,
+                   "P1 #9: Stochastic T=1.5 logprobs uses full logits and produces valid finite logprobs");
+
+        // P1 #10: Single-slot non-paged scheduler LCP prefix reuse across sequential requests:
+        axd::engine::EngineConfig np_cfg;
+        np_cfg.device = 0;
+        np_cfg.max_context = 256;
+        np_cfg.max_slots = 1;
+        np_cfg.enable_paged_kv = false;
+        np_cfg.kv_mode = vx::KvMode::F16;
+        axd::engine::HybridDenseEngine np_eng(syn_ple, plan_f16, np_cfg);
+        axd::spec::MultiSlotSchedulerConfig sc_np;
+        sc_np.max_parallel_slots = 1;
+        axd::spec::MultiSlotSpecScheduler np_sched(np_eng, nullptr, sc_np);
+        std::vector<int32_t> pfx_turn1 = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33};
+        std::vector<int32_t> pfx_turn2 = pfx_turn1;
+        pfx_turn2.push_back(41);
+        pfx_turn2.push_back(42);
+        axd::spec::SpecResult r_t1{}, r_t2{};
+        {
+          axd::spec::BatchRequestSpec br1;
+          br1.request_id = 801;
+          br1.prompt = pfx_turn1;
+          br1.max_new_tokens = 3;
+          br1.cfg.window_size = 1;
+          br1.cfg.preserve_kv_on_exit = true;
+          br1.on_completion_done = [&](int, axd::spec::SpecResult&& r) { r_t1 = std::move(r); };
+          np_sched.enqueue_request(std::move(br1));
+          while (np_sched.has_active_work()) (void)np_sched.step_tick();
+        }
+        {
+          axd::spec::BatchRequestSpec br2;
+          br2.request_id = 802;
+          br2.prompt = pfx_turn2;
+          br2.max_new_tokens = 3;
+          br2.cfg.window_size = 1;
+          br2.cfg.preserve_kv_on_exit = true;
+          br2.on_completion_done = [&](int, axd::spec::SpecResult&& r) { r_t2 = std::move(r); };
+          np_sched.enqueue_request(std::move(br2));
+          while (np_sched.has_active_work()) (void)np_sched.step_tick();
+        }
+        AXD_EXPECT(!r_t1.failed && !r_t2.failed && r_t2.reused_prefix_tokens == 24 && r_t2.prefilled_tokens == 2,
+                   "P1 #10: Single-slot non-paged scheduler preserves and reuses exact 24-token LCP prefix");
+      }
     }
 
     std::printf(" [PASS] v0.3.1 Live GPU NVFP4+FWHT KV, Gemma4 PLE+LoRA, TP=2, PP=2, Wide M=48 Batching, Packed Prefill & GPU SpecInfer Parity\n");
@@ -4638,6 +4867,17 @@ void test_v040_live_gpu_batching_tp2_pp2_and_server() {
             R"({"prompt":[[21,12,22],[23,24,25]],"max_tokens":4,"n":2,"logprobs":2,"temperature":0.0})", carry);
         AXD_EXPECT(c_cmpl == 200 && axd::server::JsonValue::parse(b_cmpl).find("choices")->arr.size() == 4,
                    "POST /v1/completions handles batched token-ID arrays x n=2 -> 4 choices with logprobs");
+
+        // P1 #5 HTTP E2E: `/v1/completions` with `n=2, max_tokens=1` and `n=3, max_tokens=1` (zero hang!)
+        const auto [c_n2, b_n2] = http_roundtrip_on_sock(
+            ka_sock, "POST", "/v1/completions",
+            R"({"prompt":"hi","n":2,"max_tokens":1,"temperature":0.0})", carry);
+        const auto [c_n3, b_n3] = http_roundtrip_on_sock(
+            ka_sock, "POST", "/v1/completions",
+            R"({"prompt":"hi","n":3,"max_tokens":1,"temperature":0.0})", carry);
+        AXD_EXPECT(c_n2 == 200 && axd::server::JsonValue::parse(b_n2).find("choices")->arr.size() == 2 &&
+                       c_n3 == 200 && axd::server::JsonValue::parse(b_n3).find("choices")->arr.size() == 3,
+                   "P1 #5: POST /v1/completions n=2 and n=3 with max_tokens=1 complete cleanly with all choices");
 
         // Concurrent c=4 requests + mid-stream client disconnect cancellation:
         std::atomic<int> ok_workers{0};

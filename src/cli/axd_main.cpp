@@ -91,6 +91,76 @@ uint32_t parse_type_name(std::string_view s) {
   vx::fail("Unknown quantization type '{}' (expected NVFP4, MXFP4, MXFP8, VTQ_T2..T5, FITQ_T2..T5, Q2_K..Q8_K, IQ2..IQ4, Q4_0..Q8_0, F16, BF16, F32)", s);
 }
 
+const char* getenv_bxd_vxd(const char* bxd_name, const char* vxd_name) {
+  if (const char* v = std::getenv(bxd_name); v && *v) return v;
+  if (const char* v = std::getenv(vxd_name); v && *v) return v;
+  return nullptr;
+}
+
+struct ConcurrencyCliSpec {
+  int slots = 1;
+  bool is_auto = false;
+  bool unlocked = false;
+  bool explicit_set = false;
+
+  int max_limit() const noexcept {
+    return unlocked ? axd::engine::kMaxBatchedSlots : 64;
+  }
+};
+
+void parse_concurrency_value(std::string_view raw, ConcurrencyCliSpec& out, const char* src_name) {
+  while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t')) raw.remove_prefix(1);
+  while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t')) raw.remove_suffix(1);
+  if (raw.empty()) vx::fail("{}: empty concurrency value", src_name);
+  std::string lower(raw);
+  for (char& ch : lower) {
+    if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+  }
+  if (lower == "auto") {
+    out.is_auto = true;
+    out.explicit_set = true;
+    out.slots = 1;
+    return;
+  }
+  size_t parsed = 0;
+  int v = 0;
+  try {
+    v = std::stoi(lower, &parsed);
+  } catch (const std::exception&) {
+    vx::fail("{}: invalid concurrency '{}' (expected integer or 'auto')", src_name, raw);
+  }
+  if (parsed != lower.size()) {
+    vx::fail("{}: invalid concurrency '{}' (expected integer or 'auto')", src_name, raw);
+  }
+  out.is_auto = false;
+  out.explicit_set = true;
+  out.slots = v;
+}
+
+void init_concurrency_from_env(ConcurrencyCliSpec& out, int default_slots) {
+  out.slots = default_slots;
+  out.is_auto = false;
+  out.explicit_set = false;
+  const char* u = getenv_bxd_vxd("BXD_UNLOCK_CONCURRENCY", "VXD_UNLOCK_CONCURRENCY");
+  out.unlocked = (u && std::atoi(u) != 0);
+  if (const char* env_ms = getenv_bxd_vxd("BXD_MAX_SLOTS", "VXD_MAX_SLOTS"); env_ms && env_ms[0] != '\0') {
+    parse_concurrency_value(env_ms, out, "BXD_MAX_SLOTS");
+  }
+}
+
+void validate_concurrency_spec(const ConcurrencyCliSpec& spec, const char* cmd_name) {
+  const int limit = spec.max_limit();
+  if (!spec.is_auto && spec.explicit_set && (spec.slots < 1 || spec.slots > limit)) {
+    vx::fail("{}: --parallel {} out of range [1, {}]{}", cmd_name, spec.slots, limit,
+             spec.unlocked ? "" : " (pass --unlock-concurrency or BXD_UNLOCK_CONCURRENCY=1 for up to 128)");
+  }
+  if (!spec.is_auto && !spec.explicit_set && (spec.slots < 0 || spec.slots > limit)) {
+    vx::fail("{}: --parallel {} out of range [1, {}]{}", cmd_name, spec.slots, limit,
+             spec.unlocked ? "" : " (pass --unlock-concurrency or BXD_UNLOCK_CONCURRENCY=1 for up to 128)");
+  }
+}
+
+#if defined(AXD_HAVE_CUDA)
 std::vector<int> parse_devices_csv(std::string_view csv) {
   std::vector<int> devs;
   size_t pos = 0;
@@ -114,14 +184,6 @@ vx::KvMode resolve_cli_kv_mode(bool explicit_kv, vx::KvMode flag_mode, bool kv_q
   if (explicit_kv) return flag_mode;
   return vx::resolve_bxd_env_kv_mode(kv_q8 ? vx::KvMode::Int8 : vx::KvMode::F16);
 }
-
-const char* getenv_bxd_vxd(const char* bxd_name, const char* vxd_name) {
-  if (const char* v = std::getenv(bxd_name); v && *v) return v;
-  if (const char* v = std::getenv(vxd_name); v && *v) return v;
-  return nullptr;
-}
-
-#if defined(AXD_HAVE_CUDA)
 struct PromptItem {
   std::string text;
   std::string json_schema;
@@ -313,11 +375,8 @@ int cmd_plan(int argc, char** argv) {
   uint32_t head_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T4);
   axd::plan::PlanOptions popts;
   popts.drafter_vram_bytes = 1380ull * 1024 * 1024;  // Official 5L DFlash-2 FITQ_T3P5 + Q8_0 Selector (~1.35 GiB)
-  bool plan_parallel_auto = false;
-  bool plan_unlock_conc = []() {
-    const char* s = getenv_bxd_vxd("BXD_UNLOCK_CONCURRENCY", "VXD_UNLOCK_CONCURRENCY");
-    return s && std::atoi(s) != 0;
-  }();
+  ConcurrencyCliSpec plan_conc;
+  init_concurrency_from_env(plan_conc, 1);
 
   for (int i = 2; i < argc; ++i) {
     const std::string_view a = argv[i];
@@ -338,15 +397,9 @@ int cmd_plan(int argc, char** argv) {
     else if (a == "--vram-margin-mb") popts.wddm_margin_bytes = static_cast<uint64_t>(std::stoull(std::string(next()))) * 1024ull * 1024ull;
     else if (a == "--geglu-skip") popts.cpu_geglu_skip_ratio = std::stod(std::string(next()));
     else if (a == "--parallel" || a == "--concurrency") {
-      const std::string_view pv = next();
-      if (pv == "auto" || pv == "AUTO") {
-        plan_parallel_auto = true;
-      } else {
-        plan_parallel_auto = false;
-        popts.parallel_slots = std::clamp(std::stoi(std::string(pv)), 1, axd::engine::kMaxBatchedSlots);
-      }
+      parse_concurrency_value(next(), plan_conc, "bxd plan --parallel");
     }
-    else if (a == "--unlock-concurrency" || a == "--max-slots-unlock") plan_unlock_conc = true;
+    else if (a == "--unlock-concurrency" || a == "--max-slots-unlock") plan_conc.unlocked = true;
     else if (a == "--kv-q8") popts.set_kv_mode(vx::KvMode::Int8);
     else if (a == "--kv-f16") popts.set_kv_mode(vx::KvMode::F16);
     else if (a == "--kv-nvfp4") popts.set_kv_mode(vx::KvMode::NvFp4Fwht);
@@ -358,6 +411,8 @@ int cmd_plan(int argc, char** argv) {
   }
   if (popts.max_context < 128) vx::fail("bxd plan: --ctx must be >= 128");
   if (popts.spec_window_m < 1 || popts.spec_window_m > 32) vx::fail("bxd plan: --spec-m must be in [1, 32]");
+  validate_concurrency_spec(plan_conc, "bxd plan");
+  popts.parallel_slots = plan_conc.slots;
 
   axd::model::DenseModelSpec mspec;
   if (!model_path.empty()) {
@@ -398,9 +453,9 @@ int cmd_plan(int argc, char** argv) {
 
   for (const auto& hw : cards) {
     axd::plan::PlanOptions card_popts = popts;
-    if (plan_parallel_auto) {
+    if (plan_conc.is_auto) {
       card_popts.parallel_slots = axd::plan::recommend_max_parallel_slots(
-          mspec, hw, card_popts, {}, plan_unlock_conc ? axd::engine::kMaxBatchedSlots : 64);
+          mspec, hw, card_popts, {}, plan_conc.max_limit());
     }
     const auto sp = axd::plan::build_split_plan(mspec, hw, card_popts);
     const std::string txt = axd::plan::format_split_plan(mspec, sp);
@@ -1079,15 +1134,8 @@ int cmd_run(int argc, char** argv) {
     reasoning_effort = (std::atoi(env_th) != 0) ? "low" : "none";
   }
 
-  bool run_parallel_auto = false;
-  bool run_unlock_conc = []() {
-    const char* s = getenv_bxd_vxd("BXD_UNLOCK_CONCURRENCY", "VXD_UNLOCK_CONCURRENCY");
-    return s && std::atoi(s) != 0;
-  }();
-  if (const char* env_ms = getenv_bxd_vxd("BXD_MAX_SLOTS", "VXD_MAX_SLOTS"); env_ms && env_ms[0] != '\0') {
-    const int v = std::atoi(env_ms);
-    if (v > 0) concurrency = std::clamp(v, 1, axd::engine::kMaxBatchedSlots);
-  }
+  ConcurrencyCliSpec run_conc;
+  init_concurrency_from_env(run_conc, 0);
 
   for (int i = 2; i < argc; ++i) {
     std::string_view a = argv[i];
@@ -1112,16 +1160,9 @@ int cmd_run(int argc, char** argv) {
     else if (a == "--pp") pipeline_parallel = true;
     else if (a == "--threads") threads = std::stoi(std::string(next()));
     else if (a == "--concurrency" || a == "--parallel") {
-      const std::string_view pv = next();
-      if (pv == "auto" || pv == "AUTO") {
-        run_parallel_auto = true;
-        concurrency = 0;
-      } else {
-        run_parallel_auto = false;
-        concurrency = std::stoi(std::string(pv));
-      }
+      parse_concurrency_value(next(), run_conc, "bxd run --parallel");
     }
-    else if (a == "--unlock-concurrency" || a == "--max-slots-unlock") run_unlock_conc = true;
+    else if (a == "--unlock-concurrency" || a == "--max-slots-unlock") run_conc.unlocked = true;
     else if (a == "--prefill-chunk") prefill_chunk = std::max(64, std::stoi(std::string(next())));
     else if (a == "--paged-kv") force_paged_kv = true;
     else if (a == "--prefill-only") prefill_only_lens.push_back(std::stoi(std::string(next())));
@@ -1165,11 +1206,9 @@ int cmd_run(int argc, char** argv) {
   if (max_tokens < 1) vx::fail("bxd run: --max-tokens must be >= 1");
   if (spec_m < 1 || spec_m > 32) vx::fail("bxd run: --spec-m must be in [1, 32]");
   if (device < 0) vx::fail("bxd run: --device must be >= 0");
-  const int cli_slot_max = run_unlock_conc ? axd::engine::kMaxBatchedSlots : 64;
-  if (concurrency < 0 || concurrency > cli_slot_max) {
-    vx::fail("bxd run: --parallel {} out of range [1, {}]{}", concurrency, cli_slot_max,
-             run_unlock_conc ? "" : " (pass --unlock-concurrency or BXD_UNLOCK_CONCURRENCY=1 for up to 128)");
-  }
+  validate_concurrency_spec(run_conc, "bxd run");
+  const int cli_slot_max = run_conc.max_limit();
+  concurrency = run_conc.is_auto ? 0 : run_conc.slots;
   if (temps.empty()) temps.push_back(0.0f);
   for (int pf_len : prefill_only_lens) {
     if (pf_len > 0 && max_ctx < pf_len + 64) max_ctx = pf_len + 64;
@@ -1300,16 +1339,16 @@ int cmd_run(int argc, char** argv) {
     probe_po.cpu_geglu_skip_ratio = geglu_skip;
     const int safe_max_slots = axd::plan::recommend_max_parallel_slots(
         bound.spec, hw, probe_po, drafter_for_slots, cli_slot_max);
-    if (run_parallel_auto) {
+    if (run_conc.is_auto) {
       eff_slots = safe_max_slots;
       std::printf("[CONCURRENCY] Auto-selected --parallel %d for %s (ctx=%d, kv=%s, max_safe=%d)\n",
                   eff_slots, hw.gpu_name.c_str(), max_ctx, vx::kv_mode_name(eff_kv_mode), safe_max_slots);
-    } else if (!run_unlock_conc && eff_slots > safe_max_slots) {
+    } else if (!run_conc.unlocked && eff_slots > safe_max_slots) {
       std::printf("[CONCURRENCY] Auto-clamped --parallel %d -> %d to preserve 100%% VRAM residency on %s "
                   "(pass --unlock-concurrency or BXD_UNLOCK_CONCURRENCY=1 to override)\n",
                   eff_slots, safe_max_slots, hw.gpu_name.c_str());
       eff_slots = safe_max_slots;
-    } else if (run_unlock_conc && eff_slots > safe_max_slots) {
+    } else if (run_conc.unlocked && eff_slots > safe_max_slots) {
       std::printf("[CONCURRENCY] User unlocked --parallel %d (above auto VRAM cap %d on %s)\n",
                   eff_slots, safe_max_slots, hw.gpu_name.c_str());
     }
@@ -1543,6 +1582,11 @@ int cmd_run(int argc, char** argv) {
     return formatted;
   };
 
+  if (draft_eng != nullptr && concurrency > 1) {
+    vx::fail("bxd run: --parallel {} is not supported with a companion Dense drafter (use --parallel 1 or a DFlash drafter)",
+             concurrency);
+  }
+
   for (float temp : temps) {
     for (const auto& c : cases) {
       const int req_count = (concurrency > 1)
@@ -1660,126 +1704,134 @@ int cmd_run(int argc, char** argv) {
         continue;
       }
 
-      std::string route_tag = "raw";
-      axd::server::MuseInitialChannel muse_init_chan = axd::server::MuseInitialChannel::User;
-      const std::string formatted = format_one_prompt(c.text, c.json_schema, route_tag, muse_init_chan);
+      const size_t n_seq_items = c.batch_items.empty() ? 1 : c.batch_items.size();
+      for (size_t item_i = 0; item_i < n_seq_items; ++item_i) {
+        const std::string& item_text = c.batch_items.empty() ? c.text : c.batch_items[item_i].text;
+        const std::string& item_schema = c.batch_items.empty() ? c.json_schema : c.batch_items[item_i].json_schema;
+        const std::string item_label =
+            (n_seq_items > 1) ? (c.label + "#" + std::to_string(item_i)) : c.label;
 
-      auto prompt_ids = tok.encode(formatted);
-      std::vector<axd::engine::MultimodalEmbedSpan> mm_spans;
-      if (vision_eng && !cli_encoded_images.empty()) {
-        std::vector<int32_t> expanded_ids;
-        axd::server::expand_vision_placeholders(prompt_ids, cli_encoded_images, vision_eng->spec(),
-                                                expanded_ids, mm_spans);
-        prompt_ids = std::move(expanded_ids);
-      }
-      const int avail_gen = max_ctx - static_cast<int>(prompt_ids.size()) - 16;
-      if (avail_gen < 1) {
-        vx::fail("bxd run: prompt length ({} tokens) exceeds --ctx {}", prompt_ids.size(), max_ctx);
-      }
-      const int eff_max_tokens = std::min(max_tokens, avail_gen);
+        std::string route_tag = "raw";
+        axd::server::MuseInitialChannel muse_init_chan = axd::server::MuseInitialChannel::User;
+        const std::string formatted = format_one_prompt(item_text, item_schema, route_tag, muse_init_chan);
 
-      std::unique_ptr<axd::spec::JsonSchemaGrammar> grammar;
-      if (!c.json_schema.empty()) {
-        if (!vocab_trie) vocab_trie = axd::spec::VocabByteTrie::build(tok);
-        grammar = std::make_unique<axd::spec::JsonSchemaGrammar>(c.json_schema, vocab_trie, all_end_toks);
-      }
-
-      axd::spec::SpecConfig scfg;
-      scfg.window_size = (drafter_arg == "none") ? 1 : spec_m;
-      scfg.temperature = temp;
-      const bool active_relax = (!no_relax) && (temp <= 0.0f) && (!grammar) && (drafter_arg != "none") && (relax_r > 0.0f || relax_r_prose > 0.0f);
-      scfg.relax_r = active_relax ? relax_r : 0.0f;
-      scfg.relax_r_prose = active_relax ? relax_r_prose : 0.0f;
-      scfg.adaptive_relax = true;
-      scfg.extra_eos_ids = extra_eos;
-      scfg.grammar = grammar.get();
-      scfg.tokenizer = &tok;
-      scfg.mm_spans = mm_spans;
-
-      if (reps > 1) {
-        scfg.seed = 999;
-        (void)axd::spec::generate_speculative(
-            target_eng, draft_eng.get(), prompt_ids, std::min(16, eff_max_tokens), tok.eos_id(), scfg, dflash_eng.get());
-      }
-
-      axd::spec::SpecResult best_res;
-      double best_tps = -1.0;
-      for (int r = 0; r < reps; ++r) {
-        cooldown_gpu(gpu_pci_id, device, cooldown_temp, cooldown_sec, c.label.c_str());
-        scfg.seed = 42 + static_cast<uint64_t>(r);
-        auto res = axd::spec::generate_speculative(
-            target_eng, draft_eng.get(), prompt_ids, eff_max_tokens, tok.eos_id(), scfg, dflash_eng.get());
-        if (res.tok_per_sec() > best_tps) {
-          best_tps = res.tok_per_sec();
-          best_res = std::move(res);
+        auto prompt_ids = tok.encode(formatted);
+        std::vector<axd::engine::MultimodalEmbedSpan> mm_spans;
+        if (vision_eng && !cli_encoded_images.empty()) {
+          std::vector<int32_t> expanded_ids;
+          axd::server::expand_vision_placeholders(prompt_ids, cli_encoded_images, vision_eng->spec(),
+                                                  expanded_ids, mm_spans);
+          prompt_ids = std::move(expanded_ids);
         }
-      }
+        const int avail_gen = max_ctx - static_cast<int>(prompt_ids.size()) - 16;
+        if (avail_gen < 1) {
+          vx::fail("bxd run: prompt length ({} tokens) exceeds --ctx {}", prompt_ids.size(), max_ctx);
+        }
+        const int eff_max_tokens = std::min(max_tokens, avail_gen);
 
-      std::string decoded;
-      std::string decoded_thinking;
-      if (bound.spec.family == axd::model::Family::MuseGlimmer && use_chat && !grammar) {
-        axd::server::MuseOutputStreamParser mp(
-            tok, muse_start_id, muse_eom_id, muse_msg_id, muse_init_chan);
-        axd::server::MuseParsedChunk ch;
-        for (int32_t tid : best_res.tokens) {
-          if (std::find(all_end_toks.begin(), all_end_toks.end(), tid) != all_end_toks.end()) break;
-          mp.push_token(tid, ch);
+        std::unique_ptr<axd::spec::JsonSchemaGrammar> grammar;
+        if (!item_schema.empty()) {
+          if (!vocab_trie) vocab_trie = axd::spec::VocabByteTrie::build(tok);
+          grammar = std::make_unique<axd::spec::JsonSchemaGrammar>(item_schema, vocab_trie, all_end_toks);
+        }
+
+        axd::spec::SpecConfig scfg;
+        scfg.window_size = (drafter_arg == "none") ? 1 : spec_m;
+        scfg.temperature = temp;
+        const bool active_relax = (!no_relax) && (temp <= 0.0f) && (!grammar) && (drafter_arg != "none") && (relax_r > 0.0f || relax_r_prose > 0.0f);
+        scfg.relax_r = active_relax ? relax_r : 0.0f;
+        scfg.relax_r_prose = active_relax ? relax_r_prose : 0.0f;
+        scfg.adaptive_relax = true;
+        scfg.extra_eos_ids = extra_eos;
+        scfg.grammar = grammar.get();
+        scfg.tokenizer = &tok;
+        scfg.mm_spans = mm_spans;
+
+        if (reps > 1) {
+          scfg.seed = 999;
+          (void)axd::spec::generate_speculative(
+              target_eng, draft_eng.get(), prompt_ids, std::min(16, eff_max_tokens), tok.eos_id(), scfg, dflash_eng.get());
+        }
+
+        axd::spec::SpecResult best_res;
+        double best_tps = -1.0;
+        for (int r = 0; r < reps; ++r) {
+          cooldown_gpu(gpu_pci_id, device, cooldown_temp, cooldown_sec, item_label.c_str());
+          scfg.seed = 42 + static_cast<uint64_t>(r);
+          auto res = axd::spec::generate_speculative(
+              target_eng, draft_eng.get(), prompt_ids, eff_max_tokens, tok.eos_id(), scfg, dflash_eng.get());
+          if (res.tok_per_sec() > best_tps) {
+            best_tps = res.tok_per_sec();
+            best_res = std::move(res);
+          }
+        }
+
+        std::string decoded;
+        std::string decoded_thinking;
+        if (bound.spec.family == axd::model::Family::MuseGlimmer && use_chat && !grammar) {
+          axd::server::MuseOutputStreamParser mp(
+              tok, muse_start_id, muse_eom_id, muse_msg_id, muse_init_chan);
+          axd::server::MuseParsedChunk ch;
+          for (int32_t tid : best_res.tokens) {
+            if (std::find(all_end_toks.begin(), all_end_toks.end(), tid) != all_end_toks.end()) break;
+            mp.push_token(tid, ch);
+            decoded_thinking += ch.reasoning_delta;
+            decoded += ch.content_delta;
+          }
+          mp.finish(ch);
           decoded_thinking += ch.reasoning_delta;
           decoded += ch.content_delta;
-        }
-        mp.finish(ch);
-        decoded_thinking += ch.reasoning_delta;
-        decoded += ch.content_delta;
-      } else if (bound.spec.family == axd::model::Family::Gemma4 && use_chat && !grammar) {
-        axd::server::Gemma4OutputStreamParser gp(&tok, g4_ctrl, /*parse_channels=*/true);
-        axd::server::MuseParsedChunk ch;
-        for (int32_t tid : best_res.tokens) {
-          if (std::find(all_end_toks.begin(), all_end_toks.end(), tid) != all_end_toks.end()) break;
-          gp.push_token(tid, ch);
+        } else if (bound.spec.family == axd::model::Family::Gemma4 && use_chat && !grammar) {
+          axd::server::Gemma4OutputStreamParser gp(&tok, g4_ctrl, /*parse_channels=*/true);
+          axd::server::MuseParsedChunk ch;
+          for (int32_t tid : best_res.tokens) {
+            if (std::find(all_end_toks.begin(), all_end_toks.end(), tid) != all_end_toks.end()) break;
+            gp.push_token(tid, ch);
+            decoded_thinking += ch.reasoning_delta;
+            decoded += ch.content_delta;
+          }
+          gp.finish(ch);
           decoded_thinking += ch.reasoning_delta;
           decoded += ch.content_delta;
+        } else {
+          decoded = tok.decode(best_res.tokens, true);
         }
-        gp.finish(ch);
-        decoded_thinking += ch.reasoning_delta;
-        decoded += ch.content_delta;
-      } else {
-        decoded = tok.decode(best_res.tokens, true);
-      }
-      bool schema_prefix_ok = false;
-      bool schema_complete_ok = false;
-      if (grammar) {
-        auto st = grammar->start_state();
-        schema_prefix_ok = grammar->step_bytes(st, decoded);
-        schema_complete_ok = schema_prefix_ok && grammar->can_end(st);
-      }
+        bool schema_prefix_ok = false;
+        bool schema_complete_ok = false;
+        if (grammar) {
+          auto st = grammar->start_state();
+          schema_prefix_ok = grammar->step_bytes(st, decoded);
+          schema_complete_ok = schema_prefix_ok && grammar->can_end(st);
+        }
 
-      std::string lossless_str = (geglu_skip > 0.0) ? "geglu-sparse-60%" : "yes";
-      if (geglu_skip <= 0.0 && active_relax) {
-        char rb[96];
-        std::snprintf(rb, sizeof(rb), "relaxed(R=%.2f/%.2f,rel=%llu)",
-                      scfg.relax_r, scfg.relax_r_prose,
-                      static_cast<unsigned long long>(best_res.relaxed_accepts));
-        lossless_str = rb;
+        std::string lossless_str = (geglu_skip > 0.0) ? "geglu-sparse-60%" : "yes";
+        if (geglu_skip <= 0.0 && active_relax) {
+          char rb[96];
+          std::snprintf(rb, sizeof(rb), "relaxed(R=%.2f/%.2f,rel=%llu)",
+                        scfg.relax_r, scfg.relax_r_prose,
+                        static_cast<unsigned long long>(best_res.relaxed_accepts));
+          lossless_str = rb;
+        }
+        if (!decoded_thinking.empty()) {
+          std::printf("\n--- Thinking [%s] ---\n%s\n", item_label.c_str(), decoded_thinking.c_str());
+        }
+        std::printf("\n--- Output [%s | T=%.1f | guided=%s] ---\n%s\n--------------\n",
+                    item_label.c_str(), temp, grammar ? "yes" : "no", decoded.c_str());
+        std::printf("[RESULT] case=%s | route=%s | T=%.1f | guided=%s%s | prefill=%zu tok / %.2f ms (%.1f tok/s) | decode_best_of_%d=%zu tok / %.2f ms (%.2f tok/s) | E[tau]=%.2f (%llu rounds, draft=%.1f ms, sfx_byp=%llu, xw=%.1f ms, cpu=%.1f ms) | kv=%s | lossless=%s\n",
+                    item_label.c_str(), route_tag.c_str(), temp,
+                    grammar ? "yes" : "no",
+                    grammar ? (schema_complete_ok ? "(valid-complete)" : (schema_prefix_ok ? "(valid-prefix)" : "(INVALID)")) : "",
+                    prompt_ids.size(), best_res.prefill_ms,
+                    best_res.prefill_ms > 0.0 ? (prompt_ids.size() * 1000.0 / best_res.prefill_ms) : 0.0,
+                    reps, best_res.tokens.size(), best_res.gen_ms, best_res.tok_per_sec(),
+                    best_res.mean_tau(), static_cast<unsigned long long>(best_res.rounds),
+                    best_res.draft_ms,
+                    static_cast<unsigned long long>(best_res.suffix_bypasses),
+                    target_eng.stats().last_step_xwait_ms,
+                    target_eng.stats().last_step_cpu_ms,
+                    vx::kv_mode_name(target_eng.kv_mode()),
+                    lossless_str.c_str());
       }
-      if (!decoded_thinking.empty()) {
-        std::printf("\n--- Thinking [%s] ---\n%s\n", c.label.c_str(), decoded_thinking.c_str());
-      }
-      std::printf("\n--- Output [%s | T=%.1f | guided=%s] ---\n%s\n--------------\n",
-                  c.label.c_str(), temp, grammar ? "yes" : "no", decoded.c_str());
-      std::printf("[RESULT] case=%s | route=%s | T=%.1f | guided=%s%s | prefill=%zu tok / %.2f ms (%.1f tok/s) | decode_best_of_%d=%zu tok / %.2f ms (%.2f tok/s) | E[tau]=%.2f (%llu rounds, draft=%.1f ms, sfx_byp=%llu, xw=%.1f ms, cpu=%.1f ms) | kv=%s | lossless=%s\n",
-                  c.label.c_str(), route_tag.c_str(), temp,
-                  grammar ? "yes" : "no",
-                  grammar ? (schema_complete_ok ? "(valid-complete)" : (schema_prefix_ok ? "(valid-prefix)" : "(INVALID)")) : "",
-                  prompt_ids.size(), best_res.prefill_ms,
-                  best_res.prefill_ms > 0.0 ? (prompt_ids.size() * 1000.0 / best_res.prefill_ms) : 0.0,
-                  reps, best_res.tokens.size(), best_res.gen_ms, best_res.tok_per_sec(),
-                  best_res.mean_tau(), static_cast<unsigned long long>(best_res.rounds),
-                  best_res.draft_ms,
-                  static_cast<unsigned long long>(best_res.suffix_bypasses),
-                  target_eng.stats().last_step_xwait_ms,
-                  target_eng.stats().last_step_cpu_ms,
-                  vx::kv_mode_name(target_eng.kv_mode()),
-                  lossless_str.c_str());
     }
   }
   return 0;
@@ -2281,15 +2333,8 @@ int cmd_serve(int argc, char** argv) {
   std::vector<int> devices;
   bool pipeline_parallel = false;
   int parallel_slots = 1;
-  bool serve_parallel_auto = false;
-  bool serve_unlock_conc = []() {
-    const char* s = getenv_bxd_vxd("BXD_UNLOCK_CONCURRENCY", "VXD_UNLOCK_CONCURRENCY");
-    return s && std::atoi(s) != 0;
-  }();
-  if (const char* env_ms = getenv_bxd_vxd("BXD_MAX_SLOTS", "VXD_MAX_SLOTS"); env_ms && env_ms[0] != '\0') {
-    const int v = std::atoi(env_ms);
-    if (v > 0) parallel_slots = std::clamp(v, 1, axd::engine::kMaxBatchedSlots);
-  }
+  ConcurrencyCliSpec serve_conc;
+  init_concurrency_from_env(serve_conc, 1);
   bool force_paged_kv = false;
   int threads = 0;
   int spec_m = 16;
@@ -2325,16 +2370,9 @@ int cmd_serve(int argc, char** argv) {
     else if (a == "--devices") devices = parse_devices_csv(next());
     else if (a == "--pp") pipeline_parallel = true;
     else if (a == "--parallel" || a == "--concurrency") {
-      const std::string_view pv = next();
-      if (pv == "auto" || pv == "AUTO") {
-        serve_parallel_auto = true;
-        parallel_slots = 1;
-      } else {
-        serve_parallel_auto = false;
-        parallel_slots = std::stoi(std::string(pv));
-      }
+      parse_concurrency_value(next(), serve_conc, "bxd serve --parallel");
     }
-    else if (a == "--unlock-concurrency" || a == "--max-slots-unlock") serve_unlock_conc = true;
+    else if (a == "--unlock-concurrency" || a == "--max-slots-unlock") serve_conc.unlocked = true;
     else if (a == "--prefill-chunk") srv_cfg.prefill_chunk_tokens = std::max(64, std::stoi(std::string(next())));
     else if (a == "--paged-kv") force_paged_kv = true;
     else if (a == "--threads") threads = std::stoi(std::string(next()));
@@ -2365,11 +2403,9 @@ int cmd_serve(int argc, char** argv) {
   if (port_int < 1 || port_int > 65535) vx::fail("bxd serve: --port {} out of range [1, 65535]", port_int);
   if (max_ctx < 128) vx::fail("bxd serve: --ctx must be >= 128");
   if (spec_m < 1 || spec_m > 32) vx::fail("bxd serve: --spec-m must be in [1, 32]");
-  const int srv_slot_max = serve_unlock_conc ? axd::engine::kMaxBatchedSlots : 64;
-  if (!serve_parallel_auto && (parallel_slots < 1 || parallel_slots > srv_slot_max)) {
-    vx::fail("bxd serve: --parallel {} out of range [1, {}]{}", parallel_slots, srv_slot_max,
-             serve_unlock_conc ? "" : " (pass --unlock-concurrency or BXD_UNLOCK_CONCURRENCY=1 for up to 128)");
-  }
+  validate_concurrency_spec(serve_conc, "bxd serve");
+  const int srv_slot_max = serve_conc.max_limit();
+  parallel_slots = serve_conc.slots;
   if (device < 0) vx::fail("bxd serve: --device must be >= 0");
   srv_cfg.port = static_cast<uint16_t>(port_int);
   srv_cfg.max_parallel_slots = parallel_slots;
@@ -2469,16 +2505,16 @@ int cmd_serve(int argc, char** argv) {
     probe_po.cpu_geglu_skip_ratio = geglu_skip;
     const int safe_max_slots = axd::plan::recommend_max_parallel_slots(
         bound.spec, hw, probe_po, drafter_for_slots, srv_slot_max);
-    if (serve_parallel_auto) {
+    if (serve_conc.is_auto) {
       parallel_slots = safe_max_slots;
       std::printf("[CONCURRENCY] Auto-selected --parallel %d for %s (ctx=%d, kv=%s, max_safe=%d)\n",
                   parallel_slots, hw.gpu_name.c_str(), max_ctx, vx::kv_mode_name(eff_kv_mode), safe_max_slots);
-    } else if (!serve_unlock_conc && parallel_slots > safe_max_slots) {
+    } else if (!serve_conc.unlocked && parallel_slots > safe_max_slots) {
       std::printf("[CONCURRENCY] Auto-clamped --parallel %d -> %d to preserve 100%% VRAM residency on %s "
                   "(pass --unlock-concurrency or BXD_UNLOCK_CONCURRENCY=1 to override)\n",
                   parallel_slots, safe_max_slots, hw.gpu_name.c_str());
       parallel_slots = safe_max_slots;
-    } else if (serve_unlock_conc && parallel_slots > safe_max_slots) {
+    } else if (serve_conc.unlocked && parallel_slots > safe_max_slots) {
       std::printf("[CONCURRENCY] User unlocked --parallel %d (above auto VRAM cap %d on %s)\n",
                   parallel_slots, safe_max_slots, hw.gpu_name.c_str());
     }

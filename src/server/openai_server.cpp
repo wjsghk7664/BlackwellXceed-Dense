@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <filesystem>
 #include <stdexcept>
 #include <thread>
@@ -3517,6 +3518,84 @@ bool send_sse_payload(NativeSock s, std::string_view frame, bool chunked_keep_al
   return send_all(s, out);
 }
 
+// Per-request bounded SSE frame queue so the scheduler worker thread NEVER performs blocking socket send().
+// Slow or stalled clients hit the queue cap or socket write timeout on their own HTTP handler thread and cancel
+// only themselves without stalling other active slots.
+class AsyncSseStream {
+ public:
+  static constexpr size_t kMaxQueuedFrames = 512;
+  static constexpr size_t kMaxQueuedBytes = 4u << 20;
+
+  AsyncSseStream(NativeSock sock, bool chunked_ka, std::atomic<bool>& disc_flag)
+      : sock_(sock), chunked_ka_(chunked_ka), disconnected_(disc_flag) {}
+
+  bool enqueue_frame(std::string payload) {
+    if (payload.empty()) return true;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (disconnected_.load() || write_failed_ || finished_) return false;
+    if (queue_.size() >= kMaxQueuedFrames || queued_bytes_ + payload.size() > kMaxQueuedBytes) {
+      disconnected_.store(true);
+      write_failed_ = true;
+      cv_.notify_all();
+      return false;
+    }
+    queued_bytes_ += payload.size();
+    queue_.push_back(std::move(payload));
+    cv_.notify_one();
+    return true;
+  }
+
+  void mark_producer_done() {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      producer_done_ = true;
+    }
+    cv_.notify_all();
+  }
+
+  bool drain_until_done() {
+    while (true) {
+      std::string frame;
+      {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait(lk, [&]() {
+          return !queue_.empty() || producer_done_ || write_failed_ || disconnected_.load();
+        });
+        if (write_failed_ || disconnected_.load()) {
+          finished_ = true;
+          return false;
+        }
+        if (queue_.empty() && producer_done_) {
+          finished_ = true;
+          return true;
+        }
+        frame = std::move(queue_.front());
+        queue_.pop_front();
+        queued_bytes_ -= frame.size();
+      }
+      if (!send_sse_payload(sock_, frame, chunked_ka_)) {
+        disconnected_.store(true);
+        std::lock_guard<std::mutex> lk(mu_);
+        write_failed_ = true;
+        finished_ = true;
+        return false;
+      }
+    }
+  }
+
+ private:
+  NativeSock sock_ = kInvalidSock;
+  bool chunked_ka_ = false;
+  std::atomic<bool>& disconnected_;
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::deque<std::string> queue_;
+  size_t queued_bytes_ = 0;
+  bool producer_done_ = false;
+  bool write_failed_ = false;
+  bool finished_ = false;
+};
+
 void write_usage_and_telemetry(vx::JsonWriter& jw,
                                int prompt_tokens,
                                int completion_tokens,
@@ -4492,6 +4571,9 @@ void OpenAIServer::scheduler_worker_loop() {
           } catch (const std::exception& e) {
             emb_job->error = e.what();
           }
+          if (!target_.uses_paged_kv()) {
+            scheduler_->invalidate_nonpaged_prefix_cache();
+          }
         }
         emb_job->done = true;
       }
@@ -4499,7 +4581,12 @@ void OpenAIServer::scheduler_worker_loop() {
       continue;
     }
 
-    const bool more_work = scheduler_->step_tick();
+    bool more_work = false;
+    try {
+      more_work = scheduler_->step_tick();
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "[SERVER] Scheduler worker caught exception: %s\n", e.what());
+    }
     if (more_work) continue;
 
     bool pending_emb = false;
@@ -5856,6 +5943,17 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
   bool sse_headers_sent = false;
   bool sse_chunked_ka = keep_alive;
   std::atomic<bool> client_disconnected{false};
+  AsyncSseStream async_sse(csock, sse_chunked_ka, client_disconnected);
+  bool use_async_sse = false;
+
+  auto emit_sse_frame = [&](std::string frame) -> bool {
+    if (use_async_sse) return async_sse.enqueue_frame(std::move(frame));
+    if (!send_sse_payload(csock, frame, sse_chunked_ka)) {
+      client_disconnected.store(true);
+      return false;
+    }
+    return true;
+  };
 
   auto ensure_sse_headers_locked = [&](int comp_idx) -> bool {
     if (client_disconnected.load()) return false;
@@ -5902,8 +6000,7 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
       jw.end_object();
       jw.end_array();
       jw.end_object();
-      if (!send_sse_payload(csock, "data: " + jw.str() + "\n\n", sse_chunked_ka)) {
-        client_disconnected.store(true);
+      if (!emit_sse_frame("data: " + jw.str() + "\n\n")) {
         return false;
       }
     }
@@ -5941,11 +6038,7 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
     jw.end_array();
     jw.end_object();
 
-    if (!send_sse_payload(csock, "data: " + jw.str() + "\n\n", sse_chunked_ka)) {
-      client_disconnected.store(true);
-      return false;
-    }
-    return true;
+    return emit_sse_frame("data: " + jw.str() + "\n\n");
   };
 
   auto emit_tool_calls = [&](int comp_idx, std::vector<ToolCall>& parsed_tcs) -> bool {
@@ -5989,8 +6082,7 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
         jw.end_object();
         jw.end_array();
         jw.end_object();
-        if (!send_sse_payload(csock, "data: " + jw.str() + "\n\n", sse_chunked_ka)) {
-          client_disconnected.store(true);
+        if (!emit_sse_frame("data: " + jw.str() + "\n\n")) {
           return false;
         }
       }
@@ -6108,6 +6200,7 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
     std::mutex done_mu;
     std::condition_variable done_cv;
     int done_cnt = 0;
+    use_async_sse = stream;
 
     spec::BatchRequestSpec breq;
     breq.request_id = req_num;
@@ -6122,18 +6215,29 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
     }
     breq.on_completion_token = on_comp_tok;
     breq.on_completion_done = [&](int comp_idx, spec::SpecResult&& r) {
+      bool all_done = false;
       {
         std::lock_guard<std::mutex> dlk(done_mu);
         boxes[static_cast<size_t>(comp_idx)]->res = std::move(r);
         boxes[static_cast<size_t>(comp_idx)]->done = true;
         ++done_cnt;
+        all_done = (done_cnt >= n_completions);
       }
+      if (all_done && stream) async_sse.mark_producer_done();
       done_cv.notify_all();
     };
     scheduler_->enqueue_request(std::move(breq));
 
-    std::unique_lock<std::mutex> dlk(done_mu);
-    done_cv.wait(dlk, [&]() { return done_cnt >= n_completions; });
+    if (use_async_sse) {
+      if (!async_sse.drain_until_done()) {
+        scheduler_->notify_work();
+      }
+    }
+    {
+      std::unique_lock<std::mutex> dlk(done_mu);
+      done_cv.wait(dlk, [&]() { return done_cnt >= n_completions; });
+    }
+    use_async_sse = false;
   } else {
     std::lock_guard<std::mutex> lock(engine_mu_);
     size_t lcp = 0;
@@ -6188,7 +6292,37 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
     }
   }
 
-  if (client_disconnected.load() || boxes[0]->res.cancelled) {
+  bool any_failed = false;
+  bool any_kv_exh = false;
+  bool any_cancelled = false;
+  std::string first_err_msg;
+  for (int ci = 0; ci < n_completions; ++ci) {
+    const auto& r = boxes[static_cast<size_t>(ci)]->res;
+    if (r.failed) {
+      any_failed = true;
+      any_kv_exh = any_kv_exh || r.kv_exhausted;
+      if (first_err_msg.empty()) first_err_msg = r.error_message;
+    }
+    if (r.cancelled) any_cancelled = true;
+  }
+  if (client_disconnected.load() || any_cancelled) {
+    return false;
+  }
+  if (any_failed) {
+    const std::string msg = first_err_msg.empty() ? "Inference failed" : first_err_msg;
+    if (!stream || !sse_headers_sent) {
+      return send_json_error(csock, any_kv_exh ? 503 : 500,
+                             any_kv_exh ? "Service Unavailable" : "Internal Server Error", msg, keep_alive);
+    }
+    vx::JsonWriter ejw;
+    ejw.begin_object();
+    ejw.key("error").begin_object();
+    ejw.key("message").value(msg);
+    ejw.key("type").value(any_kv_exh ? "server_overloaded" : "server_error");
+    ejw.end_object();
+    ejw.end_object();
+    (void)send_sse_payload(csock, "data: " + ejw.str() + "\n\ndata: [DONE]\n\n", sse_chunked_ka);
+    if (sse_chunked_ka) (void)send_all(csock, "0\r\n\r\n");
     return false;
   }
 
@@ -6513,6 +6647,8 @@ bool OpenAIServer::handle_text_completions(uintptr_t sock_handle, const std::str
   bool sse_headers_sent = false;
   bool sse_chunked_ka = keep_alive;
   std::atomic<bool> client_disconnected{false};
+  AsyncSseStream async_text_sse(csock, sse_chunked_ka, client_disconnected);
+  bool use_async_text_sse = false;
 
   auto send_text_sse = [&](int choice_idx,
                            std::string_view text,
@@ -6565,6 +6701,9 @@ bool OpenAIServer::handle_text_completions(uintptr_t sock_handle, const std::str
     jw.end_object();
     jw.end_array();
     jw.end_object();
+    if (use_async_text_sse) {
+      return async_text_sse.enqueue_frame("data: " + jw.str() + "\n\n");
+    }
     if (!send_sse_payload(csock, "data: " + jw.str() + "\n\n", sse_chunked_ka)) {
       client_disconnected.store(true);
       return false;
@@ -6643,6 +6782,7 @@ bool OpenAIServer::handle_text_completions(uintptr_t sock_handle, const std::str
     std::mutex done_mu;
     std::condition_variable done_cv;
     size_t done_cnt = 0;
+    use_async_text_sse = stream;
 
     for (size_t p = 0; p < prompts.size(); ++p) {
       spec::BatchRequestSpec breq;
@@ -6659,19 +6799,30 @@ bool OpenAIServer::handle_text_completions(uintptr_t sock_handle, const std::str
       };
       breq.on_completion_done = [&, p, n_completions](int comp_idx, spec::SpecResult&& r) {
         const size_t cidx = p * static_cast<size_t>(n_completions) + static_cast<size_t>(comp_idx);
+        bool all_done = false;
         {
           std::lock_guard<std::mutex> dlk(done_mu);
           choices[cidx]->res = std::move(r);
           choices[cidx]->done = true;
           ++done_cnt;
+          all_done = (done_cnt >= total_choices);
         }
+        if (all_done && stream) async_text_sse.mark_producer_done();
         done_cv.notify_all();
       };
       scheduler_->enqueue_request(std::move(breq));
     }
 
-    std::unique_lock<std::mutex> dlk(done_mu);
-    done_cv.wait(dlk, [&]() { return done_cnt >= total_choices; });
+    if (use_async_text_sse) {
+      if (!async_text_sse.drain_until_done()) {
+        scheduler_->notify_work();
+      }
+    }
+    {
+      std::unique_lock<std::mutex> dlk(done_mu);
+      done_cv.wait(dlk, [&]() { return done_cnt >= total_choices; });
+    }
+    use_async_text_sse = false;
   } else {
     std::lock_guard<std::mutex> lock(engine_mu_);
     cached_kv_tokens_.clear();
@@ -6698,7 +6849,37 @@ bool OpenAIServer::handle_text_completions(uintptr_t sock_handle, const std::str
     }
   }
 
-  if (client_disconnected.load() || choices[0]->res.cancelled) {
+  bool any_failed = false;
+  bool any_kv_exh = false;
+  bool any_cancelled = false;
+  std::string first_err_msg;
+  for (size_t idx = 0; idx < total_choices; ++idx) {
+    const auto& r = choices[idx]->res;
+    if (r.failed) {
+      any_failed = true;
+      any_kv_exh = any_kv_exh || r.kv_exhausted;
+      if (first_err_msg.empty()) first_err_msg = r.error_message;
+    }
+    if (r.cancelled) any_cancelled = true;
+  }
+  if (client_disconnected.load() || any_cancelled) {
+    return false;
+  }
+  if (any_failed) {
+    const std::string msg = first_err_msg.empty() ? "Inference failed" : first_err_msg;
+    if (!stream || !sse_headers_sent) {
+      return send_json_error(csock, any_kv_exh ? 503 : 500,
+                             any_kv_exh ? "Service Unavailable" : "Internal Server Error", msg, keep_alive);
+    }
+    vx::JsonWriter ejw;
+    ejw.begin_object();
+    ejw.key("error").begin_object();
+    ejw.key("message").value(msg);
+    ejw.key("type").value(any_kv_exh ? "server_overloaded" : "server_error");
+    ejw.end_object();
+    ejw.end_object();
+    (void)send_sse_payload(csock, "data: " + ejw.str() + "\n\ndata: [DONE]\n\n", sse_chunked_ka);
+    if (sse_chunked_ka) (void)send_all(csock, "0\r\n\r\n");
     return false;
   }
 

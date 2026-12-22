@@ -139,6 +139,7 @@ class DFlashDrafter {
   int proposal_top_k() const;
   int max_slots() const;
   int max_batched_rows() const;
+  const engine::KvPagePool* kv_pool() const;
   vx::KvMode kv_mode() const;
   int committed_len() const;
   int slot_committed_len(int slot_id) const;

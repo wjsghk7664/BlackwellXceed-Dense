@@ -536,12 +536,6 @@ struct HybridDenseEngine::Impl {
   int max_swa_kv_dim = 0;
   int2* d_kv_copy_pairs = nullptr;
   int max_kv_copy_pairs = 0;
-  struct PendingSlotBatchEntry {
-    int slot_id = 0;
-    int row_offset = 0;
-    int node_count = 0;
-    std::vector<int32_t> tokens;
-  };
   std::vector<PendingSlotBatchEntry> last_batched_entries;
 
   // Gemma 4 Per-Layer Embeddings (PLE) model-level state
@@ -3880,7 +3874,7 @@ int32_t HybridDenseEngine::prefill(std::span<const int32_t> prompt_tokens,
     vx::fail("HybridDenseEngine::prefill: prompt length {} + seq_len {} exceeds max_context {}",
              prompt_tokens.size(), impl_->seq_len, impl_->cfg.max_context);
   }
-  const size_t pf_chunk_cap = static_cast<size_t>(impl_->max_batch);
+  const size_t pf_chunk_cap = static_cast<size_t>(std::max(1, max_per_slot_prefill_chunk()));
   validate_prefill_mm_spans(impl_->spec.family, impl_->spec.n_embd, prompt_tokens.size(), pf_chunk_cap, mm_spans);
   const auto t0 = std::chrono::steady_clock::now();
   if (impl_->pf_prof_enabled) {
@@ -4335,12 +4329,12 @@ void HybridDenseEngine::prefill_batched_slot_chunks(std::span<const BatchedPrefi
     vx::fail("prefill_batched_slot_chunks: K_fin={} exceeds capacity", K_fin);
   }
 
-  // 1) Ensure Paged KV capacity across all participating slots + execute any CoW page splits:
-  std::vector<KvPageCopyOp> all_cow_ops;
+  // 1) Read-only atomic pre-flight KV page check BEFORE mutating ANY slot's page table:
   int32_t slot_prefix_lens[kMaxBatchedSlots] = {};
   for (int s = 0; s < impl_->num_slots && s < kMaxBatchedSlots; ++s) {
     slot_prefix_lens[s] = impl_->kv_pool->slot_seq_len(s);
   }
+  int batch_pf_pages_needed = 0;
   for (int b = 0; b < B; ++b) {
     const auto& ch = chunks[static_cast<size_t>(b)];
     const int cur_seq = slot_prefix_lens[ch.slot_id];
@@ -4349,6 +4343,24 @@ void HybridDenseEngine::prefill_batched_slot_chunks(std::span<const BatchedPrefi
       vx::fail("prefill_batched_slot_chunks: slot {} seq {} + {} > max_context {}",
                ch.slot_id, cur_seq, sub, impl_->cfg.max_context);
     }
+    const int need = impl_->kv_pool->pages_needed_for_capacity(ch.slot_id, cur_seq + sub);
+    if (need < 0) {
+      vx::fail("prefill_batched_slot_chunks: slot {} seq {} + {} exceeds page table capacity",
+               ch.slot_id, cur_seq, sub);
+    }
+    batch_pf_pages_needed += need;
+  }
+  if (batch_pf_pages_needed > impl_->kv_pool->available_allocatable_pages()) {
+    vx::fail("prefill_batched_slot_chunks: Paged KV pool exhausted (need {} pages, have {})",
+             batch_pf_pages_needed, impl_->kv_pool->available_allocatable_pages());
+  }
+
+  // Ensure Paged KV capacity across all participating slots + execute any CoW page splits:
+  std::vector<KvPageCopyOp> all_cow_ops;
+  for (int b = 0; b < B; ++b) {
+    const auto& ch = chunks[static_cast<size_t>(b)];
+    const int cur_seq = slot_prefix_lens[ch.slot_id];
+    const int sub = static_cast<int>(ch.tokens.size());
     std::vector<KvPageCopyOp> cow_ops;
     if (!impl_->kv_pool->ensure_capacity(ch.slot_id, cur_seq + sub, &cow_ops)) {
       vx::fail("prefill_batched_slot_chunks: Paged KV pool exhausted on slot {}", ch.slot_id);
@@ -4901,7 +4913,7 @@ void HybridDenseEngine::evaluate_batched_trees(std::span<const BatchedSlotTree> 
       impl_->last_slots_swa[static_cast<size_t>(g)] = s_slot;
     }
     impl_->last_batched_entries.push_back(
-        Impl::PendingSlotBatchEntry{sid, row_off, mb, st.tree.tokens});
+        PendingSlotBatchEntry{sid, row_off, mb, st.tree.tokens});
     row_off += mb;
   }
   impl_->last_tree_m = M_total;
@@ -5093,68 +5105,42 @@ bool HybridDenseEngine::commit_batched_trees(std::span<const BatchedSlotCommit> 
   swa_pairs.reserve(static_cast<size_t>(impl_->max_spec_rows));
   uint64_t total_accepted = 0;
 
-  // Phase 1 (Read-Only Atomic Pre-Flight): validate every slot and verify total physical KV pages fit
+  // Phase 1 (Shared Read-Only Atomic Pre-Flight): validate every slot and verify total physical KV pages fit
   // BEFORE mutating ANY slot's page table or `seq_len` (prevents partial-commit KV desync on pool exhaustion!).
-  int batch_pages_needed = 0;
-  for (const auto& cm : commits) {
-    if (cm.accepted_local_nodes.empty()) continue;
-    const Impl::PendingSlotBatchEntry* ent = nullptr;
-    for (const auto& e : impl_->last_batched_entries) {
-      if (e.slot_id == cm.slot_id) { ent = &e; break; }
-    }
-    if (!ent) vx::fail("commit_batched_trees: slot {} was not in last evaluate_batched_trees", cm.slot_id);
-    const int K = static_cast<int>(cm.accepted_local_nodes.size());
-    const int old_len = impl_->kv_pool->slot_seq_len(cm.slot_id);
-    if (old_len + K > impl_->cfg.max_context) {
-      vx::fail("commit_batched_trees: slot {} seq_len {} + {} exceeds max_context {}",
-               cm.slot_id, old_len, K, impl_->cfg.max_context);
-    }
-    for (int step = 0; step < K; ++step) {
-      const int loc = cm.accepted_local_nodes[static_cast<size_t>(step)];
-      if (loc < 0 || loc >= ent->node_count) {
-        vx::fail("commit_batched_trees: local node {} out of [0, {}) on slot {}", loc, ent->node_count, cm.slot_id);
-      }
-    }
-    const int need = impl_->kv_pool->pages_needed_for_capacity(cm.slot_id, old_len + K);
-    if (need < 0) return false;
-    batch_pages_needed += need;
-  }
-  if (batch_pages_needed > impl_->kv_pool->available_allocatable_pages()) {
+  BatchedCommitPlan plan;
+  if (!prepare_atomic_batched_commit(
+          *impl_->kv_pool, impl_->last_batched_entries, commits, impl_->cfg.max_context,
+          "commit_batched_trees", plan)) {
     return false;
   }
 
   // Phase 2 (Atomic Commit): guaranteed sufficient pages for all slots.
-  for (const auto& cm : commits) {
-    if (cm.accepted_local_nodes.empty()) continue;
-    const Impl::PendingSlotBatchEntry* ent = nullptr;
-    for (const auto& e : impl_->last_batched_entries) {
-      if (e.slot_id == cm.slot_id) { ent = &e; break; }
-    }
-    const int K = static_cast<int>(cm.accepted_local_nodes.size());
-    const int old_len = impl_->kv_pool->slot_seq_len(cm.slot_id);
+  for (const auto& item : plan.items) {
+    const int K = static_cast<int>(item.accepted_local_nodes.size());
+    const int old_len = item.old_len;
     std::vector<KvPageCopyOp> cow_ops;
-    if (!impl_->kv_pool->ensure_capacity(cm.slot_id, old_len + K, &cow_ops)) {
-      vx::fail("commit_batched_trees: unexpected KV pool exhaustion after atomic pre-flight on slot {}", cm.slot_id);
+    if (!impl_->kv_pool->ensure_capacity(item.slot_id, old_len + K, &cow_ops)) {
+      vx::fail("commit_batched_trees: unexpected KV pool exhaustion after atomic pre-flight on slot {}", item.slot_id);
     }
     all_cow_ops.insert(all_cow_ops.end(), cow_ops.begin(), cow_ops.end());
 
     std::vector<int32_t> acc_toks(static_cast<size_t>(K));
-    const int swa_base = cm.slot_id * impl_->uniform_swa_ring_cap;
+    const int swa_base = item.slot_id * impl_->uniform_swa_ring_cap;
     for (int step = 0; step < K; ++step) {
-      const int loc = cm.accepted_local_nodes[static_cast<size_t>(step)];
-      const int g = ent->row_offset + loc;
-      acc_toks[static_cast<size_t>(step)] = ent->tokens[static_cast<size_t>(loc)];
+      const int loc = item.accepted_local_nodes[static_cast<size_t>(step)];
+      const int g = item.entry->row_offset + loc;
+      acc_toks[static_cast<size_t>(step)] = item.entry->tokens[static_cast<size_t>(loc)];
       const int lp = old_len + step;
       glob_pairs.push_back(make_int2(impl_->last_slots_glob[static_cast<size_t>(g)],
-                                     impl_->kv_pool->translate_logical_pos(cm.slot_id, lp)));
+                                     impl_->kv_pool->translate_logical_pos(item.slot_id, lp)));
       if (impl_->n_swa_kv_layers > 0) {
         swa_pairs.push_back(make_int2(impl_->last_slots_swa[static_cast<size_t>(g)],
                                       swa_base + (lp % impl_->uniform_swa_ring_cap)));
       }
     }
-    impl_->kv_pool->commit_tokens(cm.slot_id, acc_toks);
-    impl_->slot_max_seq_since_reset[static_cast<size_t>(cm.slot_id)] =
-        std::max(impl_->slot_max_seq_since_reset[static_cast<size_t>(cm.slot_id)], old_len + K);
+    impl_->kv_pool->commit_tokens(item.slot_id, acc_toks);
+    impl_->slot_max_seq_since_reset[static_cast<size_t>(item.slot_id)] =
+        std::max(impl_->slot_max_seq_since_reset[static_cast<size_t>(item.slot_id)], old_len + K);
     total_accepted += static_cast<uint64_t>(K);
   }
 
@@ -5187,7 +5173,7 @@ std::vector<float> HybridDenseEngine::extract_embeddings(std::span<const int32_t
              tokens.size(), impl_->cfg.max_context);
   }
 
-  const size_t pf_chunk_cap = static_cast<size_t>(impl_->max_batch);
+  const size_t pf_chunk_cap = static_cast<size_t>(std::max(1, max_per_slot_prefill_chunk()));
   const size_t total = tokens.size();
   const int D = impl_->spec.n_embd;
   std::vector<double> accum(static_cast<size_t>(D), 0.0);

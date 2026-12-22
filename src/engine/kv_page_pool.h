@@ -24,6 +24,29 @@ struct KvPageCopyOp {
   int32_t num_tokens = kKvPageTokens;  // `1..64` tokens to copy from `src_page` -> `dst_page`
 };
 
+struct BatchedSlotCommit {
+  int slot_id = 0;
+  std::span<const int32_t> accepted_local_nodes;
+};
+
+struct PendingSlotBatchEntry {
+  int slot_id = 0;
+  int row_offset = 0;
+  int node_count = 0;
+  std::vector<int32_t> tokens;
+};
+
+struct BatchedCommitPlan {
+  struct Item {
+    int slot_id = 0;
+    const PendingSlotBatchEntry* entry = nullptr;
+    int old_len = 0;
+    std::span<const int32_t> accepted_local_nodes;
+  };
+  std::vector<Item> items;
+  int total_pages_needed = 0;
+};
+
 struct KvPrefixMatch {
   int matched_tokens = 0;          // Exact prefix length already materialized in physical KV pages
   bool in_place_slot_hit = false;  // True when `slot_id`'s own prior tokens (and SWA ring!) matched in-place
@@ -171,5 +194,16 @@ class KvPagePool {
   uint64_t stat_cow_copies_ = 0;
   uint64_t stat_evictions_ = 0;
 };
+
+// Shared read-only atomic pre-flight validation for single-GPU, TP2, and PP `commit_batched_trees()`.
+// Validates every slot entry, `max_context` bound, local node index, and checks total physical pages across the
+// ENTIRE batch against `pool.available_allocatable_pages()` BEFORE any slot state is mutated.
+// Returns `false` with zero side effects when the physical page pool cannot satisfy the full batch.
+bool prepare_atomic_batched_commit(const KvPagePool& pool,
+                                   std::span<const PendingSlotBatchEntry> last_entries,
+                                   std::span<const BatchedSlotCommit> commits,
+                                   int max_context,
+                                   const char* caller_tag,
+                                   BatchedCommitPlan& out_plan);
 
 }  // namespace axd::engine
