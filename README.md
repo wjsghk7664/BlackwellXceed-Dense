@@ -54,10 +54,10 @@ irm https://raw.githubusercontent.com/wjsghk7664/BlackwellXceed-Dense/main/scrip
 bxd pull hf:karwin7664/BX-Gemma-4-31B-Win16G-DFlash-VTQ
 bxd list
 
-# Launch interactive terminal chat or multi-protocol server directly from a folder or HF repo
+# Launch interactive terminal chat or multi-protocol server directly from the cached HF repo or any local folder
 # (automatically discovers sibling DFlash drafter + Vision mmproj and picks safe --ctx auto!)
 bxd chat hf:karwin7664/BX-Gemma-4-31B-Win16G-DFlash-VTQ
-bxd serve ./gemma4_win16g --port 8080
+bxd serve hf:karwin7664/BX-Gemma-4-31B-Win16G-DFlash-VTQ --port 8080
 ```
 
 #### Manual Binary Download (`v0.4.0`) or Build from Source

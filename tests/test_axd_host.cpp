@@ -4401,7 +4401,7 @@ void test_v040_usability_hub_protocols_and_webui() {
                    nd.find("\"eval_count\":15") != std::string::npos,
                "format_ollama_chat_chunk_ndjson emits valid NDJSON with eval_count");
 
-    // (d) Modern Zero-CDN WebUI sanity checks
+    // (d) Modern Zero-CDN WebUI sanity checks + P0-2 non-destructive edit & quota-safe persistence
     const auto& html = axd::server::webui_playground_html();
     AXD_EXPECT(html.find("e.isComposing") != std::string::npos &&
                    html.find("e.keyCode !== 229") != std::string::npos &&
@@ -4410,9 +4410,180 @@ void test_v040_usability_hub_protocols_and_webui() {
                    html.find("/v1/models/load") != std::string::npos &&
                    html.find("addEventListener(\"paste\"") != std::string::npos,
                "webui_playground_html includes Korean IME guard, AbortController, localStorage, Router switcher, and clipboard paste");
+    AXD_EXPECT(html.find("editingIdx") != std::string::npos &&
+                   html.find("showEditMode") != std::string::npos &&
+                   html.find("clearEditMode") != std::string::npos &&
+                   html.find("slice(0, 40)") == std::string::npos &&
+                   html.find("Browser storage is full") != std::string::npos,
+               "WebUI edit mode is non-destructive until submit and saveChats never silently truncates chat history");
+
+    // (e) P1-13: ResponsesSseFormatter function_call item IDs match format_openai_response_object(out)
+    {
+      axd::server::CanonicalChatOutcome tc_out;
+      tc_out.id = "resp_tc_match"; tc_out.model = "muse-30b"; tc_out.created_unix = 1700000010;
+      tc_out.reasoning = "planning"; tc_out.content = "calling tools"; tc_out.stop_reason = "tool_calls";
+      tc_out.tool_calls = {
+          {"call_a", "get_weather", R"({"city":"Seoul"})"},
+          {"call_b", "get_time", R"({"tz":"KST"})"},
+      };
+      axd::server::ResponsesSseFormatter tc_sse("resp_tc_match", "muse-30b", 1700000010);
+      const std::string tc_stream = tc_sse.emit_start() + tc_sse.emit_reasoning_delta("planning") +
+                                    tc_sse.emit_text_delta("calling tools") +
+                                    tc_sse.emit_tool_call(tc_out.tool_calls[0]) +
+                                    tc_sse.emit_tool_call(tc_out.tool_calls[1]) +
+                                    tc_sse.emit_completed(tc_out);
+      const std::string tc_obj = axd::server::format_openai_response_object(tc_out);
+      AXD_EXPECT(tc_stream.find("\"id\":\"fc_resp_tc_match_0\"") != std::string::npos &&
+                     tc_stream.find("\"id\":\"fc_resp_tc_match_1\"") != std::string::npos &&
+                     tc_obj.find("\"id\":\"fc_resp_tc_match_0\"") != std::string::npos &&
+                     tc_obj.find("\"id\":\"fc_resp_tc_match_1\"") != std::string::npos,
+                 "ResponsesSseFormatter function_call item IDs match format_openai_response_object identically");
+    }
+
+    // (f) P1-15: Ollama role:tool preserves tool_name / tool_call_id (and Gemma 4 renders response:<name>)
+    {
+      const auto o_tool_req = axd::server::JsonValue::parse(R"JSON({
+        "model": "gemma4",
+        "messages": [
+          {"role": "user", "content": "Weather in Seoul?"},
+          {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "call_w1", "function": {"name": "get_weather", "arguments": {"city": "Seoul"}}}
+          ]},
+          {"role": "tool", "tool_name": "get_weather", "tool_call_id": "call_w1", "content": "{\"temp\":22}"}
+        ]
+      })JSON");
+      axd::server::CanonicalChatInput ot_in;
+      std::string ot_err;
+      AXD_EXPECT(axd::server::parse_ollama_chat_request(o_tool_req, 4096, ot_in, ot_err) &&
+                     ot_in.messages.size() == 3 &&
+                     ot_in.messages[2].role == "tool" &&
+                     ot_in.messages[2].name == "get_weather" &&
+                     ot_in.messages[2].tool_call_id == "call_w1",
+                 "parse_ollama_chat_request preserves tool_name and tool_call_id on role:tool");
+      axd::server::ChatFormatOptions g4_opts;
+      g4_opts.template_style = axd::server::ChatTemplateStyle::Gemma4;
+      const std::string g4_prompt = axd::server::format_chat_messages(axd::model::Family::Gemma4, ot_in.messages, g4_opts);
+      AXD_EXPECT(g4_prompt.find("response:get_weather") != std::string::npos,
+                 "Ollama role:tool tool_name flows into Gemma 4 <|tool_response>response:get_weather");
+    }
   }
 
-  std::printf(" [PASS] v0.4.0 Usability Suite (Bundle Hub, SHA-256, TOML/JSON Config, Auto-Ctx, Anthropic/Responses/Ollama Adapters, KO/EN WebUI)\n");
+  // 7) Round 1 Regression Guards: P0-1 multi-model rm, P1-3 heterogeneous TP=2 split, P1-5 mixed-dir companion compat,
+  //    P1-9 strict :filter rejection, and P2 unified --ctx >= 128 lower bound
+  {
+    bool is_auto_128 = false;
+    AXD_EXPECT(axd::cli::parse_ctx_flag("128", "--ctx", is_auto_128) == 128 && !is_auto_128,
+               "parse_ctx_flag accepts --ctx 128 (unified lower bound)");
+    bool threw_64 = false;
+    try { (void)axd::cli::parse_ctx_flag("64", "--ctx", is_auto_128); } catch (const std::exception&) { threw_64 = true; }
+    AXD_EXPECT(threw_64, "parse_ctx_flag rejects --ctx 64 (< 128)");
+
+    // P1-3: Heterogeneous TP=2 (30 GiB / 1500 GB/s + 15 GiB / 500 GB/s) on Llama-3.3 70B NVFP4 @ 32K INT8 KV
+    {
+      const auto llama70 = axd::model::make_preset_spec(
+          "llama3-70b",
+          static_cast<uint32_t>(vx::GgmlType::NVFP4),
+          static_cast<uint32_t>(vx::GgmlType::NVFP4),
+          static_cast<uint32_t>(vx::GgmlType::NVFP4));
+      const auto dec = axd::plan::resolve_tp2_asymmetric_split(
+          llama70, 32768, vx::KvMode::Int8, 1,
+          30ull << 30, 1500.0, 15ull << 30, 500.0);
+      AXD_EXPECT(dec.fits_both_gpus && dec.ratio0 >= 0.15f && dec.ratio0 <= 0.85f &&
+                     dec.est_gpu0_bytes <= (30ull << 30) - (512ull << 20) &&
+                     dec.est_gpu1_bytes <= (15ull << 30) - (512ull << 20),
+                 "resolve_tp2_asymmetric_split clamps BW ratio into exact per-GPU VRAM-feasible range");
+    }
+
+    // P0-1, P1-5, P1-9 with realistic multi-family synthetic GGUFs
+    const fs::path reg_dir = fs::temp_directory_path() / ("bxd_r1_reg_" + std::to_string(vx::platform::now_ns()));
+    std::error_code ec;
+    fs::create_directories(reg_dir, ec);
+    auto write_meta_gguf = [](const fs::path& p, const std::string& arch, uint32_t n_layer, uint32_t n_embd,
+                              bool has_tokens, uint32_t text_hidden = 0, std::vector<int64_t> target_layers = {}) {
+      std::vector<std::pair<std::string, vx::gguf::Value>> kvs;
+      vx::gguf::Value v_arch; v_arch.type = vx::gguf::ValueType::STRING; v_arch.s = arch;
+      kvs.emplace_back("general.architecture", v_arch);
+      if (n_layer > 0) {
+        vx::gguf::Value v_bc; v_bc.type = vx::gguf::ValueType::U32; v_bc.i = static_cast<int64_t>(n_layer);
+        kvs.emplace_back(arch + ".block_count", v_bc);
+      }
+      if (n_embd > 0) {
+        vx::gguf::Value v_em; v_em.type = vx::gguf::ValueType::U32; v_em.i = static_cast<int64_t>(n_embd);
+        kvs.emplace_back(arch + ".embedding_length", v_em);
+      }
+      if (text_hidden > 0) {
+        vx::gguf::Value v_th; v_th.type = vx::gguf::ValueType::U32; v_th.i = static_cast<int64_t>(text_hidden);
+        kvs.emplace_back(arch + ".text_hidden_size", v_th);
+      }
+      if (!target_layers.empty()) {
+        vx::gguf::Value v_tl; v_tl.type = vx::gguf::ValueType::ARRAY; v_tl.elem = vx::gguf::ValueType::I32;
+        v_tl.ints = target_layers; v_tl.count = target_layers.size();
+        kvs.emplace_back("dflash.target_layer_ids", v_tl);
+      }
+      if (has_tokens) {
+        vx::gguf::Value v_tok; v_tok.type = vx::gguf::ValueType::ARRAY; v_tok.elem = vx::gguf::ValueType::STRING;
+        v_tok.strings = {"<pad>", "a", "b"}; v_tok.count = v_tok.strings.size();
+        kvs.emplace_back("tokenizer.ggml.tokens", v_tok);
+      }
+      std::vector<uint8_t> zeros(64, 0);
+      std::vector<vx::gguf::OutTensorSlice> ts = {
+          {"blk.0.w", {16}, static_cast<uint32_t>(vx::GgmlType::F32), 64, zeros.data(), {}}
+      };
+      (void)vx::gguf::write_gguf_file_or_shards(p, kvs, ts, 0);
+    };
+
+    // P1-5: Mixed directory never cross-wires Gemma 4 vs Muse vs Llama companions
+    const fs::path mix_dir = reg_dir / "mixed_out";
+    fs::create_directories(mix_dir, ec);
+    const fs::path g4_main = mix_dir / "gemma4-31b-win16g.gguf";
+    const fs::path mu_main = mix_dir / "muse-glimmer-30b-win12g.gguf";
+    const fs::path ll_main = mix_dir / "llama3-8b-q4.gguf";
+    const fs::path g4_vis  = mix_dir / "gemma4-vision-f16.gguf";
+    const fs::path mu_vis  = mix_dir / "muse-vision-nvfp4.gguf";
+    const fs::path g4_df   = mix_dir / "gemma4-dflash2-nvfp4.gguf";
+    write_meta_gguf(g4_main, "gemma4", 60, 5376, true);
+    write_meta_gguf(mu_main, "muse_glimmer", 48, 6656, true);
+    write_meta_gguf(ll_main, "llama", 32, 4096, true);
+    write_meta_gguf(g4_vis,  "gemma4_vision", 27, 0, false, 5376);
+    write_meta_gguf(mu_vis,  "muse_glimmer_vision", 24, 0, false, 6656);
+    write_meta_gguf(g4_df,   "dflash", 5, 5376, false, 0, {5, 15, 25, 35, 55});
+
+    const auto bg4 = axd::cli::discover_model_bundle(g4_main, 16ull << 30, "", true, true);
+    const auto bmu = axd::cli::discover_model_bundle(mu_main, 16ull << 30, "", true, true);
+    const auto bll = axd::cli::discover_model_bundle(ll_main, 16ull << 30, "", true, true);
+    AXD_EXPECT(bg4.drafter_path == g4_df && bg4.mmproj_path == g4_vis,
+               "Mixed dir attaches Gemma 4 DFlash + Gemma 4 Vision to Gemma 4");
+    AXD_EXPECT(bmu.drafter_path.empty() && bmu.mmproj_path == mu_vis,
+               "Mixed dir refuses Gemma 4 DFlash for Muse and picks Muse Vision (no cross-wiring)");
+    AXD_EXPECT(bll.drafter_path.empty() && bll.mmproj_path.empty(),
+               "Mixed dir refuses both Gemma 4 DFlash and Gemma/Muse Vision for Llama 3");
+
+    // P1-9: Explicit non-matching filter throws instead of silently picking an unrelated MainModel
+    bool threw_filter = false;
+    try { (void)axd::cli::discover_model_bundle(mix_dir, 0, "NONEXISTENT_Q9_FILTER", true, true); }
+    catch (const std::exception&) { threw_filter = true; }
+    AXD_EXPECT(threw_filter, "discover_model_bundle rejects explicit non-matching :filter instead of silent fallback");
+
+    // P0-1: remove_cached_bundle removes only target MainModel in multi-model repo dir, full dir on org/repo
+    const fs::path cache_root = reg_dir / "cache";
+    const fs::path repo_dir = cache_root / "myorg__multi-quant";
+    fs::create_directories(repo_dir, ec);
+    const fs::path q4_p = repo_dir / "demo-Q4_K_M.gguf";
+    const fs::path q8_p = repo_dir / "demo-Q8_0.gguf";
+    const fs::path sh_v = repo_dir / "gemma4-vision-f16.gguf";
+    write_meta_gguf(q4_p, "gemma4", 60, 5376, true);
+    write_meta_gguf(q8_p, "gemma4", 60, 5376, true);
+    write_meta_gguf(sh_v, "gemma4_vision", 27, 0, false, 5376);
+    AXD_EXPECT(axd::cli::remove_cached_bundle("demo-Q4_K_M", cache_root) &&
+                   !fs::exists(q4_p, ec) && fs::exists(q8_p, ec) && fs::exists(sh_v, ec),
+               "remove_cached_bundle(model_id) deletes ONLY target model in multi-model repo dir");
+    AXD_EXPECT(axd::cli::remove_cached_bundle("myorg/multi-quant", cache_root) && !fs::exists(repo_dir, ec),
+               "remove_cached_bundle(org/repo) deletes entire repo cache directory");
+
+    fs::remove_all(reg_dir, ec);
+  }
+
+  std::printf(" [PASS] v0.4.0 Usability Suite (Bundle Hub, SHA-256, TOML/JSON Config, Auto-Ctx, Anthropic/Responses/Ollama Adapters, KO/EN WebUI, R1 Regressions)\n");
 }
 
 #if defined(AXD_HAVE_CUDA)
@@ -5615,7 +5786,7 @@ void test_v040_live_gpu_batching_tp2_pp2_and_server() {
       scfg.port = port;
       scfg.model_id = "model-alpha";
       scfg.max_context = 256;
-      scfg.max_parallel_slots = 2;
+      scfg.max_parallel_slots = 0;  // P1-2: `--parallel auto` must inherit engine max_slots (2), NOT cap to 1!
       scfg.api_key = "bxd-secret-test-key";
       scfg.cors_origin = "https://local.bxd.test";
       scfg.router_mode = true;
@@ -5624,13 +5795,21 @@ void test_v040_live_gpu_batching_tp2_pp2_and_server() {
       axd::server::ModelCatalogInfo ma; ma.id = "model-alpha"; ma.family = "gemma4"; ma.context_length = 256;
       axd::server::ModelCatalogInfo mb; mb.id = "model-beta"; mb.family = "gemma4"; mb.context_length = 256;
       srv.set_model_catalog({ma, mb});
+      std::atomic<int> active_loads{0};
+      std::atomic<int> peak_concurrent_loads{0};
       srv.set_model_loader([&](const std::string& req_id) {
+        const int cur = ++active_loads;
+        int prev_peak = peak_concurrent_loads.load();
+        while (cur > prev_peak && !peak_concurrent_loads.compare_exchange_weak(prev_peak, cur)) {}
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
         axd::server::LoadedModelRuntime rt;
         rt.model_id = req_id;
         rt.family_name = "gemma4";
         rt.max_context = 256;
+        rt.default_spec_window = 24;  // P1-2: Verify per-runtime spec_window propagates to /health!
         rt.target = (req_id == "model-beta") ? &eng_b : &eng_a;
         rt.tokenizer = &tok;
+        --active_loads;
         return rt;
       });
       srv.set_loading_state(true, "model-alpha");
@@ -5698,25 +5877,48 @@ void test_v040_live_gpu_batching_tp2_pp2_and_server() {
                      r_load.find("Access-Control-Allow-Origin: https://local.bxd.test") != std::string::npos,
                  "Early /health returns 503 loading + custom --cors-origin before weights finish loading");
 
-      // Install model-alpha -> /health flips to 200 ok!
-      {
-        axd::server::LoadedModelRuntime rt;
-        rt.model_id = "model-alpha"; rt.family_name = "gemma4"; rt.max_context = 256;
-        rt.target = &eng_a; rt.tokenizer = &tok;
-        srv.install_runtime(std::move(rt));
-      }
-      const auto [c_ok, r_ok] = http_once("GET", "/health", "", "");
-      AXD_EXPECT(c_ok == 200 && body_of(r_ok).find("\"ok\"") != std::string::npos,
-                 "/health transitions cleanly from 503 loading to 200 ok");
+      // P1-4: Load initial runtime asynchronously while a concurrent Router request for model-beta arrives;
+      // both MUST serialize under swap_mu_ (peak_concurrent_loads == 1) without overlapping GPU loads!
+      bool init_ok = false;
+      std::string init_err;
+      std::thread init_th([&]() {
+        init_ok = srv.load_initial_runtime("model-alpha", [&]() {
+          const int cur = ++active_loads;
+          int prev_peak = peak_concurrent_loads.load();
+          while (cur > prev_peak && !peak_concurrent_loads.compare_exchange_weak(prev_peak, cur)) {}
+          std::this_thread::sleep_for(std::chrono::milliseconds(80));
+          axd::server::LoadedModelRuntime rt;
+          rt.model_id = "model-alpha"; rt.family_name = "gemma4"; rt.max_context = 256;
+          rt.default_spec_window = 24;
+          rt.target = &eng_a; rt.tokenizer = &tok;
+          --active_loads;
+          return rt;
+        }, init_err);
+      });
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      const auto [c_conc_load, r_conc_load] = http_once(
+          "POST", "/v1/models/load", "Authorization: Bearer bxd-secret-test-key\r\n",
+          R"({"model":"model-alpha"})");
+      init_th.join();
+      AXD_EXPECT(init_ok && init_err.empty() && c_conc_load == 200 && peak_concurrent_loads.load() == 1,
+                 "P1-4: Initial background load and concurrent Router Mode request serialize cleanly under swap_mu_");
 
-      // (b) Auth: missing key -> 401; x-api-key -> 200; Bearer -> 200!
+      // P1-2: Verify /health reflects engine max_slots=2 (not capped to 1 by --parallel auto) and spec_window=24!
+      const auto [c_ok, r_ok] = http_once("GET", "/health", "", "");
+      AXD_EXPECT(c_ok == 200 && body_of(r_ok).find("\"ok\"") != std::string::npos &&
+                     body_of(r_ok).find("\"max_slots\":2") != std::string::npos &&
+                     body_of(r_ok).find("\"spec_window\":24") != std::string::npos,
+                 "/health transitions cleanly 503->200 and preserves --parallel auto max_slots=2 + runtime spec_window=24");
+
+      // (b) Auth: missing key -> 401; x-api-key -> 200; Bearer -> 200; /props total_slots == 2!
       const auto [c_unauth, r_unauth] = http_once("GET", "/v1/models", "", "");
       const auto [c_xkey, r_xkey] = http_once("GET", "/v1/models", "x-api-key: bxd-secret-test-key\r\n", "");
       const auto [c_props, r_props] = http_once("GET", "/props", "Authorization: Bearer bxd-secret-test-key\r\n", "");
       AXD_EXPECT(c_unauth == 401 && c_xkey == 200 && c_props == 200 &&
                      body_of(r_xkey).find("\"context_length\"") != std::string::npos &&
-                     body_of(r_props).find("\"BlackwellXceed-Dense v0.4.0\"") != std::string::npos,
-                 "Auth accepts both Bearer & x-api-key, /v1/models reports rich metadata, and /props returns 200");
+                     body_of(r_props).find("\"BlackwellXceed-Dense v0.4.0\"") != std::string::npos &&
+                     body_of(r_props).find("\"total_slots\":2") != std::string::npos,
+                 "Auth accepts both Bearer & x-api-key, /v1/models reports rich metadata, and /props reports total_slots=2");
 
       const std::string auth_x = "x-api-key: bxd-secret-test-key\r\n";
       const std::string auth_b = "Authorization: Bearer bxd-secret-test-key\r\n";

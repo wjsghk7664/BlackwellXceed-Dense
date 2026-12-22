@@ -146,6 +146,7 @@ class ResponsesSseFormatter {
   int64_t created_unix_ = 0;
   int seq_ = 0;
   int next_output_idx_ = 0;
+  int next_tool_call_idx_ = 0;
   int reasoning_out_idx_ = -1;
   int message_out_idx_ = -1;
   std::string reasoning_item_id_;

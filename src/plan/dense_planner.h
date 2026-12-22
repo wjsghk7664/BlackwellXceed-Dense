@@ -133,6 +133,29 @@ int recommend_auto_context_length(const model::DenseModelSpec& model,
                                   const PlanOptions& base_opts,
                                   const std::function<uint64_t(int)>& drafter_vram_for_ctx = {},
                                   int preferred_cap = 65536);
+
+struct Tp2SplitDecision {
+  float ratio0 = 0.5f;              // Exact split ratio [0.10, 0.90] for GPU0 (GPU1 gets 1 - ratio0)
+  uint64_t est_gpu0_bytes = 0;      // Estimated GPU0 total VRAM (sharded weights + KV + workspace + extra)
+  uint64_t est_gpu1_bytes = 0;      // Estimated GPU1 total VRAM (sharded weights + KV + workspace + extra)
+  bool fits_both_gpus = true;
+};
+
+// Single source of truth for heterogeneous TP=2 asymmetric sharding shared by CLI planner and `tp2_engine.cu`.
+// Accounts for integer-GQA head rounding, quant-block FFN alignment, 8-aligned LM head, per-GPU KV cache bytes,
+// replicated norms/PLE, activation workspace, TP2 communication buffers, and per-GPU extra reserves (drafter/vision).
+Tp2SplitDecision resolve_tp2_asymmetric_split(const model::DenseModelSpec& model,
+                                              int max_context,
+                                              vx::KvMode kv_mode,
+                                              int parallel_slots,
+                                              uint64_t gpu0_free_bytes,
+                                              double gpu0_bw_gbs,
+                                              uint64_t gpu1_free_bytes,
+                                              double gpu1_bw_gbs,
+                                              const std::vector<float>& user_split = {},
+                                              uint64_t gpu0_extra_reserve = 0,
+                                              uint64_t gpu1_extra_reserve = 0);
+
 std::string format_split_plan(const model::DenseModelSpec& model, const SplitPlan& plan);
 
 }  // namespace axd::plan

@@ -399,9 +399,87 @@ struct ScannedGgufEntry {
   GgufRole role = GgufRole::Unknown;
   std::string arch;
   std::string quant_hint;
+  std::string norm_family;      // Canonical family token (e.g. "gemma4", "muse_glimmer", "qwen", "llama")
+  int n_embd = 0;               // LLM or DFlash hidden size
+  int n_layer = 0;              // LLM block count
+  int max_target_layer = -1;    // DFlash max(dflash.target_layer_ids)
+  int text_hidden_size = 0;     // Vision mmproj projected text hidden size
   uint64_t total_bytes = 0;
   int num_shards = 1;
 };
+
+std::string normalize_family_token(std::string_view arch, std::string_view name_or_stem) {
+  auto check = [](const std::string& s) -> std::string {
+    if (s.find("muse_glimmer") != std::string::npos || s.find("muse-glimmer") != std::string::npos ||
+        s.find("muse_") != std::string::npos || s.find("muse-") != std::string::npos || s == "muse") {
+      return "muse_glimmer";
+    }
+    if (s.find("gemma4") != std::string::npos || s.find("gemma-4") != std::string::npos ||
+        s.find("gemma_4") != std::string::npos) {
+      return "gemma4";
+    }
+    if (s.find("gemma3") != std::string::npos || s.find("gemma-3") != std::string::npos) return "gemma3";
+    if (s.find("gemma2") != std::string::npos || s.find("gemma-2") != std::string::npos) return "gemma2";
+    if (s.find("qwen3") != std::string::npos || s.find("qwen-3") != std::string::npos) return "qwen3";
+    if (s.find("qwen2") != std::string::npos || s.find("qwen-2") != std::string::npos) return "qwen2";
+    if (s.find("qwen") != std::string::npos) return "qwen";
+    if (s.find("llama") != std::string::npos) return "llama";
+    if (s.find("mistral") != std::string::npos || s.find("ministral") != std::string::npos ||
+        s.find("devstral") != std::string::npos || s.find("codestral") != std::string::npos) {
+      return "mistral";
+    }
+    if (s.find("phi") != std::string::npos) return "phi";
+    if (s.find("exaone") != std::string::npos) return "exaone";
+    return {};
+  };
+  const std::string al = to_lower_ascii(arch);
+  if (auto f = check(al); !f.empty()) return f;
+  const std::string nl = to_lower_ascii(name_or_stem);
+  return check(nl);
+}
+
+void populate_gguf_compat_metadata(ScannedGgufEntry& e) {
+  std::string gen_name;
+  try {
+    const auto sh = vx::gguf::read_shard(e.path, 0);
+    auto find_kv = [&](std::string_view k) -> const vx::gguf::Value* {
+      for (const auto& [kk, vv] : sh.kv) {
+        if (kk == k) return &vv;
+      }
+      return nullptr;
+    };
+    auto kv_int = [&](std::string_view k) -> int {
+      const auto* v = find_kv(k);
+      return (v && v->is_int()) ? static_cast<int>(v->as_int()) : 0;
+    };
+    if (const auto* nv = find_kv("general.name"); nv && nv->type == vx::gguf::ValueType::STRING) {
+      gen_name = nv->s;
+    }
+    if (e.role == GgufRole::MainModel && !e.arch.empty()) {
+      e.n_embd = kv_int(e.arch + ".embedding_length");
+      e.n_layer = kv_int(e.arch + ".block_count");
+    } else if (e.role == GgufRole::DFlashDrafter) {
+      e.n_embd = kv_int("dflash.embedding_length");
+      if (const auto* tids = find_kv("dflash.target_layer_ids"); tids && !tids->ints.empty()) {
+        int mx = -1;
+        for (int64_t tid : tids->ints) mx = std::max(mx, static_cast<int>(tid));
+        e.max_target_layer = mx;
+      }
+    } else if (e.role == GgufRole::VisionMmproj) {
+      const std::string al = to_lower_ascii(e.arch);
+      if (!e.arch.empty()) {
+        e.text_hidden_size = kv_int(e.arch + ".text_hidden_size");
+      }
+      if (e.text_hidden_size <= 0) e.text_hidden_size = kv_int("clip.vision.projection_dim");
+      if (e.text_hidden_size <= 0) {
+        if (al == "gemma4_vision") e.text_hidden_size = 5376;
+        else if (al == "muse_glimmer_vision") e.text_hidden_size = 6656;
+      }
+    }
+  } catch (const std::exception&) {
+  }
+  e.norm_family = normalize_family_token(e.arch, gen_name + " " + e.base_name);
+}
 
 std::vector<ScannedGgufEntry> scan_gguf_entries_in_dir(const fs::path& dir) {
   std::vector<ScannedGgufEntry> out;
@@ -448,6 +526,7 @@ std::vector<ScannedGgufEntry> scan_gguf_entries_in_dir(const fs::path& dir) {
     e.total_bytes = fs::file_size(p, ec);
     e.num_shards = 1;
     e.role = classify_gguf_role(p, &e.arch, &e.quant_hint);
+    populate_gguf_compat_metadata(e);
     out.push_back(std::move(e));
   }
   for (const auto& [stem, g] : split_groups) {
@@ -459,52 +538,111 @@ std::vector<ScannedGgufEntry> scan_gguf_entries_in_dir(const fs::path& dir) {
     e.total_bytes = g.total_bytes;
     e.num_shards = std::max(g.found_shards, g.expected_shards);
     e.role = classify_gguf_role(p, &e.arch, &e.quant_hint);
+    populate_gguf_compat_metadata(e);
     out.push_back(std::move(e));
   }
   return out;
 }
 
-const ScannedGgufEntry* pick_best_drafter(const std::vector<ScannedGgufEntry>& entries,
-                                          uint64_t main_bytes,
-                                          uint64_t avail_vram_bytes) {
-  std::vector<const ScannedGgufEntry*> cands;
+bool dir_has_mixed_main_models(const std::vector<ScannedGgufEntry>& entries) {
+  std::set<std::string> families;
+  std::set<int> embds;
   for (const auto& e : entries) {
-    if (e.role == GgufRole::DFlashDrafter) cands.push_back(&e);
+    if (e.role != GgufRole::MainModel) continue;
+    if (!e.norm_family.empty()) families.insert(e.norm_family);
+    if (e.n_embd > 0) embds.insert(e.n_embd);
+  }
+  return families.size() > 1 || embds.size() > 1;
+}
+
+bool is_companion_compatible(const ScannedGgufEntry& comp,
+                             const ScannedGgufEntry& main_e,
+                             bool mixed_dir,
+                             int* out_affinity_score = nullptr) {
+  int score = 0;
+  if (!comp.norm_family.empty() && !main_e.norm_family.empty()) {
+    if (comp.norm_family != main_e.norm_family) return false;
+    score += 50;
+  }
+  if (comp.role == GgufRole::VisionMmproj) {
+    // Only Gemma 4 and Muse-Glimmer vision encoders are supported in bxd; never cross-attach to Llama/Qwen/etc.
+    if (!main_e.norm_family.empty() && main_e.norm_family != "gemma4" && main_e.norm_family != "muse_glimmer") {
+      return false;
+    }
+    if (comp.text_hidden_size > 0 && main_e.n_embd > 0) {
+      if (comp.text_hidden_size != main_e.n_embd) return false;
+      score += 100;
+    }
+  } else if (comp.role == GgufRole::DFlashDrafter) {
+    if (comp.n_embd > 0 && main_e.n_embd > 0) {
+      if (comp.n_embd != main_e.n_embd) return false;
+      score += 100;
+    }
+    if (comp.max_target_layer >= 0 && main_e.n_layer > 0) {
+      if (comp.max_target_layer >= main_e.n_layer) return false;
+      score += 20;
+    }
+  }
+  // In a shared directory holding multiple distinct models (e.g. `./out` with both Gemma 4 and Muse),
+  // require at least one positive compatibility signal (family or hidden-dim match) instead of guessing!
+  if (mixed_dir && score == 0) return false;
+  if (out_affinity_score) *out_affinity_score = score;
+  return true;
+}
+
+const ScannedGgufEntry* pick_best_drafter(const std::vector<ScannedGgufEntry>& entries,
+                                          const ScannedGgufEntry& main_e,
+                                          uint64_t avail_vram_bytes) {
+  const bool mixed_dir = dir_has_mixed_main_models(entries);
+  std::vector<std::pair<const ScannedGgufEntry*, int>> cands;
+  for (const auto& e : entries) {
+    if (e.role != GgufRole::DFlashDrafter || e.path == main_e.path) continue;
+    int aff = 0;
+    if (is_companion_compatible(e, main_e, mixed_dir, &aff)) {
+      cands.emplace_back(&e, aff);
+    }
   }
   if (cands.empty()) return nullptr;
-  if (cands.size() == 1) return cands[0];
+  if (cands.size() == 1) return cands[0].first;
 
-  // If VRAM budget is known, pick the highest-quality drafter (preferring NVFP4) that fits with >= 1.5 GiB KV headroom;
-  // otherwise prefer compact VTQ on tight VRAM, or NVFP4 when ample VRAM.
   const uint64_t kv_floor = 1536ull << 20;
-  auto score_drafter = [&](const ScannedGgufEntry* e) -> int {
+  auto score_drafter = [&](const std::pair<const ScannedGgufEntry*, int>& p) -> int {
+    const ScannedGgufEntry* e = p.first;
     const std::string low = to_lower_ascii(e->base_name);
     const bool is_nvfp4 = (low.find("nvfp4") != std::string::npos);
-    const bool fits = (avail_vram_bytes == 0) || (main_bytes + e->total_bytes + kv_floor <= avail_vram_bytes);
-    if (fits) return is_nvfp4 ? 100 : 80;
-    return is_nvfp4 ? 10 : 30;  // Smaller VTQ preferred when tight
+    const bool fits = (avail_vram_bytes == 0) || (main_e.total_bytes + e->total_bytes + kv_floor <= avail_vram_bytes);
+    const int fit_score = fits ? (is_nvfp4 ? 100 : 80) : (is_nvfp4 ? 10 : 30);
+    return p.second * 4 + fit_score;
   };
-  std::sort(cands.begin(), cands.end(), [&](const ScannedGgufEntry* a, const ScannedGgufEntry* b) {
+  std::sort(cands.begin(), cands.end(), [&](const auto& a, const auto& b) {
     const int sa = score_drafter(a);
     const int sb = score_drafter(b);
     if (sa != sb) return sa > sb;
-    return a->total_bytes < b->total_bytes;
+    return a.first->total_bytes < b.first->total_bytes;
   });
-  return cands[0];
+  return cands[0].first;
 }
 
-const ScannedGgufEntry* pick_best_vision(const std::vector<ScannedGgufEntry>& entries) {
+const ScannedGgufEntry* pick_best_vision(const std::vector<ScannedGgufEntry>& entries,
+                                         const ScannedGgufEntry& main_e) {
+  const bool mixed_dir = dir_has_mixed_main_models(entries);
   const ScannedGgufEntry* best = nullptr;
+  int best_aff = -1;
   for (const auto& e : entries) {
-    if (e.role != GgufRole::VisionMmproj) continue;
-    if (!best) {
+    if (e.role != GgufRole::VisionMmproj || e.path == main_e.path) continue;
+    int aff = 0;
+    if (!is_companion_compatible(e, main_e, mixed_dir, &aff)) continue;
+    if (!best || aff > best_aff) {
       best = &e;
+      best_aff = aff;
       continue;
     }
-    const std::string lb = to_lower_ascii(best->base_name);
-    const std::string lc = to_lower_ascii(e.base_name);
-    if (lc.find("f16") != std::string::npos && lb.find("f16") == std::string::npos) {
-      best = &e;
+    if (aff == best_aff) {
+      const std::string lb = to_lower_ascii(best->base_name);
+      const std::string lc = to_lower_ascii(e.base_name);
+      if (lc.find("f16") != std::string::npos && lb.find("f16") == std::string::npos) {
+        best = &e;
+      }
     }
   }
   return best;
@@ -521,14 +659,20 @@ const ScannedGgufEntry* pick_best_main_model(const std::vector<ScannedGgufEntry>
 
   if (!preferred_filter.empty()) {
     const std::string fl = to_lower_ascii(preferred_filter);
+    std::vector<const ScannedGgufEntry*> matched;
     for (const auto* e : mains) {
-      if (to_lower_ascii(e->base_name).find(fl) != std::string::npos) return e;
+      const std::string fn_low = to_lower_ascii(vx::platform::path_to_utf8(e->path.filename()));
+      if (to_lower_ascii(e->base_name).find(fl) != std::string::npos || fn_low.find(fl) != std::string::npos) {
+        matched.push_back(e);
+      }
     }
+    if (matched.empty()) {
+      return nullptr;  // Never silently pick an unrelated MainModel when user gave an explicit :filter!
+    }
+    mains = std::move(matched);
   }
   if (mains.size() == 1) return mains[0];
 
-  // Pick the highest-precision (largest) main model that still fits cleanly in `avail_vram_bytes`
-  // with >= 2.0 GiB headroom for KV + drafter; if none fit completely, pick the smallest quant!
   if (avail_vram_bytes > 0) {
     const uint64_t headroom = 2048ull << 20;
     const ScannedGgufEntry* best_fit = nullptr;
@@ -542,7 +686,6 @@ const ScannedGgufEntry* pick_best_main_model(const std::vector<ScannedGgufEntry>
     return best_fit ? best_fit : smallest;
   }
 
-  // Without a VRAM hint, prefer `nvfp4` or `win16g` or largest main model.
   std::sort(mains.begin(), mains.end(), [](const ScannedGgufEntry* a, const ScannedGgufEntry* b) {
     return a->total_bytes > b->total_bytes;
   });
@@ -744,27 +887,33 @@ DiscoveredBundle discover_model_bundle(const std::filesystem::path& path_or_dir,
     b.main_bytes = fs::file_size(path_or_dir, ec);
     b.num_shards = si.is_split ? si.shard_total : 1;
     (void)classify_gguf_role(path_or_dir, &b.family, &b.quant_hint);
+    ScannedGgufEntry self_entry{};
+    self_entry.path = path_or_dir;
+    self_entry.base_name = b.id;
+    self_entry.role = GgufRole::MainModel;
+    self_entry.arch = b.family;
+    self_entry.quant_hint = b.quant_hint;
+    self_entry.total_bytes = b.main_bytes;
+    self_entry.num_shards = b.num_shards;
+    populate_gguf_compat_metadata(self_entry);
     for (const auto& s : siblings) {
       if (s.base_name == b.id && s.role == GgufRole::MainModel) {
         b.main_bytes = s.total_bytes;
         b.num_shards = s.num_shards;
+        self_entry = s;
         break;
       }
     }
     if (auto_drafter) {
-      if (const auto* df = pick_best_drafter(siblings, b.main_bytes, avail_vram_bytes)) {
-        if (df->path != b.main_path) {
-          b.drafter_path = df->path;
-          b.drafter_bytes = df->total_bytes;
-        }
+      if (const auto* df = pick_best_drafter(siblings, self_entry, avail_vram_bytes)) {
+        b.drafter_path = df->path;
+        b.drafter_bytes = df->total_bytes;
       }
     }
     if (auto_vision) {
-      if (const auto* vis = pick_best_vision(siblings)) {
-        if (vis->path != b.main_path) {
-          b.mmproj_path = vis->path;
-          b.mmproj_bytes = vis->total_bytes;
-        }
+      if (const auto* vis = pick_best_vision(siblings, self_entry)) {
+        b.mmproj_path = vis->path;
+        b.mmproj_bytes = vis->total_bytes;
       }
     }
     return b;
@@ -783,6 +932,17 @@ DiscoveredBundle discover_model_bundle(const std::filesystem::path& path_or_dir,
     }
     const auto* main_ent = pick_best_main_model(entries, avail_vram_bytes, preferred_filter);
     if (!main_ent) {
+      if (!preferred_filter.empty()) {
+        std::string avail;
+        for (const auto& e : entries) {
+          if (e.role != GgufRole::MainModel) continue;
+          if (!avail.empty()) avail += ", ";
+          avail += e.base_name;
+        }
+        vx::fail("No main GGUF model matching ':{}' in '{}' (available: {})",
+                 preferred_filter, vx::platform::path_to_utf8(path_or_dir),
+                 avail.empty() ? "none" : avail);
+      }
       vx::fail("No runnable main GGUF model found inside directory '{}'",
                vx::platform::path_to_utf8(path_or_dir));
     }
@@ -798,13 +958,13 @@ DiscoveredBundle discover_model_bundle(const std::filesystem::path& path_or_dir,
     // Search companions within the chosen main model's exact directory so sibling models don't cross-wire!
     const auto same_dir = scan_gguf_entries_in_dir(main_ent->path.parent_path());
     if (auto_drafter) {
-      if (const auto* df = pick_best_drafter(same_dir, b.main_bytes, avail_vram_bytes)) {
+      if (const auto* df = pick_best_drafter(same_dir, *main_ent, avail_vram_bytes)) {
         b.drafter_path = df->path;
         b.drafter_bytes = df->total_bytes;
       }
     }
     if (auto_vision) {
-      if (const auto* vis = pick_best_vision(same_dir)) {
+      if (const auto* vis = pick_best_vision(same_dir, *main_ent)) {
         b.mmproj_path = vis->path;
         b.mmproj_bytes = vis->total_bytes;
       }
@@ -825,7 +985,6 @@ std::vector<DiscoveredBundle> discover_all_models_in_dirs(const std::vector<std:
 
   auto collect_dir = [&](const fs::path& d) {
     const auto entries = scan_gguf_entries_in_dir(d);
-    const auto* vis = pick_best_vision(entries);
     for (const auto& e : entries) {
       if (e.role != GgufRole::MainModel) continue;
       const fs::path canon = fs::weakly_canonical(e.path, ec);
@@ -852,11 +1011,11 @@ std::vector<DiscoveredBundle> discover_all_models_in_dirs(const std::vector<std:
       }
       b.id = id;
 
-      if (const auto* df = pick_best_drafter(entries, b.main_bytes, avail_vram_bytes)) {
+      if (const auto* df = pick_best_drafter(entries, e, avail_vram_bytes)) {
         b.drafter_path = df->path;
         b.drafter_bytes = df->total_bytes;
       }
-      if (vis) {
+      if (const auto* vis = pick_best_vision(entries, e)) {
         b.mmproj_path = vis->path;
         b.mmproj_bytes = vis->total_bytes;
       }
@@ -973,45 +1132,54 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
     vx::fail("bxd pull: repository '{}' contains no top-level .gguf files", spec.repo_id());
   }
 
-  // Filter `.gguf` files when `:filter` is provided (always keeping companion dflash/vision files!).
+  // Filter `.gguf` files when `:filter` is provided (requiring at least one matching MainModel!).
   std::vector<RemoteFile> selected;
   if (!spec.filter.empty()) {
     const std::string fl = to_lower_ascii(spec.filter);
+    bool matched_main = false;
+    std::string avail_mains;
     for (const auto& rf : gguf_files) {
       const std::string low = to_lower_ascii(rf.local_name);
       const bool is_main_preset =
           (low.find("win16g-dflash") != std::string::npos || low.find("win12g-dflash") != std::string::npos ||
            low.find("win16g_dflash") != std::string::npos || low.find("win12g_dflash") != std::string::npos);
-      const bool is_comp = ((!is_main_preset && low.find("dflash") != std::string::npos) ||
+      const bool is_comp = ((!is_main_preset && (low.find("dflash") != std::string::npos ||
+                                                 low.find("drafter") != std::string::npos)) ||
                             low.find("mmproj") != std::string::npos ||
-                            low.find("vision") != std::string::npos);
-      if (low.find(fl) != std::string::npos || is_comp) {
+                            low.find("vision") != std::string::npos ||
+                            low.find("lora") != std::string::npos);
+      if (!is_comp) {
+        if (!avail_mains.empty()) avail_mains += ", ";
+        avail_mains += rf.local_name;
+      }
+      if (low.find(fl) != std::string::npos) {
+        selected.push_back(rf);
+        if (!is_comp) matched_main = true;
+      } else if (is_comp) {
         selected.push_back(rf);
       }
     }
-    if (selected.empty()) {
-      vx::fail("bxd pull: no GGUF files matching ':{}' in '{}'", spec.filter, spec.repo_id());
+    if (!matched_main) {
+      vx::fail("bxd pull: no main GGUF model matching ':{}' in '{}' (available: {})",
+               spec.filter, spec.repo_id(), avail_mains.empty() ? "none" : avail_mains);
     }
   } else {
     selected = gguf_files;
   }
 
-  auto download_one = [&](const RemoteFile& rf) {
-    const fs::path dst = repo_dir / vx::platform::utf8_path(rf.local_name);
-    if (fs::is_regular_file(dst, ec) && rf.size > 0 && fs::file_size(dst, ec) == rf.size) {
-      if (!opts.quiet) {
-        std::printf("[HUB] Cached: %s (%.2f MiB)\n", rf.local_name.c_str(), static_cast<double>(rf.size) / 1048576.0);
-      }
-      return;
-    }
-    const fs::path dl_tmp = repo_dir / vx::platform::utf8_path(rf.local_name + ".bxd_dl");
+  auto fetch_to_temp = [&](const RemoteFile& rf, const fs::path& dl_tmp, bool allow_resume) {
+    if (!allow_resume && fs::exists(dl_tmp, ec)) fs::remove(dl_tmp, ec);
     const std::string url = "https://huggingface.co/" + spec.repo_id() + "/resolve/main/" + rf.rpath;
     if (!opts.quiet) {
       std::printf("[HUB] Downloading %s (%.2f MiB)...\n", rf.local_name.c_str(), static_cast<double>(rf.size) / 1048576.0);
       std::fflush(stdout);
     }
-    std::vector<std::string> dargs = {"-fL", "--retry", "3", "--connect-timeout", "20", "-C", "-",
+    std::vector<std::string> dargs = {"-fL", "--retry", "3", "--connect-timeout", "20",
                                       "-A", "BlackwellXceed-Dense/0.4"};
+    if (allow_resume) {
+      dargs.push_back("-C");
+      dargs.push_back("-");
+    }
     dargs.push_back(opts.quiet ? "-sS" : "--progress-bar");
     if (!auth_cfg.empty()) {
       dargs.push_back("-K");
@@ -1025,18 +1193,25 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
     if (drc != 0) {
       vx::fail("bxd pull: download failed for '{}' (curl rc={})", url, drc);
     }
-    if (fs::exists(dst, ec)) fs::remove(dst, ec);
-    fs::rename(dl_tmp, dst, ec);
+  };
+
+  auto finalize_atomic = [&](const fs::path& tmp_p, const fs::path& dst_p) {
+    if (fs::exists(dst_p, ec)) fs::remove(dst_p, ec);
+    fs::rename(tmp_p, dst_p, ec);
     if (ec) {
       vx::fail("bxd pull: failed finalizing '{}' -> '{}': {}",
-               vx::platform::path_to_utf8(dl_tmp), vx::platform::path_to_utf8(dst), ec.message());
+               vx::platform::path_to_utf8(tmp_p), vx::platform::path_to_utf8(dst_p), ec.message());
     }
   };
 
+  // Always refresh SHA256SUMS.txt from the latest revision (never skip by file size!) so upstream updates validate cleanly.
   std::unordered_map<std::string, std::string> expected_sha;
   if (has_sha_file) {
-    download_one(sha_file);
-    std::ifstream sf(repo_dir / vx::platform::utf8_path(sha_file.local_name));
+    const fs::path sha_dst = repo_dir / vx::platform::utf8_path(sha_file.local_name);
+    const fs::path sha_tmp = repo_dir / vx::platform::utf8_path(sha_file.local_name + ".bxd_dl");
+    fetch_to_temp(sha_file, sha_tmp, /*allow_resume=*/false);
+    finalize_atomic(sha_tmp, sha_dst);
+    std::ifstream sf(sha_dst);
     std::string line;
     while (std::getline(sf, line)) {
       const std::string t = trim_ws(line);
@@ -1050,20 +1225,47 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
   }
 
   for (const auto& rf : selected) {
-    download_one(rf);
-    if (opts.verify_sha256) {
-      if (const auto it = expected_sha.find(rf.local_name); it != expected_sha.end()) {
+    const fs::path dst = repo_dir / vx::platform::utf8_path(rf.local_name);
+    const auto sha_it = expected_sha.find(rf.local_name);
+    const bool has_expected_sha = opts.verify_sha256 && (sha_it != expected_sha.end());
+
+    // Skip download only when local file matches BOTH size AND latest SHA-256 (when available).
+    if (fs::is_regular_file(dst, ec) && rf.size > 0 && fs::file_size(dst, ec) == rf.size) {
+      bool cache_ok = true;
+      if (has_expected_sha) {
         if (!opts.quiet) {
-          std::printf("[HUB] Verifying SHA-256: %s...\n", rf.local_name.c_str());
+          std::printf("[HUB] Verifying cached SHA-256: %s...\n", rf.local_name.c_str());
           std::fflush(stdout);
         }
-        const std::string got = sha256_file_hex(repo_dir / vx::platform::utf8_path(rf.local_name));
-        if (got != it->second) {
-          fs::remove(repo_dir / vx::platform::utf8_path(rf.local_name), ec);
-          vx::fail("bxd pull: SHA-256 mismatch on '{}' (expected {}, got {})", rf.local_name, it->second, got);
+        cache_ok = (sha256_file_hex(dst) == sha_it->second);
+      }
+      if (cache_ok) {
+        if (!opts.quiet) {
+          std::printf("[HUB] Cached: %s (%.2f MiB)\n", rf.local_name.c_str(), static_cast<double>(rf.size) / 1048576.0);
         }
+        continue;
       }
     }
+
+    // Download to temp file and verify SHA-256 BEFORE replacing any existing cached GGUF!
+    const fs::path dl_tmp = repo_dir / vx::platform::utf8_path(rf.local_name + ".bxd_dl");
+    if (fs::is_regular_file(dl_tmp, ec) && rf.size > 0 && fs::file_size(dl_tmp, ec) > rf.size) {
+      fs::remove(dl_tmp, ec);
+    }
+    fetch_to_temp(rf, dl_tmp, /*allow_resume=*/true);
+    if (has_expected_sha) {
+      if (!opts.quiet) {
+        std::printf("[HUB] Verifying SHA-256: %s...\n", rf.local_name.c_str());
+        std::fflush(stdout);
+      }
+      const std::string got = sha256_file_hex(dl_tmp);
+      if (got != sha_it->second) {
+        fs::remove(dl_tmp, ec);
+        vx::fail("bxd pull: SHA-256 mismatch on '{}' (expected {}, got {}); previous cached file preserved",
+                 rf.local_name, sha_it->second, got);
+      }
+    }
+    finalize_atomic(dl_tmp, dst);
   }
 
   return discover_model_bundle(repo_dir, 0, spec.filter);
@@ -1100,17 +1302,39 @@ bool remove_cached_bundle(std::string_view query, const std::filesystem::path& c
     }
   }
 
-  // Fallback: match by discovered bundle ID (removes its containing repo subdir if under `root`):
+  // Fallback: match by discovered bundle ID.
+  // Distinguish multi-model repos from single-model repos: ONLY remove the specific model's GGUF
+  // (and its split shards) when sibling MainModels share the repo directory!
   const auto bundles = discover_all_models_in_dirs({root}, 0);
   for (const auto& b : bundles) {
     if (to_lower_ascii(b.id) == q_low) {
       const fs::path sd = vx::platform::utf8_path(b.source_dir);
-      if (sd != root && sd.parent_path() == root) {
+      const auto dir_entries = scan_gguf_entries_in_dir(sd);
+      int main_count = 0;
+      for (const auto& de : dir_entries) {
+        if (de.role == GgufRole::MainModel) ++main_count;
+      }
+      if (main_count <= 1 && sd != root && sd.parent_path() == root) {
         fs::remove_all(sd, ec);
         return !ec;
       }
-      fs::remove(b.main_path, ec);
-      return !ec;
+      const std::string main_fn = vx::platform::path_to_utf8(b.main_path.filename());
+      const SplitNameInfo target_si = parse_split_gguf_name(main_fn);
+      bool removed_any = false;
+      if (target_si.is_split) {
+        for (const auto& ent : fs::directory_iterator(sd, ec)) {
+          if (!ent.is_regular_file(ec)) continue;
+          const SplitNameInfo si = parse_split_gguf_name(vx::platform::path_to_utf8(ent.path().filename()));
+          if (si.is_split && si.base_stem == target_si.base_stem) {
+            std::error_code rec;
+            if (fs::remove(ent.path(), rec) && !rec) removed_any = true;
+          }
+        }
+      } else {
+        std::error_code rec;
+        removed_any = fs::remove(b.main_path, rec) && !rec;
+      }
+      return removed_any;
     }
   }
   return false;
@@ -1275,7 +1499,7 @@ int parse_ctx_flag(std::string_view raw, std::string_view flag_name, bool& out_a
     return 32768;
   }
   out_auto = false;
-  return parse_int_flag(raw, flag_name, 256, 4194304);
+  return parse_int_flag(raw, flag_name, 128, 4194304);
 }
 
 std::vector<float> parse_tensor_split_flag(std::string_view raw, bool& out_auto) {

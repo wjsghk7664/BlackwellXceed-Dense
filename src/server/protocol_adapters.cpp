@@ -19,11 +19,9 @@ std::string iso8601_utc_now() {
 #else
   gmtime_r(&now, &utc);
 #endif
-  char buf[32];
-  std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ",
-                utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday,
-                utc.tm_hour, utc.tm_min, utc.tm_sec);
-  return std::string(buf);
+  char buf[64];
+  const size_t n = std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &utc);
+  return (n > 0) ? std::string(buf, n) : std::string("1970-01-01T00:00:00Z");
 }
 
 std::string sse_event(std::string_view event_name, std::string_view json_data) {
@@ -1040,7 +1038,8 @@ std::string ResponsesSseFormatter::emit_tool_call(const ToolCall& tc) {
   out += close_reasoning_if_open();
   out += close_text_if_open();
   const int idx = next_output_idx_++;
-  const std::string item_id = "fc_" + resp_id_ + "_" + std::to_string(idx);
+  const int tc_seq = next_tool_call_idx_++;
+  const std::string item_id = "fc_" + resp_id_ + "_" + std::to_string(tc_seq);
   {
     vx::JsonWriter jw;
     jw.begin_object();
@@ -1186,6 +1185,27 @@ bool parse_ollama_chat_request(const JsonValue& body,
     cm.role = m.find("role") ? m.find("role")->as_string("user") : "user";
     cm.content = m.find("content") ? m.find("content")->as_string() : "";
     if (const auto* th = m.find("thinking"); th && th->is_string()) cm.reasoning_content = th->str;
+    if (const auto* tn = m.find("tool_name"); tn && tn->is_string() && !tn->str.empty()) {
+      cm.name = tn->str;
+    } else if (const auto* nm = m.find("name"); nm && nm->is_string() && !nm->str.empty()) {
+      cm.name = nm->str;
+    }
+    if (const auto* tcid = m.find("tool_call_id"); tcid && tcid->is_string() && !tcid->str.empty()) {
+      cm.tool_call_id = tcid->str;
+    } else if (const auto* cid = m.find("call_id"); cid && cid->is_string() && !cid->str.empty()) {
+      cm.tool_call_id = cid->str;
+    }
+    if (cm.role == "tool" && cm.name.empty() && !cm.tool_call_id.empty()) {
+      for (auto it = out.messages.rbegin(); it != out.messages.rend() && cm.name.empty(); ++it) {
+        if (it->role != "assistant") continue;
+        for (const auto& tc : it->tool_calls) {
+          if (tc.id == cm.tool_call_id && !tc.name.empty()) {
+            cm.name = tc.name;
+            break;
+          }
+        }
+      }
+    }
     if (const auto* imgs = m.find("images"); imgs && imgs->is_array()) {
       for (const auto& im : imgs->arr) {
         if (!im.is_string() || im.str.empty()) continue;

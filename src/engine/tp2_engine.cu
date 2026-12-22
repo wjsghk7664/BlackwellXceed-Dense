@@ -773,18 +773,16 @@ struct HybridDenseEngine::Tp2Impl::State {
   static float resolve_tp2_split_ratio(int d0,
                                        int d1,
                                        bool same_dev,
-                                       const std::vector<float>& user_split,
-                                       uint64_t total_model_bytes) {
+                                       const model::DenseModelSpec& model_spec,
+                                       int max_ctx,
+                                       vx::KvMode kvm,
+                                       int slots,
+                                       uint64_t gpu0_extra_reserve,
+                                       const std::vector<float>& user_split) {
     if (!user_split.empty()) {
-      if (user_split.size() != 2) {
-        vx::fail("TP2: --tensor-split expects exactly 2 weights for 2 GPUs (got {})", user_split.size());
-      }
-      const double w0 = static_cast<double>(user_split[0]);
-      const double w1 = static_cast<double>(user_split[1]);
-      if (w0 <= 0.0 || w1 <= 0.0 || !std::isfinite(w0) || !std::isfinite(w1)) {
-        vx::fail("TP2: --tensor-split weights must be positive finite numbers");
-      }
-      return static_cast<float>(std::clamp(w0 / (w0 + w1), 0.10, 0.90));
+      return plan::resolve_tp2_asymmetric_split(
+                 model_spec, max_ctx, kvm, slots, 0, 0.0, 0, 0.0, user_split, gpu0_extra_reserve, 0)
+          .ratio0;
     }
     if (same_dev) return 0.5f;
 
@@ -802,30 +800,13 @@ struct HybridDenseEngine::Tp2Impl::State {
     }
     (void)cudaGetLastError();
 
-    const double bw0 = (clk0 > 0 && bus0 > 0) ? (static_cast<double>(clk0) * static_cast<double>(bus0)) : 0.0;
-    const double bw1 = (clk1 > 0 && bus1 > 0) ? (static_cast<double>(clk1) * static_cast<double>(bus1)) : 0.0;
-    const double r_vram = (free0 + free1 > 0)
-                              ? (static_cast<double>(free0) / static_cast<double>(free0 + free1))
-                              : 0.5;
-    const double r_bw = (bw0 > 0.0 && bw1 > 0.0) ? (bw0 / (bw0 + bw1)) : r_vram;
-    if (std::abs(r_bw - 0.5) <= 0.05 && std::abs(r_vram - 0.5) <= 0.05) {
-      return 0.5f;
-    }
-    double r = r_bw;
-    if (total_model_bytes > 0 && free0 > 0 && free1 > 0) {
-      const double margin = static_cast<double>(512ull << 20);
-      const double usable0 = std::max(static_cast<double>(256ull << 20), static_cast<double>(free0) - margin);
-      const double usable1 = std::max(static_cast<double>(256ull << 20), static_cast<double>(free1) - margin);
-      const double denom = static_cast<double>(total_model_bytes);
-      const double max_r0 = std::min(0.85, usable0 / denom);
-      const double min_r0 = std::max(0.15, 1.0 - (usable1 / denom));
-      if (min_r0 <= max_r0) {
-        r = std::clamp(r, min_r0, max_r0);
-      } else {
-        r = std::clamp(r_vram, 0.15, 0.85);
-      }
-    }
-    return static_cast<float>(std::clamp(r, 0.15, 0.85));
+    // Approximate memory bandwidth in GB/s from CUDA attributes (same units on both GPUs; ratio is exact).
+    const double bw0 = (clk0 > 0 && bus0 > 0) ? (2.0 * static_cast<double>(clk0) * (static_cast<double>(bus0) / 8.0) / 1e6) : 0.0;
+    const double bw1 = (clk1 > 0 && bus1 > 0) ? (2.0 * static_cast<double>(clk1) * (static_cast<double>(bus1) / 8.0) / 1e6) : 0.0;
+    return plan::resolve_tp2_asymmetric_split(
+               model_spec, max_ctx, kvm, slots, static_cast<uint64_t>(free0), bw0,
+               static_cast<uint64_t>(free1), bw1, user_split, gpu0_extra_reserve, 0)
+        .ratio0;
   }
 
   void init(const ref::RawDenseWeights& rw) {
@@ -872,19 +853,19 @@ struct HybridDenseEngine::Tp2Impl::State {
       if (vx::is_nvfp4_kv(kv_mode) && (hd % 32) != 0) kv_mode = vx::KvMode::Int8;
       if (kv_mode == vx::KvMode::NvFp4Fwht && (hd % 128) != 0) kv_mode = vx::KvMode::NvFp4;
     }
-    const uint64_t est_model_bytes =
-        spec.bytes_attn_total + spec.bytes_ffn_total + spec.bytes_head + spec.bytes_norms + spec.bytes_ple_vram;
-    split_r0 = resolve_tp2_split_ratio(dev0, dev1, same_device, cfg.tensor_split, est_model_bytes);
-    if (std::abs(split_r0 - 0.5f) > 0.005f || !cfg.tensor_split.empty()) {
-      std::printf("[TP2] Asymmetric heterogeneous split: GPU%d=%.1f%% / GPU%d=%.1f%% (%s)\n",
-                  dev0, static_cast<double>(split_r0) * 100.0,
-                  dev1, static_cast<double>(1.0f - split_r0) * 100.0,
-                  cfg.tensor_split.empty() ? "auto BW+VRAM" : "explicit --tensor-split");
-    }
     kv_int8 = (kv_mode == vx::KvMode::Int8);
     num_slots = std::clamp(cfg.max_slots, 1, kMaxBatchedSlots);
     use_paged_kv = cfg.enable_paged_kv || (num_slots > 1);
     stats.max_batch = max_batch;
+
+    split_r0 = resolve_tp2_split_ratio(dev0, dev1, same_device, spec, cfg.max_context, kv_mode, num_slots,
+                                       cfg.reserved_vram_after_engine, cfg.tensor_split);
+    if (std::abs(split_r0 - 0.5f) > 0.005f || !cfg.tensor_split.empty()) {
+      std::printf("[TP2] Asymmetric heterogeneous split: GPU%d=%.1f%% / GPU%d=%.1f%% (%s)\n",
+                  dev0, static_cast<double>(split_r0) * 100.0,
+                  dev1, static_cast<double>(1.0f - split_r0) * 100.0,
+                  cfg.tensor_split.empty() ? "auto BW+VRAM" : "explicit/planned --tensor-split");
+    }
 
     // Host token embedding + optional PLE table + lazy full head copy
     embd_type = rw.token_embd.type;

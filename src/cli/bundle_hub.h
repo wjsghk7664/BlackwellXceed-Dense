@@ -102,7 +102,7 @@ int parse_int_flag(std::string_view raw, std::string_view flag_name, int min_v, 
 float parse_float_flag(std::string_view raw, std::string_view flag_name, float min_v, float max_v);
 uint64_t parse_u64_flag(std::string_view raw, std::string_view flag_name, uint64_t min_v, uint64_t max_v);
 
-// Parses `--ctx` value: `"auto"` sets `out_auto = true`, otherwise validates `[256, 4194304]`.
+// Parses `--ctx` value: `"auto"` sets `out_auto = true`, otherwise validates `[128, 4194304]`.
 int parse_ctx_flag(std::string_view raw, std::string_view flag_name, bool& out_auto);
 
 // Parses `--tensor-split` value: `"auto"` returns empty vector (auto VRAM/BW proportional),

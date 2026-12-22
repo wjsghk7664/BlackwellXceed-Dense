@@ -54,10 +54,10 @@ irm https://raw.githubusercontent.com/wjsghk7664/BlackwellXceed-Dense/main/scrip
 bxd pull hf:karwin7664/BX-Gemma-4-31B-Win16G-DFlash-VTQ
 bxd list
 
-# 폴더 또는 HF 저장소만으로 대화형 터미널/멀티 프로토콜 서버 즉시 실행
+# 캐시된 HF 저장소 또는 로컬 폴더만으로 대화형 터미널/멀티 프로토콜 서버 즉시 실행
 # (형제 DFlash 드래프터 + Vision mmproj 자동 탐지 및 VRAM 맞춤 --ctx auto 자동 선택!)
 bxd chat hf:karwin7664/BX-Gemma-4-31B-Win16G-DFlash-VTQ
-bxd serve ./gemma4_win16g --port 8080
+bxd serve hf:karwin7664/BX-Gemma-4-31B-Win16G-DFlash-VTQ --port 8080
 ```
 
 #### 수동 바이너리 다운로드 (`v0.4.0`) 또는 소스 빌드

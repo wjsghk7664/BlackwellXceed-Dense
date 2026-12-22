@@ -217,6 +217,7 @@ try { chats = JSON.parse(localStorage.getItem("bxd_chats") || "[]"); } catch { c
 if (!Array.isArray(chats) || !chats.length) chats = [{ id: "c_" + Date.now(), title: "", messages: [] }];
 let activeChatId = chats[0].id;
 let pendingImages = [];
+let editingIdx = -1;
 let abortCtrl = null;
 let serverInfo = { model: "default", vision: false, max_context: 4096 };
 
@@ -225,7 +226,46 @@ const chatEl = $("chat"), promptEl = $("promptBox"), sendBtn = $("sendBtn");
 
 function t(k){ return (I18N[lang] || I18N.en)[k] || k; }
 function activeChat(){ return chats.find(c => c.id === activeChatId) || chats[0]; }
-function saveChats(){ try { localStorage.setItem("bxd_chats", JSON.stringify(chats.slice(0, 40))); } catch {} }
+function saveChats(){
+  try {
+    localStorage.setItem("bxd_chats", JSON.stringify(chats));
+  } catch (e) {
+    const b = $("loadBanner");
+    if (b) {
+      b.textContent = lang === "ko"
+        ? "브라우저 저장 공간이 가득 찼습니다 — 오래된 대화를 내보내거나 삭제해 주세요."
+        : "Browser storage is full — export or delete old chats to continue saving.";
+      b.classList.add("show");
+    }
+  }
+}
+function clearEditMode(){
+  editingIdx = -1;
+  const eb = $("editBanner");
+  if (eb) eb.remove();
+}
+function showEditMode(idx){
+  editingIdx = idx;
+  let eb = $("editBanner");
+  if (!eb) {
+    eb = document.createElement("div");
+    eb.id = "editBanner";
+    eb.style.cssText = "display:flex;align-items:center;justify-content:space-between;padding:4px 10px;margin-bottom:6px;border-radius:8px;background:rgba(59,130,246,.14);font-size:12px;";
+    promptEl.parentNode.insertBefore(eb, promptEl);
+  }
+  const label = lang === "ko" ? `메시지 #${idx + 1} 편집 중 (전송 시 반영)` : `Editing message #${idx + 1} (applied on send)`;
+  eb.innerHTML = `<span>${label}</span>`;
+  const cb = document.createElement("button");
+  cb.className = "msg-act";
+  cb.textContent = lang === "ko" ? "취소" : "Cancel";
+  cb.onclick = () => {
+    clearEditMode();
+    promptEl.value = "";
+    pendingImages = [];
+    renderImageStrip();
+  };
+  eb.appendChild(cb);
+}
 
 function applyI18n(){
   $("newChatBtn").textContent = t("newChat");
@@ -359,6 +399,7 @@ function wireCopyButtons(container, blocks){
       saveChats(); renderSidebar(); renderChat();
     };
     item.onclick = () => {
+      clearEditMode();
       activeChatId = c.id;
       $("sidebar").classList.remove("open");
       renderSidebar(); renderChat();
@@ -396,8 +437,8 @@ function buildMsgNode(msg, idx){
       promptEl.value = msg.text || "";
       pendingImages = (msg.images || []).slice();
       renderImageStrip();
-      activeChat().messages = activeChat().messages.slice(0, idx);
-      saveChats(); renderChat(); promptEl.focus();
+      showEditMode(idx);
+      promptEl.focus();
     };
     acts.appendChild(edBtn);
   } else if (idx === activeChat().messages.length - 1){
@@ -715,6 +756,10 @@ function sendOrStop(){
   const text = promptEl.value.trim();
   if (!text && !pendingImages.length) return;
   const c = activeChat();
+  if (editingIdx >= 0 && editingIdx < c.messages.length){
+    c.messages = c.messages.slice(0, editingIdx);
+    clearEditMode();
+  }
   if (!c.title) c.title = (text || "Image chat").slice(0, 34);
   c.messages.push({ role: "user", text, images: pendingImages.slice() });
   promptEl.value = "";
@@ -752,6 +797,7 @@ $("attachBtn").onclick = () => $("imgFile").click();
 $("imgFile").onchange = e => { addImageFiles(e.target.files || []); e.target.value = ""; };
 $("maxTok").onchange = () => { $("maxTok").dataset.touched = "1"; };
 $("newChatBtn").onclick = () => {
+  clearEditMode();
   const nc = { id: "c_" + Date.now(), title: "", messages: [] };
   chats.unshift(nc); activeChatId = nc.id;
   saveChats(); renderSidebar(); renderChat();
