@@ -93,10 +93,12 @@ bool remove_cached_bundle(std::string_view query, const std::filesystem::path& c
 // Computes lowercase hex SHA-256 of a file (pure C++20 FIPS 180-4, zero external dependencies).
 std::string sha256_file_hex(const std::filesystem::path& path);
 
-// Transactionally commits staged temp files `{tmp_path, dst_path}` into place with backup + rollback:
-// never deletes live targets before replacement, and restores all prior targets if any step fails.
+// Transactionally commits staged temp files `{tmp_path, dst_path}` into place (and optionally
+// invalidates/removes obsolete sidecar paths in `removals`) with backup + rollback:
+// never deletes live targets before replacement, and restores all prior targets & sidecars if any step fails.
 void commit_staged_files_atomic(
-    const std::vector<std::pair<std::filesystem::path, std::filesystem::path>>& swaps);
+    const std::vector<std::pair<std::filesystem::path, std::filesystem::path>>& swaps,
+    const std::vector<std::filesystem::path>& removals = {});
 
 // Expands any selected split GGUF shard filename (`*-NNNNN-of-MMMMM.gguf`) to the full `1..MMMMM`
 // shard group from `all_repo_files`, validating shard completeness (`1..MMMMM` all present).
@@ -110,6 +112,12 @@ std::string resolve_verified_expected_sha(std::string_view sha256sums_hex,
                                           std::string_view lfs_oid_hex,
                                           bool verify_enabled,
                                           std::string_view filename);
+
+// Validates that a file to be downloaded/installed has EITHER a 64-hex cryptographic SHA-256
+// checksum OR an immutable provenance token (`rev|oid|size`), throwing if both are absent.
+void require_verifiable_pull_identity(std::string_view expected_sha_hex,
+                                      std::string_view provenance_token,
+                                      std::string_view filename);
 
 // Loads flat/sectioned `.json` or `.toml` config file into normalized lowercase snake_case keys
 // (e.g., `ctx`, `parallel`, `kv_mode`, `host`, `port`, `api_key`, `model`, `drafter`, `mmproj`, ...).

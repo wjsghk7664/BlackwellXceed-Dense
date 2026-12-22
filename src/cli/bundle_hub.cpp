@@ -491,7 +491,6 @@ std::vector<ScannedGgufEntry> scan_gguf_entries_from_paths(const std::vector<fs:
 
   struct SplitGroup {
     fs::path shard1_path;
-    int expected_shards = 0;
     uint64_t total_bytes = 0;
     std::set<int> seen_shards;
     bool inconsistent = false;
@@ -509,7 +508,6 @@ std::vector<ScannedGgufEntry> scan_gguf_entries_from_paths(const std::vector<fs:
     const uint64_t fsz = fs::file_size(p, ec);
     if (si.is_split) {
       auto& g = split_groups[{si.base_stem, si.shard_total}];
-      g.expected_shards = si.shard_total;
       if (si.shard_no < 1 || si.shard_no > si.shard_total) {
         g.inconsistent = true;
       } else {
@@ -747,6 +745,35 @@ size_t levenshtein_distance(std::string_view a, std::string_view b) {
     std::swap(prev, cur);
   }
   return prev[m];
+}
+
+fs::path normalize_dir_path(const fs::path& p) {
+  fs::path n = p.lexically_normal();
+  // Strip trailing empty filename component caused by trailing `/` or `\` while preserving filesystem roots (`/` or `C:\`).
+  while (!n.has_filename() && n.has_parent_path() && n.parent_path() != n) {
+    n = n.parent_path();
+  }
+  return n;
+}
+
+bool is_same_dir_path(const fs::path& a, const fs::path& b) {
+  std::error_code ec;
+  if (fs::equivalent(a, b, ec) && !ec) return true;
+  return normalize_dir_path(a) == normalize_dir_path(b);
+}
+
+bool is_direct_child_dir(const fs::path& child, const fs::path& root) {
+  std::error_code ec;
+  fs::path nc = normalize_dir_path(child);
+  fs::path nr = normalize_dir_path(root);
+  if (nc.empty() || nr.empty()) return false;
+  if (is_same_dir_path(nc, nr)) return false;
+  const fs::path abs_c = fs::absolute(nc, ec);
+  if (!ec && !abs_c.empty()) nc = normalize_dir_path(abs_c);
+  ec.clear();
+  const fs::path abs_r = fs::absolute(nr, ec);
+  if (!ec && !abs_r.empty()) nr = normalize_dir_path(abs_r);
+  return nc.has_parent_path() && is_same_dir_path(nc.parent_path(), nr);
 }
 
 }  // namespace
@@ -1026,7 +1053,8 @@ std::vector<DiscoveredBundle> discover_all_models_in_dirs(const std::vector<std:
   std::set<std::string> used_ids;
   std::error_code ec;
 
-  auto collect_dir = [&](const fs::path& d) {
+  auto collect_dir = [&](const fs::path& raw_d) {
+    const fs::path d = normalize_dir_path(raw_d);
     const auto entries = scan_gguf_entries_in_dir(d);
     for (const auto& e : entries) {
       if (e.role != GgufRole::MainModel) continue;
@@ -1045,9 +1073,18 @@ std::vector<DiscoveredBundle> discover_all_models_in_dirs(const std::vector<std:
 
       std::string id = e.base_name;
       if (!used_ids.insert(id).second) {
-        const std::string parent_name = vx::platform::path_to_utf8(d.filename());
-        id = parent_name + "/" + e.base_name;
+        std::string parent_name = vx::platform::path_to_utf8(d.filename());
+        if (parent_name == "." || parent_name == "..") {
+          std::error_code aec;
+          const fs::path ad = normalize_dir_path(fs::absolute(d, aec));
+          if (!aec && !ad.empty()) parent_name = vx::platform::path_to_utf8(ad.filename());
+        }
         int suffix = 2;
+        if (!parent_name.empty() && parent_name != "." && parent_name != "..") {
+          id = parent_name + "/" + e.base_name;
+        } else {
+          id = e.base_name + "-" + std::to_string(suffix++);
+        }
         while (!used_ids.insert(id).second) {
           id = e.base_name + "-" + std::to_string(suffix++);
         }
@@ -1066,12 +1103,13 @@ std::vector<DiscoveredBundle> discover_all_models_in_dirs(const std::vector<std:
     }
   };
 
-  for (const auto& root : dirs) {
+  for (const auto& root_raw : dirs) {
+    const fs::path root = normalize_dir_path(root_raw);
     if (!fs::is_directory(root, ec)) continue;
     collect_dir(root);
     std::vector<fs::path> subdirs;
     for (const auto& ent : fs::directory_iterator(root, ec)) {
-      if (ent.is_directory(ec)) subdirs.push_back(ent.path());
+      if (ent.is_directory(ec)) subdirs.push_back(normalize_dir_path(ent.path()));
     }
     std::sort(subdirs.begin(), subdirs.end());
     for (const auto& sd : subdirs) collect_dir(sd);
@@ -1167,18 +1205,28 @@ bool replace_file_no_predelete(const fs::path& src, const fs::path& dst, std::st
 
 }  // namespace
 
-void commit_staged_files_atomic(const std::vector<std::pair<fs::path, fs::path>>& swaps) {
-  if (swaps.empty()) return;
+void commit_staged_files_atomic(const std::vector<std::pair<fs::path, fs::path>>& swaps,
+                                const std::vector<fs::path>& removals) {
+  if (swaps.empty() && removals.empty()) return;
   std::error_code ec;
+  std::set<std::string> swap_dst_keys;
   for (const auto& [tmp_p, dst_p] : swaps) {
-    (void)dst_p;
     if (!fs::is_regular_file(tmp_p, ec)) {
       vx::fail("bxd pull: staged file '{}' missing before atomic commit", vx::platform::path_to_utf8(tmp_p));
     }
+    swap_dst_keys.insert(vx::platform::path_to_utf8(dst_p.lexically_normal()));
   }
 
-  // Single-file fast path: OS-native atomic replace with zero pre-delete window.
-  if (swaps.size() == 1) {
+  std::vector<fs::path> dedup_removals;
+  std::set<std::string> seen_rem_keys;
+  for (const auto& rem_p : removals) {
+    const std::string rk = vx::platform::path_to_utf8(rem_p.lexically_normal());
+    if (swap_dst_keys.count(rk) > 0 || !seen_rem_keys.insert(rk).second) continue;
+    dedup_removals.push_back(rem_p);
+  }
+
+  // Single-file fast path: OS-native atomic replace with zero pre-delete window (only when no removals are bundled).
+  if (swaps.size() == 1 && dedup_removals.empty()) {
     std::string err;
     if (!replace_file_no_predelete(swaps[0].first, swaps[0].second, err)) {
       vx::fail("bxd pull: failed committing '{}' -> '{}': {}",
@@ -1187,8 +1235,9 @@ void commit_staged_files_atomic(const std::vector<std::pair<fs::path, fs::path>>
     return;
   }
 
-  // Multi-file transactional commit: move every existing target to a sibling `.bxd_bak` backup first,
-  // move every staged file into place, and roll back 100% of both backups & moved files if ANY step fails!
+  // Multi-file transactional commit: move every existing target (and every invalidated sidecar in `removals`)
+  // to a sibling `.bxd_bak` backup first, move every staged file into place, and roll back 100% of both
+  // backups & moved files if ANY step fails!
   std::vector<std::pair<fs::path, fs::path>> backups;   // {dst, bak}
   std::vector<std::pair<fs::path, fs::path>> committed; // {tmp, dst}
 
@@ -1202,8 +1251,7 @@ void commit_staged_files_atomic(const std::vector<std::pair<fs::path, fs::path>>
     }
   };
 
-  for (const auto& [tmp_p, dst_p] : swaps) {
-    (void)tmp_p;
+  auto backup_if_exists = [&](const fs::path& dst_p) {
     if (fs::exists(dst_p, ec)) {
       fs::path bak_p = dst_p;
       bak_p += ".bxd_bak";
@@ -1215,6 +1263,14 @@ void commit_staged_files_atomic(const std::vector<std::pair<fs::path, fs::path>>
       }
       backups.emplace_back(dst_p, bak_p);
     }
+  };
+
+  for (const auto& [tmp_p, dst_p] : swaps) {
+    (void)tmp_p;
+    backup_if_exists(dst_p);
+  }
+  for (const auto& rem_p : dedup_removals) {
+    backup_if_exists(rem_p);
   }
 
   for (const auto& [tmp_p, dst_p] : swaps) {
@@ -1328,6 +1384,15 @@ std::string resolve_verified_expected_sha(std::string_view sha256sums_hex,
              filename, s_hex, l_hex);
   }
   return !s_hex.empty() ? s_hex : l_hex;
+}
+
+void require_verifiable_pull_identity(std::string_view expected_sha_hex,
+                                      std::string_view provenance_token,
+                                      std::string_view filename) {
+  if (!is_hex_str_of_len(expected_sha_hex, 64) && trim_ws(provenance_token).empty()) {
+    vx::fail("bxd pull: refusing to install '{}' without a verifiable 64-hex SHA-256 checksum or immutable HuggingFace commit revision",
+             filename);
+  }
 }
 
 DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) {
@@ -1697,18 +1762,39 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
     }
   }
 
+  // Before downloading or mutating cache, refuse to install any uncached file that lacks BOTH a verifiable
+  // 64-hex SHA-256 checksum AND an immutable pinned revision provenance token!
+  for (const auto& rf : selected) {
+    if (file_valid[rf.local_name]) continue;
+    const std::string exp_sha = expected_sha_for(rf);
+    const std::string want_id = provenance_token_for(rf, exp_sha);
+    require_verifiable_pull_identity(exp_sha, want_id, rf.local_name);
+  }
+
+  auto write_staged_text_strict = [](const fs::path& tmp_p, std::string_view content, std::string_view label) {
+    std::ofstream out(tmp_p, std::ios::binary | std::ios::trunc);
+    if (!out) {
+      vx::fail("bxd pull: failed creating staged {} '{}'", label, vx::platform::path_to_utf8(tmp_p));
+    }
+    out.write(content.data(), static_cast<std::streamsize>(content.size()));
+    out.flush();
+    out.close();
+    if (!out) {
+      std::error_code rec;
+      fs::remove(tmp_p, rec);
+      vx::fail("bxd pull: failed writing staged {} '{}'", label, vx::platform::path_to_utf8(tmp_p));
+    }
+  };
+
   std::vector<std::pair<fs::path, fs::path>> staged_swaps;
+  std::vector<fs::path> staged_removals;
   std::vector<fs::path> temp_meta_files;
   std::unordered_map<std::string, fs::path> staged_or_live_path;
 
   if (has_sha_file) {
     const fs::path sha_dst = repo_dir / vx::platform::utf8_path(sha_file.local_name);
     const fs::path sha_tmp = repo_dir / vx::platform::utf8_path(sha_file.local_name + ".bxd_dl");
-    {
-      std::ofstream out(sha_tmp, std::ios::binary | std::ios::trunc);
-      if (!out) vx::fail("bxd pull: failed staging '{}'", vx::platform::path_to_utf8(sha_tmp));
-      out.write(sha_text.data(), static_cast<std::streamsize>(sha_text.size()));
-    }
+    write_staged_text_strict(sha_tmp, sha_text, "SHA256SUMS.txt");
     staged_swaps.emplace_back(sha_tmp, sha_dst);
   }
 
@@ -1751,7 +1837,12 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
     if (!already_staged_ok) {
       if (!want_id.empty()) {
         std::ofstream mf(dl_meta, std::ios::binary | std::ios::trunc);
-        if (mf) mf << want_id << "\n";
+        if (mf) {
+          mf << want_id << "\n";
+          mf.flush();
+          mf.close();
+        }
+        if (!mf) fs::remove(dl_meta, ec);
       } else {
         fs::remove(dl_meta, ec);
       }
@@ -1780,15 +1871,16 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
       }
     }
     staged_swaps.emplace_back(dl_tmp, dst);
-    // Stage installed provenance sidecar atomically with the file (used when SHA-256 is unavailable):
+    // Keep `.bxd_rev` strictly synchronized with the weight swap in the EXACT same atomic transaction:
+    // either write+validate the new provenance sidecar (failing before commit on any I/O error) OR
+    // atomically invalidate/remove any pre-existing stale `.bxd_rev` when `want_id` is unavailable!
+    const fs::path prov_dst = repo_dir / vx::platform::utf8_path(rf.local_name + ".bxd_rev");
     if (!want_id.empty()) {
-      const fs::path prov_dst = repo_dir / vx::platform::utf8_path(rf.local_name + ".bxd_rev");
       const fs::path prov_tmp = repo_dir / vx::platform::utf8_path(rf.local_name + ".bxd_rev.bxd_dl");
-      std::ofstream pf(prov_tmp, std::ios::binary | std::ios::trunc);
-      if (pf) {
-        pf << want_id << "\n";
-        staged_swaps.emplace_back(prov_tmp, prov_dst);
-      }
+      write_staged_text_strict(prov_tmp, want_id + "\n", "provenance sidecar");
+      staged_swaps.emplace_back(prov_tmp, prov_dst);
+    } else {
+      staged_removals.push_back(prov_dst);
     }
     temp_meta_files.push_back(dl_meta);
     staged_or_live_path[rf.local_name] = dl_tmp;
@@ -1805,8 +1897,8 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
              spec.filter, spec.repo_id());
   }
 
-  // Atomically commit all verified staged files (all split shards + companions + SHA256SUMS.txt + provenance) together!
-  commit_staged_files_atomic(staged_swaps);
+  // Atomically commit all verified staged files (all split shards + companions + SHA256SUMS.txt + provenance updates/invalidations)!
+  commit_staged_files_atomic(staged_swaps, staged_removals);
   for (const auto& mp : temp_meta_files) fs::remove(mp, ec);
 
   return discover_model_bundle_from_paths(repo_dir, verified_selected_paths, spec.filter);
@@ -1818,7 +1910,7 @@ std::vector<DiscoveredBundle> list_cached_bundles(const std::filesystem::path& c
 }
 
 bool remove_cached_bundle(std::string_view query, const std::filesystem::path& cache_dir) {
-  const fs::path root = cache_dir.empty() ? default_bxd_cache_dir() : cache_dir;
+  const fs::path root = normalize_dir_path(cache_dir.empty() ? default_bxd_cache_dir() : cache_dir);
   std::error_code ec;
   if (!fs::is_directory(root, ec)) return false;
 
@@ -1872,24 +1964,30 @@ bool remove_cached_bundle(std::string_view query, const std::filesystem::path& c
   }
 
   const auto bundles = discover_all_models_in_dirs({root}, 0);
-  std::vector<const DiscoveredBundle*> exact_matches;
-  std::vector<const DiscoveredBundle*> ci_matches;
+  std::vector<const DiscoveredBundle*> display_exact_matches;
+  std::vector<const DiscoveredBundle*> display_ci_matches;
+  std::vector<const DiscoveredBundle*> alias_exact_matches;
+  std::vector<const DiscoveredBundle*> alias_ci_matches;
   for (const auto& b : bundles) {
-    // Match BOTH the current display ID (`b.id`) AND the invariant physical qualified path (`parent/stem`)
-    // so deleting a sibling model (`m`) never changes `org/m` into a silent repository deletion of `org__m/`!
+    // Track display ID (`b.id`) and invariant physical qualified path (`parent/stem`) SEPARATELY:
+    // - Repo-conflict guard checks BOTH so deleting sibling `m` can never turn `org/m` into silent `org__m/` removal.
+    // - Target selection prioritizes exact display ID before physical alias so coexisting 2-shard (`m-Q4`) &
+    //   3-shard (`org__repo/m-Q4`) groups in the same folder remain individually deletable by their listed IDs!
     std::string qual_id;
-    const fs::path sd = vx::platform::utf8_path(b.source_dir);
-    if (sd != root && sd.parent_path() == root) {
-      qual_id = vx::platform::path_to_utf8(sd.filename()) + "/" + b.display_name;
+    const fs::path sd = normalize_dir_path(vx::platform::utf8_path(b.source_dir));
+    if (is_direct_child_dir(sd, root)) {
+      const std::string parent_name = vx::platform::path_to_utf8(sd.filename());
+      if (!parent_name.empty()) qual_id = parent_name + "/" + b.display_name;
     }
-    const bool is_exact = (b.id == q) || (!qual_id.empty() && qual_id == q);
-    const bool is_ci = (to_lower_ascii(b.id) == q_low) || (!qual_id.empty() && to_lower_ascii(qual_id) == q_low);
-    if (is_exact) exact_matches.push_back(&b);
-    if (is_ci) ci_matches.push_back(&b);
+    if (b.id == q) display_exact_matches.push_back(&b);
+    if (to_lower_ascii(b.id) == q_low) display_ci_matches.push_back(&b);
+    if (!qual_id.empty() && qual_id == q) alias_exact_matches.push_back(&b);
+    if (!qual_id.empty() && to_lower_ascii(qual_id) == q_low) alias_ci_matches.push_back(&b);
   }
 
   const bool has_repo_candidate = (!repo_exact_matches.empty() || !repo_ci_matches.empty());
-  const bool has_model_candidate = (!exact_matches.empty() || !ci_matches.empty());
+  const bool has_model_candidate = (!display_exact_matches.empty() || !display_ci_matches.empty() ||
+                                    !alias_exact_matches.empty() || !alias_ci_matches.empty());
   if (has_repo_candidate && has_model_candidate) {
     vx::fail("bxd rm: '{}' matches both a cached repository directory and a model ID; "
              "use explicit 'hf:org/repo' to delete the entire repository",
@@ -1897,21 +1995,32 @@ bool remove_cached_bundle(std::string_view query, const std::filesystem::path& c
   }
 
   const DiscoveredBundle* target = nullptr;
-  if (exact_matches.size() == 1) {
-    target = exact_matches[0];
-  } else if (exact_matches.size() > 1) {
+  if (display_exact_matches.size() == 1) {
+    target = display_exact_matches[0];
+  } else if (display_exact_matches.size() > 1) {
     vx::fail("bxd rm: ambiguous model ID '{}' matches {} cached models; use explicit 'hf:org/repo' to delete a repository",
-             query, exact_matches.size());
-  } else if (ci_matches.size() == 1) {
-    target = ci_matches[0];
-  } else if (ci_matches.size() > 1) {
+             query, display_exact_matches.size());
+  } else if (alias_exact_matches.size() == 1) {
+    target = alias_exact_matches[0];
+  } else if (alias_exact_matches.size() > 1) {
+    vx::fail("bxd rm: ambiguous model ID '{}' matches {} cached models; use the exact listed ID or 'hf:org/repo'",
+             query, alias_exact_matches.size());
+  } else if (display_ci_matches.size() == 1) {
+    target = display_ci_matches[0];
+  } else if (display_ci_matches.size() > 1) {
     vx::fail("bxd rm: ambiguous model ID '{}' matches {} cached models with different casing; "
              "specify exact case or 'hf:org/repo'",
-             query, ci_matches.size());
+             query, display_ci_matches.size());
+  } else if (alias_ci_matches.size() == 1) {
+    target = alias_ci_matches[0];
+  } else if (alias_ci_matches.size() > 1) {
+    vx::fail("bxd rm: ambiguous model ID '{}' matches {} cached models with different casing; "
+             "specify exact case or 'hf:org/repo'",
+             query, alias_ci_matches.size());
   }
 
   if (target != nullptr) {
-    const fs::path sd = vx::platform::utf8_path(target->source_dir);
+    const fs::path sd = normalize_dir_path(vx::platform::utf8_path(target->source_dir));
     const std::string main_fn = vx::platform::path_to_utf8(target->main_path.filename());
     const SplitNameInfo target_si = parse_split_gguf_name(main_fn);
     bool removed_any = false;
@@ -1938,7 +2047,7 @@ bool remove_cached_bundle(std::string_view query, const std::filesystem::path& c
         (void)fs::remove(rev_p, rec);
       }
     }
-    if (removed_any && sd != root && sd.parent_path() == root) {
+    if (removed_any && is_direct_child_dir(sd, root)) {
       std::error_code eec;
       if (fs::is_empty(sd, eec) && !eec) (void)fs::remove(sd, eec);
     }

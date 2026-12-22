@@ -4755,9 +4755,11 @@ void test_v040_usability_hub_protocols_and_webui() {
                  "R5 P0-2: resolve_verified_expected_sha rejects mismatch between SHA256SUMS.txt and LFS OID");
     }
 
-    // R4/R5 P0-1: Disambiguated `/` model ID (`org/m`) vs repo dir (`org__m`) conflict guard EVEN AFTER `rm m`!
+      // R4/R5/R6 P0-1: Disambiguated `/` model ID (`org/m`) vs repo dir (`org__m`) conflict guard EVEN AFTER `rm m`
+      // AND EVEN WHEN `--cache-dir` HAS A TRAILING SLASH (`cache/`)!
     {
       const fs::path rm_cache = reg_dir / "rm_slash_cache";
+      const fs::path rm_cache_trailing = vx::platform::utf8_path(vx::platform::path_to_utf8(rm_cache) + "/");
       const fs::path sub_org = rm_cache / "org";
       const fs::path repo_org_m = rm_cache / "org__m";
       fs::create_directories(sub_org, ec);
@@ -4769,23 +4771,58 @@ void test_v040_usability_hub_protocols_and_webui() {
       write_meta_gguf(org_m, "llama", 32, 4096, true);
       write_meta_gguf(repo_other, "llama", 32, 4096, true);
 
-      // Step 1: Delete root `m` FIRST (so `org/m.gguf`'s display ID changes to `m`!), then try `rm org/m`:
-      AXD_EXPECT(axd::cli::remove_cached_bundle("m", rm_cache) && !fs::exists(root_m, ec) && fs::exists(org_m, ec),
-                 "R5 P0-1: removing root 'm' leaves 'org/m.gguf' intact");
+      // Step 1: Delete root `m` FIRST via trailing-slash cache path (`cache/`), then try `rm org/m`:
+      AXD_EXPECT(axd::cli::remove_cached_bundle("m", rm_cache_trailing) &&
+                     !fs::exists(root_m, ec) && fs::exists(org_m, ec),
+                 "R5/R6 P0-1: removing root 'm' with trailing-slash cache_dir leaves 'org/m.gguf' intact");
       bool threw_slash_conflict = false;
-      try { (void)axd::cli::remove_cached_bundle("org/m", rm_cache); }
+      try { (void)axd::cli::remove_cached_bundle("org/m", rm_cache_trailing); }
       catch (const std::exception&) { threw_slash_conflict = true; }
       AXD_EXPECT(threw_slash_conflict && fs::exists(org_m, ec) && fs::exists(repo_other, ec),
-                 "R5 P0-1: bxd rm 'org/m' STILL refuses conflict with 'org__m' even after 'm' was deleted first");
+                 "R5/R6 P0-1: bxd rm 'org/m' with trailing-slash cache_dir STILL refuses conflict with 'org__m'");
 
       // Step 2: Explicit `hf:org/m` deletes ONLY repo dir `org__m`, leaving `org/m.gguf` intact!
-      AXD_EXPECT(axd::cli::remove_cached_bundle("hf:org/m", rm_cache) &&
+      const fs::path rm_cache_dot = rm_cache / ".";
+      AXD_EXPECT(axd::cli::remove_cached_bundle("hf:org/m", rm_cache_dot) &&
                      !fs::exists(repo_org_m, ec) && fs::exists(org_m, ec),
-                 "R4 P0-1: explicit 'hf:org/m' deletes repo dir 'org__m' cleanly without touching 'org/m.gguf'");
+                 "R4/R6 P0-1: explicit 'hf:org/m' with trailing-dot cache_dir deletes ONLY 'org__m'");
 
-      // Step 3: Now that `org__m` is gone, `bxd rm org/m` deletes `org/m.gguf` via physical qualified ID cleanly!
-      AXD_EXPECT(axd::cli::remove_cached_bundle("org/m", rm_cache) && !fs::exists(org_m, ec),
-                 "R5 P0-1: non-conflicting qualified path 'org/m' deletes 'org/m.gguf' cleanly");
+      // Step 3: Now that `org__m` is gone, `bxd rm org/m` deletes `org/m.gguf` AND prunes empty `org/` dir!
+      AXD_EXPECT(axd::cli::remove_cached_bundle("org/m", rm_cache_trailing) &&
+                     !fs::exists(org_m, ec) && !fs::exists(sub_org, ec),
+                 "R5/R6 P0-1: non-conflicting qualified path 'org/m' with trailing-slash cache_dir deletes model & empty parent dir");
+    }
+
+    // R6 P1-3: Coexisting 2-shard & 3-shard split groups with the same stem in `cache/org__repo/`
+    // are individually deletable by their exact listed display IDs (`org__repo/m-Q4` and `m-Q4`)!
+    {
+      const fs::path split_rm_cache = reg_dir / "rm_split_coexist";
+      const fs::path repo_sub = split_rm_cache / "org__repo";
+      fs::create_directories(repo_sub, ec);
+      const fs::path s2_1 = repo_sub / "m-Q4-00001-of-00002.gguf";
+      const fs::path s2_2 = repo_sub / "m-Q4-00002-of-00002.gguf";
+      const fs::path s3_1 = repo_sub / "m-Q4-00001-of-00003.gguf";
+      const fs::path s3_2 = repo_sub / "m-Q4-00002-of-00003.gguf";
+      const fs::path s3_3 = repo_sub / "m-Q4-00003-of-00003.gguf";
+      write_meta_gguf(s2_1, "llama", 32, 4096, true);
+      write_meta_gguf(s2_2, "llama", 32, 4096, false);
+      write_meta_gguf(s3_1, "llama", 32, 4096, true);
+      write_meta_gguf(s3_2, "llama", 32, 4096, false);
+      write_meta_gguf(s3_3, "llama", 32, 4096, false);
+
+      const auto listed = axd::cli::list_cached_bundles(split_rm_cache);
+      AXD_EXPECT(listed.size() == 2 && listed[0].id == "m-Q4" && listed[0].num_shards == 2 &&
+                     listed[1].id == "org__repo/m-Q4" && listed[1].num_shards == 3,
+                 "R6 P1-3: coexisting 2-shard and 3-shard models list as distinct IDs 'm-Q4' and 'org__repo/m-Q4'");
+
+      AXD_EXPECT(axd::cli::remove_cached_bundle("org__repo/m-Q4", split_rm_cache) &&
+                     !fs::exists(s3_1, ec) && !fs::exists(s3_2, ec) && !fs::exists(s3_3, ec) &&
+                     fs::exists(s2_1, ec) && fs::exists(s2_2, ec),
+                 "R6 P1-3: bxd rm 'org__repo/m-Q4' deletes ONLY the 3-shard group without ambiguity");
+
+      AXD_EXPECT(axd::cli::remove_cached_bundle("m-Q4", split_rm_cache) &&
+                     !fs::exists(s2_1, ec) && !fs::exists(s2_2, ec) && !fs::exists(repo_sub, ec),
+                 "R6 P1-3: bxd rm 'm-Q4' subsequently deletes the 2-shard group and prunes empty folder");
     }
 
     // R2 P1-5: Merged LoRA MainModel (even with `.bxd_dl` staged suffix) classifies as MainModel via GGUF header!
@@ -4794,22 +4831,33 @@ void test_v040_usability_hub_protocols_and_webui() {
     AXD_EXPECT(axd::cli::classify_gguf_role(merged_lora_p) == axd::cli::GgufRole::MainModel,
                "R2 P1-5: classify_gguf_role classifies merged LoRA MainModel (.bxd_dl staged) as MainModel");
 
-    // R2 P0-3: Transactional multi-shard commit rolls back ALL live shards if any shard swap fails!
+    // R2 P0-3 + R6 P0-2: Transactional multi-shard commit rolls back ALL live shards AND stale `.bxd_rev` removals
+    // on failure, and atomically invalidates stale `.bxd_rev` sidecars on commit; plus pull identity gate!
     {
+      // R6 P0-2: Pull identity gate refuses downloads that lack BOTH verifiable 64-hex SHA-256 AND immutable provenance!
+      bool threw_unverifiable = false;
+      try { axd::cli::require_verifiable_pull_identity("", "", "m.gguf"); }
+      catch (const std::exception&) { threw_unverifiable = true; }
+      AXD_EXPECT(threw_unverifiable, "R6 P0-2: require_verifiable_pull_identity rejects missing SHA-256 + missing revision");
+      axd::cli::require_verifiable_pull_identity(std::string(64, 'a'), "", "m.gguf");
+      axd::cli::require_verifiable_pull_identity("", "0123456789abcdef0123456789abcdef01234567|oid|123", "m.gguf");
+
       const fs::path tx_dir = reg_dir / "atomic_tx";
       fs::create_directories(tx_dir, ec);
       const fs::path s1_live = tx_dir / "m-00001-of-00002.gguf";
       const fs::path s2_live = tx_dir / "m-00002-of-00002.gguf";
+      const fs::path s1_rev  = tx_dir / "m-00001-of-00002.gguf.bxd_rev";
       const fs::path s1_new  = tx_dir / "m-00001-of-00002.gguf.bxd_dl";
       const fs::path s2_new  = tx_dir / "m-00002-of-00002.gguf.bxd_dl";
       const fs::path bad_dst = tx_dir / "nonexistent_parent_dir" / "m-00002-of-00002.gguf";
       { std::ofstream o(s1_live, std::ios::binary); o << "OLD_SHARD_1"; }
       { std::ofstream o(s2_live, std::ios::binary); o << "OLD_SHARD_2"; }
+      { std::ofstream o(s1_rev,  std::ios::binary); o << "revA|oidA|11\n"; }
       { std::ofstream o(s1_new,  std::ios::binary); o << "NEW_SHARD_1"; }
       { std::ofstream o(s2_new,  std::ios::binary); o << "NEW_SHARD_2"; }
       bool rolled_back = false;
       try {
-        axd::cli::commit_staged_files_atomic({{s1_new, s1_live}, {s2_new, bad_dst}});
+        axd::cli::commit_staged_files_atomic({{s1_new, s1_live}, {s2_new, bad_dst}}, {s1_rev});
       } catch (const std::exception&) {
         rolled_back = true;
       }
@@ -4818,12 +4866,12 @@ void test_v040_usability_hub_protocols_and_webui() {
         return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
       };
       AXD_EXPECT(rolled_back && read_str(s1_live) == "OLD_SHARD_1" && read_str(s2_live) == "OLD_SHARD_2" &&
-                     read_str(s1_new) == "NEW_SHARD_1",
-                 "R2 P0-3: commit_staged_files_atomic rolls back shard 1 if shard 2 fails (zero mixed versions)");
+                     read_str(s1_new) == "NEW_SHARD_1" && read_str(s1_rev) == "revA|oidA|11\n",
+                 "R2 P0-3 + R6 P0-2: commit_staged_files_atomic rolls back shards AND invalidated .bxd_rev on failure");
 
-      axd::cli::commit_staged_files_atomic({{s1_new, s1_live}, {s2_new, s2_live}});
-      AXD_EXPECT(read_str(s1_live) == "NEW_SHARD_1" && read_str(s2_live) == "NEW_SHARD_2",
-                 "R2 P0-3: commit_staged_files_atomic atomically commits all shards when every step succeeds");
+      axd::cli::commit_staged_files_atomic({{s1_new, s1_live}, {s2_new, s2_live}}, {s1_rev});
+      AXD_EXPECT(read_str(s1_live) == "NEW_SHARD_1" && read_str(s2_live) == "NEW_SHARD_2" && !fs::exists(s1_rev, ec),
+                 "R2 P0-3 + R6 P0-2: commit_staged_files_atomic atomically commits shards and removes stale .bxd_rev");
     }
 
     fs::remove_all(reg_dir, ec);
