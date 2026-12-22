@@ -913,6 +913,37 @@ int tp2_plan_quant_block_cols(uint32_t t) {
 
 }  // namespace
 
+Tp2KvLayout compute_tp2_kv_layout(const model::DenseModelSpec& m,
+                                  int max_context,
+                                  int parallel_slots,
+                                  bool force_paged_kv,
+                                  int max_batch,
+                                  int spec_scratch_pad) {
+  Tp2KvLayout ly{};
+  const int ctx = std::max(128, max_context);
+  const int slots = std::max(1, parallel_slots);
+  ly.use_paged_kv = force_paged_kv || (slots > 1);
+  for (int l = 0; l < m.n_layer; ++l) {
+    const auto& ls = m.layers[static_cast<size_t>(l)];
+    if (ls.kv_shared_from_layer < 0 && ls.is_sliding && ls.sliding_window > 0 && ls.sliding_window < ctx) {
+      ly.max_swa_win = std::max(ly.max_swa_win, ls.sliding_window);
+    }
+  }
+  ly.uniform_swa_ring_cap = (ly.max_swa_win > 0) ? (ly.max_swa_win + max_batch) : 0;
+  ly.swa_snap_cap = (ly.max_swa_win > 0) ? (ly.max_swa_win + 512) : 0;
+  ly.num_swa_snaps = (ly.use_paged_kv && slots > 1 && ly.max_swa_win > 0) ? 4 : 0;
+  ly.swa_snap_base = slots * ly.uniform_swa_ring_cap;
+  ly.swa_scratch_base = ly.swa_snap_base + ly.num_swa_snaps * ly.swa_snap_cap;
+  ly.total_kv_pages = ((ctx + 63) / 64) + slots;
+  ly.max_pages_per_slot = ((ctx + 63) / 64) + 2;
+  ly.glob_scratch_base = ly.total_kv_pages * 64;
+  ly.swa_kv_cap_tokens = ly.use_paged_kv
+                             ? (ly.swa_scratch_base + spec_scratch_pad)
+                             : ((ly.max_swa_win > 0) ? (ly.uniform_swa_ring_cap + spec_scratch_pad) : 0);
+  ly.glob_kv_cap_tokens = ly.use_paged_kv ? (ly.glob_scratch_base + spec_scratch_pad) : (ctx + spec_scratch_pad);
+  return ly;
+}
+
 Tp2SplitDecision resolve_tp2_asymmetric_split(const model::DenseModelSpec& m,
                                               int max_context,
                                               vx::KvMode kv_mode,
@@ -923,11 +954,14 @@ Tp2SplitDecision resolve_tp2_asymmetric_split(const model::DenseModelSpec& m,
                                               double gpu1_bw_gbs,
                                               const std::vector<float>& user_split,
                                               uint64_t gpu0_extra_reserve,
-                                              uint64_t gpu1_extra_reserve) {
+                                              uint64_t gpu1_extra_reserve,
+                                              bool force_paged_kv) {
   const int ctx = std::max(128, max_context);
   const int slots = std::max(1, parallel_slots);
+  const Tp2KvLayout kv_ly = compute_tp2_kv_layout(m, ctx, slots, force_paged_kv, 512, 40);
 
-  // Exact per-GPU VRAM estimator mirroring `tp2_engine.cu`'s integer GQA, aligned FFN, 8-aligned vocab, and KV layout:
+  // Exact per-GPU VRAM estimator mirroring `tp2_engine.cu`'s integer GQA, aligned FFN, 8-aligned vocab,
+  // and unified `compute_tp2_kv_layout` SWA ring + multi-slot SWA snapshots + paged global KV + scratch!
   auto estimate_pair = [&](double r0) -> std::pair<uint64_t, uint64_t> {
     uint64_t b0 = m.bytes_norms + m.bytes_ple_vram;
     uint64_t b1 = m.bytes_norms + m.bytes_ple_vram;
@@ -982,12 +1016,14 @@ Tp2SplitDecision resolve_tp2_asymmetric_split(const model::DenseModelSpec& m,
       b0 += static_cast<uint64_t>(std::llround(static_cast<double>(lf) * ff_f0));
       b1 += static_cast<uint64_t>(std::llround(static_cast<double>(lf) * (1.0 - ff_f0)));
 
-      // KV cache (only for layers that own KV cache):
+      // KV cache (only for layers that own KV cache — exact match with `tp2_engine.cu` via `kv_ly`!):
       if (ls.kv_shared_from_layer < 0) {
         const bool is_swa = ls.is_sliding && ls.sliding_window > 0 && ls.sliding_window < ctx;
-        const uint64_t kv_toks = is_swa
-                                     ? (static_cast<uint64_t>(slots) * static_cast<uint64_t>(ls.sliding_window + 512))
-                                     : static_cast<uint64_t>(((ctx + 63) / 64 + slots) * 64 + 512);
+        const uint64_t kv_toks =
+            is_swa
+                ? static_cast<uint64_t>(kv_ly.use_paged_kv ? kv_ly.swa_kv_cap_tokens
+                                                           : (ls.sliding_window + 512 + 40))
+                : static_cast<uint64_t>(kv_ly.glob_kv_cap_tokens);
         auto kv_bytes_for_heads = [&](int n_kv_h) -> uint64_t {
           const uint64_t dim = static_cast<uint64_t>(n_kv_h) * static_cast<uint64_t>(ls.head_dim);
           uint64_t per_tok = 0;

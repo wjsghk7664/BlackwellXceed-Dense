@@ -777,12 +777,13 @@ struct HybridDenseEngine::Tp2Impl::State {
                                        int max_ctx,
                                        vx::KvMode kvm,
                                        int slots,
+                                       bool force_paged_kv,
                                        uint64_t gpu0_extra_reserve,
                                        const std::vector<float>& user_split) {
     if (same_dev) {
       if (!user_split.empty()) {
         return plan::resolve_tp2_asymmetric_split(
-                   model_spec, max_ctx, kvm, slots, 0, 0.0, 0, 0.0, user_split, gpu0_extra_reserve, 0)
+                   model_spec, max_ctx, kvm, slots, 0, 0.0, 0, 0.0, user_split, gpu0_extra_reserve, 0, force_paged_kv)
             .ratio0;
       }
       return 0.5f;
@@ -807,7 +808,7 @@ struct HybridDenseEngine::Tp2Impl::State {
     const double bw1 = (clk1 > 0 && bus1 > 0) ? (2.0 * static_cast<double>(clk1) * (static_cast<double>(bus1) / 8.0) / 1e6) : 0.0;
     const auto dec = plan::resolve_tp2_asymmetric_split(
         model_spec, max_ctx, kvm, slots, static_cast<uint64_t>(free0), bw0,
-        static_cast<uint64_t>(free1), bw1, user_split, gpu0_extra_reserve, 0);
+        static_cast<uint64_t>(free1), bw1, user_split, gpu0_extra_reserve, 0, force_paged_kv);
     if (!dec.fits_both_gpus) {
       const double g = 1073741824.0;
       vx::fail("TP2: model + KV (ctx={}, slots={}, kv={}, split={:.0f}:{:.0f}) exceeds per-GPU free VRAM "
@@ -870,7 +871,7 @@ struct HybridDenseEngine::Tp2Impl::State {
     stats.max_batch = max_batch;
 
     split_r0 = resolve_tp2_split_ratio(dev0, dev1, same_device, spec, cfg.max_context, kv_mode, num_slots,
-                                       cfg.reserved_vram_after_engine, cfg.tensor_split);
+                                       use_paged_kv, cfg.reserved_vram_after_engine, cfg.tensor_split);
     if (std::abs(split_r0 - 0.5f) > 0.005f || !cfg.tensor_split.empty()) {
       std::printf("[TP2] Asymmetric heterogeneous split: GPU%d=%.1f%% / GPU%d=%.1f%% (%s)\n",
                   dev0, static_cast<double>(split_r0) * 100.0,
@@ -908,21 +909,17 @@ struct HybridDenseEngine::Tp2Impl::State {
     }
     rope_freqs_len = static_cast<int>(rw.rope_freqs.size());
 
-    max_swa_win = 0;
-    for (int l = 0; l < spec.n_layer; ++l) {
-      const auto& ls = spec.layers[l];
-      if (ls.kv_shared_from_layer < 0 && ls.is_sliding && ls.sliding_window > 0 && ls.sliding_window < cfg.max_context) {
-        max_swa_win = std::max(max_swa_win, ls.sliding_window);
-      }
-    }
-    uniform_swa_ring_cap = (max_swa_win > 0) ? (max_swa_win + max_batch) : 0;
-    swa_snap_cap = (max_swa_win > 0) ? (max_swa_win + kKvSwaSnapLookbackMargin) : 0;
-    total_kv_pages = ((cfg.max_context + 63) / 64) + num_slots;
-    max_pages_per_slot = ((cfg.max_context + 63) / 64) + 2;
-    glob_scratch_base = total_kv_pages * 64;
-    num_swa_snaps = (use_paged_kv && num_slots > 1 && max_swa_win > 0) ? 4 : 0;
-    swa_snap_base = num_slots * uniform_swa_ring_cap;
-    swa_scratch_base = swa_snap_base + num_swa_snaps * swa_snap_cap;
+    const auto kv_ly = plan::compute_tp2_kv_layout(
+        spec, cfg.max_context, num_slots, cfg.enable_paged_kv, max_batch, kMaxSpecWindow + 8);
+    max_swa_win = kv_ly.max_swa_win;
+    uniform_swa_ring_cap = kv_ly.uniform_swa_ring_cap;
+    swa_snap_cap = kv_ly.swa_snap_cap;
+    total_kv_pages = kv_ly.total_kv_pages;
+    max_pages_per_slot = kv_ly.max_pages_per_slot;
+    glob_scratch_base = kv_ly.glob_scratch_base;
+    num_swa_snaps = kv_ly.num_swa_snaps;
+    swa_snap_base = kv_ly.swa_snap_base;
+    swa_scratch_base = kv_ly.swa_scratch_base;
 
     if (use_paged_kv) {
       kv_pool = std::make_unique<KvPagePool>(

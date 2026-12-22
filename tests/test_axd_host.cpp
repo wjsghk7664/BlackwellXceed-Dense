@@ -4429,18 +4429,21 @@ void test_v040_usability_hub_protocols_and_webui() {
           {"call_b", "get_time", R"({"tz":"KST"})"},
       };
       axd::server::ResponsesSseFormatter tc_sse("resp_tc_match", "muse-30b", 1700000010);
-      const std::string tc_events = tc_sse.emit_start() + tc_sse.emit_reasoning_delta("planning") +
-                                    tc_sse.emit_text_delta("calling tools") +
-                                    tc_sse.emit_tool_call(tc_out.tool_calls[0]) +
-                                    tc_sse.emit_tool_call(tc_out.tool_calls[1]);
+      const std::string tc_hdr = tc_sse.emit_start() + tc_sse.emit_reasoning_delta("planning") +
+                                 tc_sse.emit_text_delta("calling tools");
+      const std::string tc_ev0 = tc_sse.emit_tool_call(tc_out.tool_calls[0]);
+      const std::string tc_ev1 = tc_sse.emit_tool_call(tc_out.tool_calls[1]);
       const std::string tc_done = tc_sse.emit_completed(tc_out);
       const std::string tc_obj = axd::server::format_openai_response_object(tc_out);
-      AXD_EXPECT(tc_events.find("\"id\":\"fc_resp_tc_match_0\"") != std::string::npos &&
-                     tc_events.find("\"id\":\"fc_resp_tc_match_1\"") != std::string::npos &&
+      AXD_EXPECT(!tc_hdr.empty() &&
+                     tc_ev0.find("\"id\":\"fc_resp_tc_match_0\"") != std::string::npos &&
+                     tc_ev0.find("\"call_id\":\"call_a\"") != std::string::npos &&
+                     tc_ev1.find("\"id\":\"fc_resp_tc_match_1\"") != std::string::npos &&
+                     tc_ev1.find("\"call_id\":\"call_b\"") != std::string::npos &&
                      tc_done.find("event: response.completed") != std::string::npos &&
                      tc_obj.find("\"id\":\"fc_resp_tc_match_0\"") != std::string::npos &&
                      tc_obj.find("\"id\":\"fc_resp_tc_match_1\"") != std::string::npos,
-                 "ResponsesSseFormatter streaming output_item events match format_openai_response_object IDs identically");
+                 "ResponsesSseFormatter emits matching per-call item_id/call_id pairs matching format_openai_response_object");
     }
 
     // (f) P1-15: Ollama role:tool preserves tool_name / tool_call_id (and Gemma 4 renders response:<name>)
@@ -4518,6 +4521,48 @@ void test_v040_usability_hub_protocols_and_webui() {
       const int auto_tp2_ctx = axd::plan::recommend_auto_context_length(llama70, sum_hw, f16_po, {}, 32768, tp2_fit_pred);
       AXD_EXPECT(auto_tp2_ctx == 16384,
                  "R2 P1-4: recommend_auto_context_length enforces per-GPU TP=2 fit check (selects 16384, not 32768)");
+
+      // R3 P1-3: Multi-slot SWA TP=2 MUST include 4x SWA snapshots + scratch (`compute_tp2_kv_layout`)!
+      // Exact Codex R3 formula: 32 SWA layers (win=4096, hidden=4096, ff=14336, 32/8 heads, hd=128, vocab=32000, F16),
+      // GPU0=9.375 GiB / GPU1=11.5 GiB, BW 57:43, ctx=8192, slots=2, F16 KV -> GPU0 overflows -> fits_both_gpus == false!
+      axd::model::DenseModelSpec swa32;
+      swa32.name = "swa32-f16-test";
+      swa32.n_layer = 32; swa32.n_embd = 4096; swa32.n_vocab = 32000; swa32.ctx_train = 8192;
+      swa32.attn_type = static_cast<uint32_t>(vx::GgmlType::F16);
+      swa32.ffn_type = static_cast<uint32_t>(vx::GgmlType::F16);
+      swa32.head_type = static_cast<uint32_t>(vx::GgmlType::F16);
+      swa32.bytes_head = 32000ull * 4096ull * 2ull;
+      swa32.bytes_norms = 32ull * 2ull * 4096ull * 4ull;
+      swa32.layers.resize(32);
+      swa32.layer_attn_bytes.resize(32);
+      swa32.layer_ffn_bytes.resize(32);
+      for (int l = 0; l < 32; ++l) {
+        auto& ls = swa32.layers[static_cast<size_t>(l)];
+        ls.layer_idx = l;
+        ls.n_head = 32; ls.n_head_kv = 8; ls.head_dim = 128; ls.n_ff = 14336;
+        ls.is_sliding = true; ls.sliding_window = 4096;
+        ls.layer_attn_type = swa32.attn_type; ls.layer_ffn_type = swa32.ffn_type;
+        // Exact F16 attention (Q+K+V+O) + FFN (Gate+Up+Down) bytes per layer:
+        swa32.layer_attn_bytes[static_cast<size_t>(l)] = (4096ull * 4096ull * 2ull + 4096ull * 1024ull * 2ull) * 2ull;
+        swa32.layer_ffn_bytes[static_cast<size_t>(l)] = 3ull * 4096ull * 14336ull * 2ull;
+        swa32.bytes_attn_total += swa32.layer_attn_bytes[static_cast<size_t>(l)];
+        swa32.bytes_ffn_total += swa32.layer_ffn_bytes[static_cast<size_t>(l)];
+      }
+      const auto swa_ly = axd::plan::compute_tp2_kv_layout(swa32, 8192, 2, false, 512, 40);
+      AXD_EXPECT(swa_ly.num_swa_snaps == 4 && swa_ly.swa_kv_cap_tokens == 2 * 4608 + 4 * 4608 + 40,
+                 "R3 P1-3: compute_tp2_kv_layout matches TP2 engine SWA ring + 4x snapshots + scratch exactly");
+      const uint64_t g0_swa = (9ull << 30) + (384ull << 20);   // 9.375 GiB
+      const uint64_t g1_swa = (11ull << 30) + (512ull << 20);  // 11.5 GiB
+      const auto swa_explicit_57 = axd::plan::resolve_tp2_asymmetric_split(
+          swa32, 8192, vx::KvMode::F16, 2, g0_swa, 570.0, g1_swa, 430.0, {57.0f, 43.0f});
+      AXD_EXPECT(!swa_explicit_57.fits_both_gpus && swa_explicit_57.est_gpu0_bytes > g0_swa,
+                 "R3 P1-3: 57:43 multi-slot SWA TP=2 accurately detects >9.375 GiB GPU0 overflow with 4x SWA snapshots");
+      const auto swa_auto = axd::plan::resolve_tp2_asymmetric_split(
+          swa32, 8192, vx::KvMode::F16, 2, g0_swa, 570.0, g1_swa, 430.0);
+      AXD_EXPECT(swa_auto.fits_both_gpus && swa_auto.ratio0 <= 0.51f &&
+                     swa_auto.est_gpu0_bytes <= g0_swa - (512ull << 20) &&
+                     swa_auto.est_gpu1_bytes <= g1_swa - (512ull << 20),
+                 "R3 P1-3: auto TP=2 shifts away from overflowing 57:43 onto larger GPU1 so both GPUs fit with snapshots");
     }
 
     // P0-1, P1-5, P1-9 with realistic multi-family synthetic GGUFs
@@ -4615,6 +4660,54 @@ void test_v040_usability_hub_protocols_and_webui() {
     AXD_EXPECT(axd::cli::remove_cached_bundle("gemma4", cache_root) &&
                    !fs::exists(g4_a, ec) && fs::exists(g4_b, ec),
                "R2 P0-1: remove_cached_bundle('gemma4') removes ONLY gemma4.gguf even when folder is named 'gemma4'");
+
+    // R3 P0-1: Exact case priority (`Gemma4` vs `gemma4`) AND repo-slug-vs-model-ID conflict guard (`org__demo`)!
+    {
+      const fs::path case_a = cache_root / "a__demo";
+      const fs::path case_b = cache_root / "b__demo";
+      fs::create_directories(case_a, ec);
+      fs::create_directories(case_b, ec);
+      const fs::path up_g4 = case_a / "Gemma4.gguf";
+      const fs::path lo_g4 = case_b / "gemma4.gguf";
+      write_meta_gguf(up_g4, "gemma4", 60, 5376, true);
+      write_meta_gguf(lo_g4, "gemma4", 60, 5376, true);
+      AXD_EXPECT(axd::cli::remove_cached_bundle("gemma4", cache_root) &&
+                     fs::exists(up_g4, ec) && !fs::exists(lo_g4, ec),
+                 "R3 P0-1: remove_cached_bundle prefers exact case match ('gemma4' leaves 'Gemma4' intact)");
+
+      const fs::path slug_dir = cache_root / "org__demo";
+      fs::create_directories(slug_dir, ec);
+      const fs::path slug_m1 = slug_dir / "org__demo.gguf";
+      const fs::path slug_m2 = slug_dir / "demo-Q8.gguf";
+      write_meta_gguf(slug_m1, "gemma4", 60, 5376, true);
+      write_meta_gguf(slug_m2, "gemma4", 60, 5376, true);
+      bool threw_conflict = false;
+      try { (void)axd::cli::remove_cached_bundle("org__demo", cache_root); }
+      catch (const std::exception&) { threw_conflict = true; }
+      AXD_EXPECT(threw_conflict && fs::exists(slug_m1, ec) && fs::exists(slug_m2, ec),
+                 "R3 P0-1: remove_cached_bundle refuses ambiguous repo-slug vs model-ID conflict ('org__demo')");
+      AXD_EXPECT(axd::cli::remove_cached_bundle("hf:org/demo", cache_root) && !fs::exists(slug_dir, ec),
+                 "R3 P0-1: explicit 'hf:org/demo' removes repository directory cleanly");
+    }
+
+    // R3 P0-2: Split shard filter expansion & completeness validation!
+    {
+      const std::vector<std::string> all_shards = {
+          "m-Q4-00001-of-00002.gguf", "m-Q4-00002-of-00002.gguf", "mmproj-vision.gguf"};
+      const auto expanded = axd::cli::expand_and_validate_split_selection(
+          all_shards, {"m-Q4-00001-of-00002.gguf"});
+      AXD_EXPECT(expanded.size() == 2 && expanded[0] == "m-Q4-00001-of-00002.gguf" &&
+                     expanded[1] == "m-Q4-00002-of-00002.gguf",
+                 "R3 P0-2: selecting shard 1 expands to full split GGUF group");
+      bool threw_incomplete = false;
+      try {
+        (void)axd::cli::expand_and_validate_split_selection(
+            {"m-Q4-00001-of-00002.gguf"}, {"m-Q4-00001-of-00002.gguf"});
+      } catch (const std::exception&) {
+        threw_incomplete = true;
+      }
+      AXD_EXPECT(threw_incomplete, "R3 P0-2: incomplete split GGUF group is rejected before downloading");
+    }
 
     // R2 P1-5: Merged LoRA MainModel (even with `.bxd_dl` staged suffix) classifies as MainModel via GGUF header!
     const fs::path merged_lora_p = reg_dir / "llama3-lora-merged-Q4_K_M.gguf.bxd_dl";

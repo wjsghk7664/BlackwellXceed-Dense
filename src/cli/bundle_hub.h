@@ -98,6 +98,12 @@ std::string sha256_file_hex(const std::filesystem::path& path);
 void commit_staged_files_atomic(
     const std::vector<std::pair<std::filesystem::path, std::filesystem::path>>& swaps);
 
+// Expands any selected split GGUF shard filename (`*-NNNNN-of-MMMMM.gguf`) to the full `1..MMMMM`
+// shard group from `all_repo_files`, validating shard completeness (`1..MMMMM` all present).
+std::vector<std::string> expand_and_validate_split_selection(
+    const std::vector<std::string>& all_repo_files,
+    const std::vector<std::string>& initial_selected);
+
 // Loads flat/sectioned `.json` or `.toml` config file into normalized lowercase snake_case keys
 // (e.g., `ctx`, `parallel`, `kv_mode`, `host`, `port`, `api_key`, `model`, `drafter`, `mmproj`, ...).
 std::unordered_map<std::string, std::string> load_bxd_config_file(const std::filesystem::path& path);

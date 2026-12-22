@@ -136,6 +136,30 @@ int recommend_auto_context_length(const model::DenseModelSpec& model,
                                   int preferred_cap = 65536,
                                   const std::function<bool(int)>& extra_fit_check = {});
 
+struct Tp2KvLayout {
+  bool use_paged_kv = false;
+  int max_swa_win = 0;
+  int uniform_swa_ring_cap = 0;
+  int swa_snap_cap = 0;
+  int num_swa_snaps = 0;
+  int swa_snap_base = 0;
+  int swa_scratch_base = 0;
+  int total_kv_pages = 0;
+  int max_pages_per_slot = 0;
+  int glob_scratch_base = 0;
+  int swa_kv_cap_tokens = 0;   // Exact paged SWA token rows per owning SWA layer (includes 4x snapshots + scratch)
+  int glob_kv_cap_tokens = 0;  // Exact global KV token rows per owning global layer (includes scratch)
+};
+
+// Single source of truth for TP=2 SWA ring, multi-slot SWA snapshots, paged global KV, and scratch token counts
+// shared identically by `dense_planner.cpp` and `tp2_engine.cu`.
+Tp2KvLayout compute_tp2_kv_layout(const model::DenseModelSpec& model,
+                                  int max_context,
+                                  int parallel_slots,
+                                  bool force_paged_kv = false,
+                                  int max_batch = 512,
+                                  int spec_scratch_pad = 40);
+
 struct Tp2SplitDecision {
   float ratio0 = 0.5f;              // Exact split ratio [0.10, 0.90] for GPU0 (GPU1 gets 1 - ratio0)
   uint64_t est_gpu0_bytes = 0;      // Estimated GPU0 total VRAM (sharded weights + KV + workspace + extra)
@@ -144,8 +168,8 @@ struct Tp2SplitDecision {
 };
 
 // Single source of truth for heterogeneous TP=2 asymmetric sharding shared by CLI planner and `tp2_engine.cu`.
-// Accounts for integer-GQA head rounding, quant-block FFN alignment, 8-aligned LM head, per-GPU KV cache bytes,
-// replicated norms/PLE, activation workspace, TP2 communication buffers, and per-GPU extra reserves (drafter/vision).
+// Accounts for integer-GQA head rounding, quant-block FFN alignment, 8-aligned LM head, exact per-GPU KV cache bytes
+// (via `compute_tp2_kv_layout`), replicated norms/PLE, activation workspace, TP2 comm buffers, and per-GPU reserves.
 Tp2SplitDecision resolve_tp2_asymmetric_split(const model::DenseModelSpec& model,
                                               int max_context,
                                               vx::KvMode kv_mode,
@@ -156,7 +180,8 @@ Tp2SplitDecision resolve_tp2_asymmetric_split(const model::DenseModelSpec& model
                                               double gpu1_bw_gbs,
                                               const std::vector<float>& user_split = {},
                                               uint64_t gpu0_extra_reserve = 0,
-                                              uint64_t gpu1_extra_reserve = 0);
+                                              uint64_t gpu1_extra_reserve = 0,
+                                              bool force_paged_kv = false);
 
 std::string format_split_plan(const model::DenseModelSpec& model, const SplitPlan& plan);
 
