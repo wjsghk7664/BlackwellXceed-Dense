@@ -93,6 +93,11 @@ bool remove_cached_bundle(std::string_view query, const std::filesystem::path& c
 // Computes lowercase hex SHA-256 of a file (pure C++20 FIPS 180-4, zero external dependencies).
 std::string sha256_file_hex(const std::filesystem::path& path);
 
+// Transactionally commits staged temp files `{tmp_path, dst_path}` into place with backup + rollback:
+// never deletes live targets before replacement, and restores all prior targets if any step fails.
+void commit_staged_files_atomic(
+    const std::vector<std::pair<std::filesystem::path, std::filesystem::path>>& swaps);
+
 // Loads flat/sectioned `.json` or `.toml` config file into normalized lowercase snake_case keys
 // (e.g., `ctx`, `parallel`, `kv_mode`, `host`, `port`, `api_key`, `model`, `drafter`, `mmproj`, ...).
 std::unordered_map<std::string, std::string> load_bxd_config_file(const std::filesystem::path& path);

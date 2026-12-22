@@ -4410,14 +4410,16 @@ void test_v040_usability_hub_protocols_and_webui() {
                    html.find("/v1/models/load") != std::string::npos &&
                    html.find("addEventListener(\"paste\"") != std::string::npos,
                "webui_playground_html includes Korean IME guard, AbortController, localStorage, Router switcher, and clipboard paste");
-    AXD_EXPECT(html.find("editingIdx") != std::string::npos &&
+    AXD_EXPECT(html.find("editingState") != std::string::npos &&
+                   html.find("editingState.chatId") != std::string::npos &&
+                   html.find("deletingEdited") != std::string::npos &&
                    html.find("showEditMode") != std::string::npos &&
                    html.find("clearEditMode") != std::string::npos &&
                    html.find("slice(0, 40)") == std::string::npos &&
                    html.find("Browser storage is full") != std::string::npos,
-               "WebUI edit mode is non-destructive until submit and saveChats never silently truncates chat history");
+               "WebUI edit mode binds state to {chatId,index}, clears on chat delete, and saveChats never silently truncates history");
 
-    // (e) P1-13: ResponsesSseFormatter function_call item IDs match format_openai_response_object(out)
+    // (e) P1-13: ResponsesSseFormatter function_call item IDs match format_openai_response_object(out) BEFORE response.completed
     {
       axd::server::CanonicalChatOutcome tc_out;
       tc_out.id = "resp_tc_match"; tc_out.model = "muse-30b"; tc_out.created_unix = 1700000010;
@@ -4427,17 +4429,18 @@ void test_v040_usability_hub_protocols_and_webui() {
           {"call_b", "get_time", R"({"tz":"KST"})"},
       };
       axd::server::ResponsesSseFormatter tc_sse("resp_tc_match", "muse-30b", 1700000010);
-      const std::string tc_stream = tc_sse.emit_start() + tc_sse.emit_reasoning_delta("planning") +
+      const std::string tc_events = tc_sse.emit_start() + tc_sse.emit_reasoning_delta("planning") +
                                     tc_sse.emit_text_delta("calling tools") +
                                     tc_sse.emit_tool_call(tc_out.tool_calls[0]) +
-                                    tc_sse.emit_tool_call(tc_out.tool_calls[1]) +
-                                    tc_sse.emit_completed(tc_out);
+                                    tc_sse.emit_tool_call(tc_out.tool_calls[1]);
+      const std::string tc_done = tc_sse.emit_completed(tc_out);
       const std::string tc_obj = axd::server::format_openai_response_object(tc_out);
-      AXD_EXPECT(tc_stream.find("\"id\":\"fc_resp_tc_match_0\"") != std::string::npos &&
-                     tc_stream.find("\"id\":\"fc_resp_tc_match_1\"") != std::string::npos &&
+      AXD_EXPECT(tc_events.find("\"id\":\"fc_resp_tc_match_0\"") != std::string::npos &&
+                     tc_events.find("\"id\":\"fc_resp_tc_match_1\"") != std::string::npos &&
+                     tc_done.find("event: response.completed") != std::string::npos &&
                      tc_obj.find("\"id\":\"fc_resp_tc_match_0\"") != std::string::npos &&
                      tc_obj.find("\"id\":\"fc_resp_tc_match_1\"") != std::string::npos,
-                 "ResponsesSseFormatter function_call item IDs match format_openai_response_object identically");
+                 "ResponsesSseFormatter streaming output_item events match format_openai_response_object IDs identically");
     }
 
     // (f) P1-15: Ollama role:tool preserves tool_name / tool_call_id (and Gemma 4 renders response:<name>)
@@ -4478,7 +4481,7 @@ void test_v040_usability_hub_protocols_and_webui() {
     try { (void)axd::cli::parse_ctx_flag("64", "--ctx", is_auto_128); } catch (const std::exception&) { threw_64 = true; }
     AXD_EXPECT(threw_64, "parse_ctx_flag rejects --ctx 64 (< 128)");
 
-    // P1-3: Heterogeneous TP=2 (30 GiB / 1500 GB/s + 15 GiB / 500 GB/s) on Llama-3.3 70B NVFP4 @ 32K INT8 KV
+    // P1-3 + R2 P1-4: Heterogeneous TP=2 per-GPU VRAM clamping AND per-GPU fit check in `recommend_auto_context_length`
     {
       const auto llama70 = axd::model::make_preset_spec(
           "llama3-70b",
@@ -4492,6 +4495,29 @@ void test_v040_usability_hub_protocols_and_webui() {
                      dec.est_gpu0_bytes <= (30ull << 30) - (512ull << 20) &&
                      dec.est_gpu1_bytes <= (15ull << 30) - (512ull << 20),
                  "resolve_tp2_asymmetric_split clamps BW ratio into exact per-GPU VRAM-feasible range");
+
+      // Exact R2 P1-4 scenario: Llama 70B NVFP4, 26.875 GiB + 21.25 GiB, F16 KV, c=1 -> 32K fails GPU1, 16K fits!
+      const uint64_t f0 = (26ull << 30) + (896ull << 20);  // 26.875 GiB
+      const uint64_t f1 = (21ull << 30) + (256ull << 20);  // 21.25 GiB
+      const auto d32 = axd::plan::resolve_tp2_asymmetric_split(llama70, 32768, vx::KvMode::F16, 1, f0, 1000.0, f1, 800.0);
+      const auto d16 = axd::plan::resolve_tp2_asymmetric_split(llama70, 16384, vx::KvMode::F16, 1, f0, 1000.0, f1, 800.0);
+      AXD_EXPECT(!d32.fits_both_gpus && d16.fits_both_gpus,
+                 "R2 P1-4: TP=2 per-GPU estimator rejects 32K F16 KV on 26.875/21.25 GiB and accepts 16K");
+
+      axd::plan::HardwareEnvelope sum_hw = axd::plan::make_preset_card("rtx5090-32g");
+      sum_hw.vram_free_bytes = f0 + f1;
+      sum_hw.vram_total_bytes = f0 + f1 + (2ull << 30);
+      axd::plan::PlanOptions f16_po;
+      f16_po.set_kv_mode(vx::KvMode::F16);
+      f16_po.spec_window_m = 1;
+      auto tp2_fit_pred = [&](int cand_ctx) -> bool {
+        return axd::plan::resolve_tp2_asymmetric_split(
+                   llama70, cand_ctx, vx::KvMode::F16, 1, f0, 1000.0, f1, 800.0)
+            .fits_both_gpus;
+      };
+      const int auto_tp2_ctx = axd::plan::recommend_auto_context_length(llama70, sum_hw, f16_po, {}, 32768, tp2_fit_pred);
+      AXD_EXPECT(auto_tp2_ctx == 16384,
+                 "R2 P1-4: recommend_auto_context_length enforces per-GPU TP=2 fit check (selects 16384, not 32768)");
     }
 
     // P0-1, P1-5, P1-9 with realistic multi-family synthetic GGUFs
@@ -4564,7 +4590,7 @@ void test_v040_usability_hub_protocols_and_webui() {
     catch (const std::exception&) { threw_filter = true; }
     AXD_EXPECT(threw_filter, "discover_model_bundle rejects explicit non-matching :filter instead of silent fallback");
 
-    // P0-1: remove_cached_bundle removes only target MainModel in multi-model repo dir, full dir on org/repo
+    // P0-1 + R2 P0-1: remove_cached_bundle never wipes a folder just because folder name == model ID!
     const fs::path cache_root = reg_dir / "cache";
     const fs::path repo_dir = cache_root / "myorg__multi-quant";
     fs::create_directories(repo_dir, ec);
@@ -4579,6 +4605,54 @@ void test_v040_usability_hub_protocols_and_webui() {
                "remove_cached_bundle(model_id) deletes ONLY target model in multi-model repo dir");
     AXD_EXPECT(axd::cli::remove_cached_bundle("myorg/multi-quant", cache_root) && !fs::exists(repo_dir, ec),
                "remove_cached_bundle(org/repo) deletes entire repo cache directory");
+
+    const fs::path same_name_dir = cache_root / "gemma4";
+    fs::create_directories(same_name_dir, ec);
+    const fs::path g4_a = same_name_dir / "gemma4.gguf";
+    const fs::path g4_b = same_name_dir / "gemma4-Q8.gguf";
+    write_meta_gguf(g4_a, "gemma4", 60, 5376, true);
+    write_meta_gguf(g4_b, "gemma4", 60, 5376, true);
+    AXD_EXPECT(axd::cli::remove_cached_bundle("gemma4", cache_root) &&
+                   !fs::exists(g4_a, ec) && fs::exists(g4_b, ec),
+               "R2 P0-1: remove_cached_bundle('gemma4') removes ONLY gemma4.gguf even when folder is named 'gemma4'");
+
+    // R2 P1-5: Merged LoRA MainModel (even with `.bxd_dl` staged suffix) classifies as MainModel via GGUF header!
+    const fs::path merged_lora_p = reg_dir / "llama3-lora-merged-Q4_K_M.gguf.bxd_dl";
+    write_meta_gguf(merged_lora_p, "llama", 32, 4096, true);
+    AXD_EXPECT(axd::cli::classify_gguf_role(merged_lora_p) == axd::cli::GgufRole::MainModel,
+               "R2 P1-5: classify_gguf_role classifies merged LoRA MainModel (.bxd_dl staged) as MainModel");
+
+    // R2 P0-3: Transactional multi-shard commit rolls back ALL live shards if any shard swap fails!
+    {
+      const fs::path tx_dir = reg_dir / "atomic_tx";
+      fs::create_directories(tx_dir, ec);
+      const fs::path s1_live = tx_dir / "m-00001-of-00002.gguf";
+      const fs::path s2_live = tx_dir / "m-00002-of-00002.gguf";
+      const fs::path s1_new  = tx_dir / "m-00001-of-00002.gguf.bxd_dl";
+      const fs::path s2_new  = tx_dir / "m-00002-of-00002.gguf.bxd_dl";
+      const fs::path bad_dst = tx_dir / "nonexistent_parent_dir" / "m-00002-of-00002.gguf";
+      { std::ofstream o(s1_live, std::ios::binary); o << "OLD_SHARD_1"; }
+      { std::ofstream o(s2_live, std::ios::binary); o << "OLD_SHARD_2"; }
+      { std::ofstream o(s1_new,  std::ios::binary); o << "NEW_SHARD_1"; }
+      { std::ofstream o(s2_new,  std::ios::binary); o << "NEW_SHARD_2"; }
+      bool rolled_back = false;
+      try {
+        axd::cli::commit_staged_files_atomic({{s1_new, s1_live}, {s2_new, bad_dst}});
+      } catch (const std::exception&) {
+        rolled_back = true;
+      }
+      auto read_str = [](const fs::path& p) {
+        std::ifstream f(p, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+      };
+      AXD_EXPECT(rolled_back && read_str(s1_live) == "OLD_SHARD_1" && read_str(s2_live) == "OLD_SHARD_2" &&
+                     read_str(s1_new) == "NEW_SHARD_1",
+                 "R2 P0-3: commit_staged_files_atomic rolls back shard 1 if shard 2 fails (zero mixed versions)");
+
+      axd::cli::commit_staged_files_atomic({{s1_new, s1_live}, {s2_new, s2_live}});
+      AXD_EXPECT(read_str(s1_live) == "NEW_SHARD_1" && read_str(s2_live) == "NEW_SHARD_2",
+                 "R2 P0-3: commit_staged_files_atomic atomically commits all shards when every step succeeds");
+    }
 
     fs::remove_all(reg_dir, ec);
   }
@@ -5898,10 +5972,19 @@ void test_v040_live_gpu_batching_tp2_pp2_and_server() {
       std::this_thread::sleep_for(std::chrono::milliseconds(15));
       const auto [c_conc_load, r_conc_load] = http_once(
           "POST", "/v1/models/load", "Authorization: Bearer bxd-secret-test-key\r\n",
-          R"({"model":"model-alpha"})");
+          R"({"model":"model-beta"})");
       init_th.join();
-      AXD_EXPECT(init_ok && init_err.empty() && c_conc_load == 200 && peak_concurrent_loads.load() == 1,
-                 "P1-4: Initial background load and concurrent Router Mode request serialize cleanly under swap_mu_");
+      AXD_EXPECT(init_ok && init_err.empty() && c_conc_load == 200 &&
+                     body_of(r_conc_load).find("\"model-beta\"") != std::string::npos &&
+                     peak_concurrent_loads.load() == 1,
+                 "P1-4: Initial background load (model-alpha) and concurrent Router load (model-beta) serialize cleanly under swap_mu_");
+
+      // Switch back to model-alpha for subsequent protocol checks:
+      const auto [c_back_a, r_back_a] = http_once(
+          "POST", "/v1/models/load", "Authorization: Bearer bxd-secret-test-key\r\n",
+          R"({"model":"model-alpha"})");
+      AXD_EXPECT(c_back_a == 200 && body_of(r_back_a).find("\"model-alpha\"") != std::string::npos,
+                 "Router Mode switches cleanly back to model-alpha");
 
       // P1-2: Verify /health reflects engine max_slots=2 (not capped to 1 by --parallel auto) and spec_window=24!
       const auto [c_ok, r_ok] = http_once("GET", "/health", "", "");

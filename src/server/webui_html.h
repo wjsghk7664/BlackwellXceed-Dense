@@ -217,7 +217,7 @@ try { chats = JSON.parse(localStorage.getItem("bxd_chats") || "[]"); } catch { c
 if (!Array.isArray(chats) || !chats.length) chats = [{ id: "c_" + Date.now(), title: "", messages: [] }];
 let activeChatId = chats[0].id;
 let pendingImages = [];
-let editingIdx = -1;
+let editingState = null;  // { chatId, index }
 let abortCtrl = null;
 let serverInfo = { model: "default", vision: false, max_context: 4096 };
 
@@ -239,13 +239,19 @@ function saveChats(){
     }
   }
 }
-function clearEditMode(){
-  editingIdx = -1;
+function clearEditMode(resetDraft = false){
+  editingState = null;
   const eb = $("editBanner");
   if (eb) eb.remove();
+  if (resetDraft) {
+    promptEl.value = "";
+    promptEl.style.height = "auto";
+    pendingImages = [];
+    renderImageStrip();
+  }
 }
-function showEditMode(idx){
-  editingIdx = idx;
+function showEditMode(chatId, idx){
+  editingState = { chatId, index: idx };
   let eb = $("editBanner");
   if (!eb) {
     eb = document.createElement("div");
@@ -259,10 +265,7 @@ function showEditMode(idx){
   cb.className = "msg-act";
   cb.textContent = lang === "ko" ? "취소" : "Cancel";
   cb.onclick = () => {
-    clearEditMode();
-    promptEl.value = "";
-    pendingImages = [];
-    renderImageStrip();
+    clearEditMode(true);
   };
   eb.appendChild(cb);
 }
@@ -275,6 +278,7 @@ function applyI18n(){
   $("themeBtn").textContent = theme === "dark" ? "Light" : "Dark";
   sendBtn.textContent = abortCtrl ? t("stop") : t("send");
   document.querySelectorAll("[data-i18n]").forEach(el => { el.textContent = t(el.dataset.i18n); });
+  if (editingState) showEditMode(editingState.chatId, editingState.index);
   renderChat();
 }
 
@@ -393,13 +397,18 @@ function wireCopyButtons(container, blocks){
     del.innerHTML = "&times;";
     del.onclick = e => {
       e.stopPropagation();
+      const deletingEdited = Boolean(editingState && editingState.chatId === c.id);
+      if (deletingEdited || c.id === activeChatId) {
+        clearEditMode(deletingEdited);
+      }
       chats = chats.filter(x => x.id !== c.id);
       if (!chats.length) chats.push({ id: "c_" + Date.now(), title: "", messages: [] });
       if (activeChatId === c.id) activeChatId = chats[0].id;
       saveChats(); renderSidebar(); renderChat();
     };
     item.onclick = () => {
-      clearEditMode();
+      if (editingState && editingState.chatId !== c.id) clearEditMode(true);
+      else if (c.id !== activeChatId) clearEditMode(Boolean(editingState));
       activeChatId = c.id;
       $("sidebar").classList.remove("open");
       renderSidebar(); renderChat();
@@ -437,7 +446,7 @@ function buildMsgNode(msg, idx){
       promptEl.value = msg.text || "";
       pendingImages = (msg.images || []).slice();
       renderImageStrip();
-      showEditMode(idx);
+      showEditMode(activeChat().id, idx);
       promptEl.focus();
     };
     acts.appendChild(edBtn);
@@ -447,6 +456,7 @@ function buildMsgNode(msg, idx){
     rgBtn.textContent = t("regen");
     rgBtn.onclick = () => {
       if (abortCtrl) return;
+      clearEditMode(Boolean(editingState));
       activeChat().messages.pop();
       saveChats(); renderChat();
       runAssistantTurn();
@@ -756,9 +766,11 @@ function sendOrStop(){
   const text = promptEl.value.trim();
   if (!text && !pendingImages.length) return;
   const c = activeChat();
-  if (editingIdx >= 0 && editingIdx < c.messages.length){
-    c.messages = c.messages.slice(0, editingIdx);
-    clearEditMode();
+  if (editingState && editingState.chatId === c.id && editingState.index >= 0 && editingState.index < c.messages.length){
+    c.messages = c.messages.slice(0, editingState.index);
+    clearEditMode(false);
+  } else if (editingState && editingState.chatId !== c.id) {
+    clearEditMode(false);
   }
   if (!c.title) c.title = (text || "Image chat").slice(0, 34);
   c.messages.push({ role: "user", text, images: pendingImages.slice() });
@@ -797,7 +809,7 @@ $("attachBtn").onclick = () => $("imgFile").click();
 $("imgFile").onchange = e => { addImageFiles(e.target.files || []); e.target.value = ""; };
 $("maxTok").onchange = () => { $("maxTok").dataset.touched = "1"; };
 $("newChatBtn").onclick = () => {
-  clearEditMode();
+  clearEditMode(Boolean(editingState));
   const nc = { id: "c_" + Date.now(), title: "", messages: [] };
   chats.unshift(nc); activeChatId = nc.id;
   saveChats(); renderSidebar(); renderChat();

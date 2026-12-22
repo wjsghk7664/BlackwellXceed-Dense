@@ -20,7 +20,9 @@
 #if defined(_WIN32)
 #include <windows.h>
 #else
+#include <cerrno>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -792,7 +794,8 @@ HfRepoSpec parse_hf_spec(std::string_view raw, bool allow_bare) {
 GgufRole classify_gguf_role(const std::filesystem::path& path,
                             std::string* out_arch,
                             std::string* out_quant_hint) {
-  const std::string fn_low = to_lower_ascii(vx::platform::path_to_utf8(path.filename()));
+  std::string fn_low = to_lower_ascii(vx::platform::path_to_utf8(path.filename()));
+  if (fn_low.ends_with(".bxd_dl")) fn_low.resize(fn_low.size() - 7);
   if (out_quant_hint) *out_quant_hint = infer_quant_hint_from_name(fn_low);
 
   // Peek lightweight GGUF header metadata (read-only mmap; touches header only).
@@ -1049,6 +1052,147 @@ std::string sha256_file_hex(const std::filesystem::path& path) {
   return ctx.finish_hex();
 }
 
+namespace {
+
+class RepoPullLock {
+ public:
+  explicit RepoPullLock(const fs::path& repo_dir) {
+    const fs::path lock_path = repo_dir / ".bxd_pull.lock";
+#if defined(_WIN32)
+    h_ = CreateFileW(lock_path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                     FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                     FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h_ == INVALID_HANDLE_VALUE) {
+      vx::fail("bxd pull: failed opening repo lock '{}'", vx::platform::path_to_utf8(lock_path));
+    }
+    OVERLAPPED ov{};
+    if (!LockFileEx(h_, LOCKFILE_EXCLUSIVE_LOCK, 0, MAXDWORD, MAXDWORD, &ov)) {
+      CloseHandle(h_);
+      h_ = INVALID_HANDLE_VALUE;
+      vx::fail("bxd pull: failed acquiring repo lock '{}'", vx::platform::path_to_utf8(lock_path));
+    }
+#else
+    fd_ = ::open(lock_path.c_str(), O_CREAT | O_RDWR, 0644);
+    if (fd_ < 0) {
+      vx::fail("bxd pull: failed opening repo lock '{}'", vx::platform::path_to_utf8(lock_path));
+    }
+    while (::flock(fd_, LOCK_EX) != 0) {
+      if (errno == EINTR) continue;
+      ::close(fd_);
+      fd_ = -1;
+      vx::fail("bxd pull: failed acquiring repo lock '{}'", vx::platform::path_to_utf8(lock_path));
+    }
+#endif
+  }
+
+  ~RepoPullLock() {
+#if defined(_WIN32)
+    if (h_ != INVALID_HANDLE_VALUE) {
+      OVERLAPPED ov{};
+      (void)UnlockFileEx(h_, 0, MAXDWORD, MAXDWORD, &ov);
+      CloseHandle(h_);
+    }
+#else
+    if (fd_ >= 0) {
+      (void)::flock(fd_, LOCK_UN);
+      ::close(fd_);
+    }
+#endif
+  }
+
+  RepoPullLock(const RepoPullLock&) = delete;
+  RepoPullLock& operator=(const RepoPullLock&) = delete;
+
+ private:
+#if defined(_WIN32)
+  HANDLE h_ = INVALID_HANDLE_VALUE;
+#else
+  int fd_ = -1;
+#endif
+};
+
+bool replace_file_no_predelete(const fs::path& src, const fs::path& dst, std::string& err_msg) {
+#if defined(_WIN32)
+  if (MoveFileExW(src.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0) {
+    return true;
+  }
+  err_msg = "MoveFileExW error " + std::to_string(GetLastError());
+  return false;
+#else
+  if (::rename(src.c_str(), dst.c_str()) == 0) return true;
+  err_msg = std::strerror(errno);
+  return false;
+#endif
+}
+
+}  // namespace
+
+void commit_staged_files_atomic(const std::vector<std::pair<fs::path, fs::path>>& swaps) {
+  if (swaps.empty()) return;
+  std::error_code ec;
+  for (const auto& [tmp_p, dst_p] : swaps) {
+    (void)dst_p;
+    if (!fs::is_regular_file(tmp_p, ec)) {
+      vx::fail("bxd pull: staged file '{}' missing before atomic commit", vx::platform::path_to_utf8(tmp_p));
+    }
+  }
+
+  // Single-file fast path: OS-native atomic replace with zero pre-delete window.
+  if (swaps.size() == 1) {
+    std::string err;
+    if (!replace_file_no_predelete(swaps[0].first, swaps[0].second, err)) {
+      vx::fail("bxd pull: failed committing '{}' -> '{}': {}",
+               vx::platform::path_to_utf8(swaps[0].first), vx::platform::path_to_utf8(swaps[0].second), err);
+    }
+    return;
+  }
+
+  // Multi-file transactional commit: move every existing target to a sibling `.bxd_bak` backup first,
+  // move every staged file into place, and roll back 100% of both backups & moved files if ANY step fails!
+  std::vector<std::pair<fs::path, fs::path>> backups;   // {dst, bak}
+  std::vector<std::pair<fs::path, fs::path>> committed; // {tmp, dst}
+
+  auto rollback_all = [&]() {
+    std::string ign;
+    for (auto it = committed.rbegin(); it != committed.rend(); ++it) {
+      (void)replace_file_no_predelete(it->second, it->first, ign);
+    }
+    for (auto it = backups.rbegin(); it != backups.rend(); ++it) {
+      (void)replace_file_no_predelete(it->second, it->first, ign);
+    }
+  };
+
+  for (const auto& [tmp_p, dst_p] : swaps) {
+    (void)tmp_p;
+    if (fs::exists(dst_p, ec)) {
+      fs::path bak_p = dst_p;
+      bak_p += ".bxd_bak";
+      std::string err;
+      if (!replace_file_no_predelete(dst_p, bak_p, err)) {
+        rollback_all();
+        vx::fail("bxd pull: failed backing up '{}' before multi-file commit: {}",
+                 vx::platform::path_to_utf8(dst_p), err);
+      }
+      backups.emplace_back(dst_p, bak_p);
+    }
+  }
+
+  for (const auto& [tmp_p, dst_p] : swaps) {
+    std::string err;
+    if (!replace_file_no_predelete(tmp_p, dst_p, err)) {
+      rollback_all();
+      vx::fail("bxd pull: failed committing '{}' -> '{}' (rolled back previous cached files): {}",
+               vx::platform::path_to_utf8(tmp_p), vx::platform::path_to_utf8(dst_p), err);
+    }
+    committed.emplace_back(tmp_p, dst_p);
+  }
+
+  for (const auto& [dst_p, bak_p] : backups) {
+    (void)dst_p;
+    fs::remove(bak_p, ec);
+  }
+}
+
 DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) {
   if (!spec.valid) vx::fail("pull_hf_model: invalid HuggingFace repo spec");
   const fs::path cache_root = opts.cache_dir.empty() ? default_bxd_cache_dir() : opts.cache_dir;
@@ -1058,6 +1202,9 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
   if (ec) {
     vx::fail("bxd pull: cannot create cache directory '{}': {}", vx::platform::path_to_utf8(repo_dir), ec.message());
   }
+
+  // Serialize concurrent `bxd pull` invocations targeting the same cached repository:
+  RepoPullLock repo_lock(repo_dir);
 
   std::string token = opts.hf_token;
   if (token.empty()) token = getenv_str("HF_TOKEN");
@@ -1132,36 +1279,37 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
     vx::fail("bxd pull: repository '{}' contains no top-level .gguf files", spec.repo_id());
   }
 
-  // Filter `.gguf` files when `:filter` is provided (requiring at least one matching MainModel!).
+  // Filter `.gguf` files when `:filter` is provided.
+  // Never prematurely disqualify a filter-matching file solely because its name contains `lora`/`vision`/`dflash`
+  // (e.g., `llama3-lora-merged-Q4_K_M.gguf` is a valid MainModel!) — instead verify actual GGUF header metadata
+  // after staging and BEFORE committing anything to live cache!
   std::vector<RemoteFile> selected;
+  std::set<std::string> filter_matched_names;
   if (!spec.filter.empty()) {
     const std::string fl = to_lower_ascii(spec.filter);
-    bool matched_main = false;
-    std::string avail_mains;
+    std::string avail_files;
     for (const auto& rf : gguf_files) {
+      if (!avail_files.empty()) avail_files += ", ";
+      avail_files += rf.local_name;
       const std::string low = to_lower_ascii(rf.local_name);
+      const bool matches_filter = (low.find(fl) != std::string::npos);
       const bool is_main_preset =
           (low.find("win16g-dflash") != std::string::npos || low.find("win12g-dflash") != std::string::npos ||
            low.find("win16g_dflash") != std::string::npos || low.find("win12g_dflash") != std::string::npos);
-      const bool is_comp = ((!is_main_preset && (low.find("dflash") != std::string::npos ||
-                                                 low.find("drafter") != std::string::npos)) ||
-                            low.find("mmproj") != std::string::npos ||
-                            low.find("vision") != std::string::npos ||
-                            low.find("lora") != std::string::npos);
-      if (!is_comp) {
-        if (!avail_mains.empty()) avail_mains += ", ";
-        avail_mains += rf.local_name;
-      }
-      if (low.find(fl) != std::string::npos) {
+      const bool likely_comp = ((!is_main_preset && (low.find("dflash") != std::string::npos ||
+                                                     low.find("drafter") != std::string::npos)) ||
+                                low.find("mmproj") != std::string::npos ||
+                                low.find("vision") != std::string::npos);
+      if (matches_filter) {
         selected.push_back(rf);
-        if (!is_comp) matched_main = true;
-      } else if (is_comp) {
+        filter_matched_names.insert(rf.local_name);
+      } else if (likely_comp) {
         selected.push_back(rf);
       }
     }
-    if (!matched_main) {
-      vx::fail("bxd pull: no main GGUF model matching ':{}' in '{}' (available: {})",
-               spec.filter, spec.repo_id(), avail_mains.empty() ? "none" : avail_mains);
+    if (filter_matched_names.empty()) {
+      vx::fail("bxd pull: no GGUF file matching ':{}' in '{}' (available: {})",
+               spec.filter, spec.repo_id(), avail_files.empty() ? "none" : avail_files);
     }
   } else {
     selected = gguf_files;
@@ -1195,23 +1343,16 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
     }
   };
 
-  auto finalize_atomic = [&](const fs::path& tmp_p, const fs::path& dst_p) {
-    if (fs::exists(dst_p, ec)) fs::remove(dst_p, ec);
-    fs::rename(tmp_p, dst_p, ec);
-    if (ec) {
-      vx::fail("bxd pull: failed finalizing '{}' -> '{}': {}",
-               vx::platform::path_to_utf8(tmp_p), vx::platform::path_to_utf8(dst_p), ec.message());
-    }
-  };
+  std::vector<std::pair<fs::path, fs::path>> staged_swaps;
+  std::unordered_map<std::string, fs::path> staged_or_live_path;
 
-  // Always refresh SHA256SUMS.txt from the latest revision (never skip by file size!) so upstream updates validate cleanly.
+  // Always refresh SHA256SUMS.txt into staging first (do NOT overwrite live cache until all shards pass!):
   std::unordered_map<std::string, std::string> expected_sha;
   if (has_sha_file) {
     const fs::path sha_dst = repo_dir / vx::platform::utf8_path(sha_file.local_name);
     const fs::path sha_tmp = repo_dir / vx::platform::utf8_path(sha_file.local_name + ".bxd_dl");
     fetch_to_temp(sha_file, sha_tmp, /*allow_resume=*/false);
-    finalize_atomic(sha_tmp, sha_dst);
-    std::ifstream sf(sha_dst);
+    std::ifstream sf(sha_tmp);
     std::string line;
     while (std::getline(sf, line)) {
       const std::string t = trim_ws(line);
@@ -1222,8 +1363,10 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
       if (fname.starts_with("./")) fname = fname.substr(2);
       expected_sha[fname] = hex;
     }
+    staged_swaps.emplace_back(sha_tmp, sha_dst);
   }
 
+  // Stage & verify EVERY selected file (including all split shards) BEFORE mutating any live cached file!
   for (const auto& rf : selected) {
     const fs::path dst = repo_dir / vx::platform::utf8_path(rf.local_name);
     const auto sha_it = expected_sha.find(rf.local_name);
@@ -1243,30 +1386,71 @@ DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts) 
         if (!opts.quiet) {
           std::printf("[HUB] Cached: %s (%.2f MiB)\n", rf.local_name.c_str(), static_cast<double>(rf.size) / 1048576.0);
         }
+        staged_or_live_path[rf.local_name] = dst;
         continue;
       }
     }
 
-    // Download to temp file and verify SHA-256 BEFORE replacing any existing cached GGUF!
     const fs::path dl_tmp = repo_dir / vx::platform::utf8_path(rf.local_name + ".bxd_dl");
-    if (fs::is_regular_file(dl_tmp, ec) && rf.size > 0 && fs::file_size(dl_tmp, ec) > rf.size) {
-      fs::remove(dl_tmp, ec);
-    }
-    fetch_to_temp(rf, dl_tmp, /*allow_resume=*/true);
-    if (has_expected_sha) {
-      if (!opts.quiet) {
-        std::printf("[HUB] Verifying SHA-256: %s...\n", rf.local_name.c_str());
-        std::fflush(stdout);
-      }
-      const std::string got = sha256_file_hex(dl_tmp);
-      if (got != sha_it->second) {
+    bool already_staged_ok = false;
+    if (fs::is_regular_file(dl_tmp, ec) && rf.size > 0) {
+      const uint64_t tmp_sz = fs::file_size(dl_tmp, ec);
+      if (tmp_sz > rf.size) {
         fs::remove(dl_tmp, ec);
-        vx::fail("bxd pull: SHA-256 mismatch on '{}' (expected {}, got {}); previous cached file preserved",
-                 rf.local_name, sha_it->second, got);
+      } else if (tmp_sz == rf.size) {
+        // Avoid HTTP 416 Range Not Satisfiable on `curl -C -` when a staged file from an interrupted
+        // multi-shard pull is already complete: verify SHA-256 directly, or discard and re-fetch cleanly.
+        if (has_expected_sha && sha256_file_hex(dl_tmp) == sha_it->second) {
+          already_staged_ok = true;
+        } else {
+          fs::remove(dl_tmp, ec);
+        }
       }
     }
-    finalize_atomic(dl_tmp, dst);
+    if (!already_staged_ok) {
+      fetch_to_temp(rf, dl_tmp, /*allow_resume=*/true);
+      if (has_expected_sha) {
+        if (!opts.quiet) {
+          std::printf("[HUB] Verifying SHA-256: %s...\n", rf.local_name.c_str());
+          std::fflush(stdout);
+        }
+        const std::string got = sha256_file_hex(dl_tmp);
+        if (got != sha_it->second) {
+          fs::remove(dl_tmp, ec);
+          vx::fail("bxd pull: SHA-256 mismatch on '{}' (expected {}, got {}); previous cached files preserved",
+                   rf.local_name, sha_it->second, got);
+        }
+      }
+    }
+    staged_swaps.emplace_back(dl_tmp, dst);
+    staged_or_live_path[rf.local_name] = dl_tmp;
   }
+
+  // If explicit `:filter` was specified, verify via REAL GGUF header metadata (before committing!) that at least
+  // one filter-matching file is a genuine MainModel (never silently accepting adapter/vision-only matches,
+  // while properly accepting merged models whose filename happens to include `lora`/`vision`/`dflash`).
+  if (!spec.filter.empty()) {
+    bool verified_main = false;
+    for (const auto& fn : filter_matched_names) {
+      const auto it = staged_or_live_path.find(fn);
+      if (it == staged_or_live_path.end()) continue;
+      if (classify_gguf_role(it->second) == GgufRole::MainModel) {
+        verified_main = true;
+        break;
+      }
+    }
+    if (!verified_main) {
+      for (const auto& [tmp_p, dst_p] : staged_swaps) {
+        (void)dst_p;
+        fs::remove(tmp_p, ec);
+      }
+      vx::fail("bxd pull: files matching ':{}' in '{}' do not include a main GGUF model (GGUF header check failed)",
+               spec.filter, spec.repo_id());
+    }
+  }
+
+  // Atomically commit all verified staged files (all split shards + companions + SHA256SUMS.txt) together!
+  commit_staged_files_atomic(staged_swaps);
 
   return discover_model_bundle(repo_dir, 0, spec.filter);
 }
@@ -1283,8 +1467,14 @@ bool remove_cached_bundle(std::string_view query, const std::filesystem::path& c
 
   std::string q = trim_ws(query);
   if (q.empty()) return false;
-  if (q.starts_with("hf://")) q = q.substr(5);
-  else if (q.starts_with("hf:")) q = q.substr(3);
+  bool is_hf_prefix = false;
+  if (q.starts_with("hf://")) { q = q.substr(5); is_hf_prefix = true; }
+  else if (q.starts_with("hf:")) { q = q.substr(3); is_hf_prefix = true; }
+  // Only an explicit repository specifier (`hf:org/repo`, `org/repo`, or `org__repo` cache slug)
+  // is permitted to remove an entire repository directory! Plain model IDs (e.g. `gemma4`) NEVER
+  // wipe a folder that happens to share the model ID name.
+  const bool explicit_repo_query = is_hf_prefix || (q.find('/') != std::string::npos) || (q.find("__") != std::string::npos);
+
   std::string q_slug = q;
   if (const size_t sl = q_slug.find('/'); sl != std::string::npos) {
     q_slug.replace(sl, 1, "__");
@@ -1292,32 +1482,23 @@ bool remove_cached_bundle(std::string_view query, const std::filesystem::path& c
   const std::string q_low = to_lower_ascii(q);
   const std::string q_slug_low = to_lower_ascii(q_slug);
 
-  // First try exact repo directory match inside `root`:
-  for (const auto& ent : fs::directory_iterator(root, ec)) {
-    if (!ent.is_directory(ec)) continue;
-    const std::string dn = to_lower_ascii(vx::platform::path_to_utf8(ent.path().filename()));
-    if (dn == q_low || dn == q_slug_low) {
-      fs::remove_all(ent.path(), ec);
-      return !ec;
+  if (explicit_repo_query) {
+    for (const auto& ent : fs::directory_iterator(root, ec)) {
+      if (!ent.is_directory(ec)) continue;
+      const std::string dn = to_lower_ascii(vx::platform::path_to_utf8(ent.path().filename()));
+      if (dn == q_low || dn == q_slug_low) {
+        fs::remove_all(ent.path(), ec);
+        return !ec;
+      }
     }
   }
 
-  // Fallback: match by discovered bundle ID.
-  // Distinguish multi-model repos from single-model repos: ONLY remove the specific model's GGUF
-  // (and its split shards) when sibling MainModels share the repo directory!
+  // Model-ID removal: strictly remove ONLY the matching MainModel's GGUF file (and its split shards),
+  // preserving sibling models and any shared files in the directory. Remove the folder ONLY if completely empty.
   const auto bundles = discover_all_models_in_dirs({root}, 0);
   for (const auto& b : bundles) {
     if (to_lower_ascii(b.id) == q_low) {
       const fs::path sd = vx::platform::utf8_path(b.source_dir);
-      const auto dir_entries = scan_gguf_entries_in_dir(sd);
-      int main_count = 0;
-      for (const auto& de : dir_entries) {
-        if (de.role == GgufRole::MainModel) ++main_count;
-      }
-      if (main_count <= 1 && sd != root && sd.parent_path() == root) {
-        fs::remove_all(sd, ec);
-        return !ec;
-      }
       const std::string main_fn = vx::platform::path_to_utf8(b.main_path.filename());
       const SplitNameInfo target_si = parse_split_gguf_name(main_fn);
       bool removed_any = false;
@@ -1333,6 +1514,10 @@ bool remove_cached_bundle(std::string_view query, const std::filesystem::path& c
       } else {
         std::error_code rec;
         removed_any = fs::remove(b.main_path, rec) && !rec;
+      }
+      if (removed_any && sd != root && sd.parent_path() == root) {
+        std::error_code eec;
+        if (fs::is_empty(sd, eec) && !eec) (void)fs::remove(sd, eec);
       }
       return removed_any;
     }

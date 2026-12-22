@@ -127,12 +127,14 @@ int recommend_max_parallel_slots(const model::DenseModelSpec& model,
                                  const HardwareEnvelope& hw,
                                  const PlanOptions& base_opts,
                                  const std::function<uint64_t(int)>& drafter_vram_for_slots = {},
-                                 int max_cap = 64);
+                                 int max_cap = 64,
+                                 const std::function<bool(int)>& extra_fit_check = {});
 int recommend_auto_context_length(const model::DenseModelSpec& model,
                                   const HardwareEnvelope& hw,
                                   const PlanOptions& base_opts,
                                   const std::function<uint64_t(int)>& drafter_vram_for_ctx = {},
-                                  int preferred_cap = 65536);
+                                  int preferred_cap = 65536,
+                                  const std::function<bool(int)>& extra_fit_check = {});
 
 struct Tp2SplitDecision {
   float ratio0 = 0.5f;              // Exact split ratio [0.10, 0.90] for GPU0 (GPU1 gets 1 - ratio0)

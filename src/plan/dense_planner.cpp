@@ -821,12 +821,14 @@ int recommend_max_parallel_slots(const model::DenseModelSpec& m,
                                  const HardwareEnvelope& hw,
                                  const PlanOptions& base_opts,
                                  const std::function<uint64_t(int)>& drafter_vram_for_slots,
-                                 int max_cap) {
+                                 int max_cap,
+                                 const std::function<bool(int)>& extra_fit_check) {
   const int cap = std::clamp(max_cap, 1, 128);
   const uint64_t safety_headroom = hw.is_unified
                                        ? (2048ull << 20)
                                        : (hw.is_wddm ? (768ull << 20) : (512ull << 20));
   auto fits_slots = [&](int cand) -> bool {
+    if (extra_fit_check && !extra_fit_check(cand)) return false;
     PlanOptions po = base_opts;
     po.parallel_slots = cand;
     if (drafter_vram_for_slots) {
@@ -855,7 +857,8 @@ int recommend_auto_context_length(const model::DenseModelSpec& m,
                                   const HardwareEnvelope& hw,
                                   const PlanOptions& base_opts,
                                   const std::function<uint64_t(int)>& drafter_vram_for_ctx,
-                                  int preferred_cap) {
+                                  int preferred_cap,
+                                  const std::function<bool(int)>& extra_fit_check) {
   const int model_max = (m.ctx_train > 0) ? m.ctx_train : 131072;
   const int hw_cap = hw.is_unified
                          ? 131072
@@ -865,6 +868,7 @@ int recommend_auto_context_length(const model::DenseModelSpec& m,
                                        ? (2048ull << 20)
                                        : (hw.is_wddm ? (512ull << 20) : (384ull << 20));
   auto fits_ctx = [&](int cand, bool require_full_vram) -> bool {
+    if (extra_fit_check && !extra_fit_check(cand)) return false;
     PlanOptions po = base_opts;
     po.max_context = cand;
     if (drafter_vram_for_ctx) {
@@ -889,6 +893,13 @@ int recommend_auto_context_length(const model::DenseModelSpec& m,
   for (int c : {16384, 8192, 4096}) {
     if (c > upper) continue;
     if (fits_ctx(c, /*require_full_vram=*/false)) return c;
+  }
+  // Pass 3 (per-GPU constrained modes like heterogeneous TP=2): probe smaller valid context tiers before fallback.
+  if (extra_fit_check) {
+    for (int c : {2048, 1024, 512, 256, 128}) {
+      if (c > model_max) continue;
+      if (fits_ctx(c, /*require_full_vram=*/false)) return c;
+    }
   }
   return std::min(4096, model_max);
 }

@@ -779,12 +779,14 @@ struct HybridDenseEngine::Tp2Impl::State {
                                        int slots,
                                        uint64_t gpu0_extra_reserve,
                                        const std::vector<float>& user_split) {
-    if (!user_split.empty()) {
-      return plan::resolve_tp2_asymmetric_split(
-                 model_spec, max_ctx, kvm, slots, 0, 0.0, 0, 0.0, user_split, gpu0_extra_reserve, 0)
-          .ratio0;
+    if (same_dev) {
+      if (!user_split.empty()) {
+        return plan::resolve_tp2_asymmetric_split(
+                   model_spec, max_ctx, kvm, slots, 0, 0.0, 0, 0.0, user_split, gpu0_extra_reserve, 0)
+            .ratio0;
+      }
+      return 0.5f;
     }
-    if (same_dev) return 0.5f;
 
     size_t free0 = 0, tot0 = 0, free1 = 0, tot1 = 0;
     int clk0 = 0, bus0 = 0, clk1 = 0, bus1 = 0;
@@ -803,10 +805,19 @@ struct HybridDenseEngine::Tp2Impl::State {
     // Approximate memory bandwidth in GB/s from CUDA attributes (same units on both GPUs; ratio is exact).
     const double bw0 = (clk0 > 0 && bus0 > 0) ? (2.0 * static_cast<double>(clk0) * (static_cast<double>(bus0) / 8.0) / 1e6) : 0.0;
     const double bw1 = (clk1 > 0 && bus1 > 0) ? (2.0 * static_cast<double>(clk1) * (static_cast<double>(bus1) / 8.0) / 1e6) : 0.0;
-    return plan::resolve_tp2_asymmetric_split(
-               model_spec, max_ctx, kvm, slots, static_cast<uint64_t>(free0), bw0,
-               static_cast<uint64_t>(free1), bw1, user_split, gpu0_extra_reserve, 0)
-        .ratio0;
+    const auto dec = plan::resolve_tp2_asymmetric_split(
+        model_spec, max_ctx, kvm, slots, static_cast<uint64_t>(free0), bw0,
+        static_cast<uint64_t>(free1), bw1, user_split, gpu0_extra_reserve, 0);
+    if (!dec.fits_both_gpus) {
+      const double g = 1073741824.0;
+      vx::fail("TP2: model + KV (ctx={}, slots={}, kv={}, split={:.0f}:{:.0f}) exceeds per-GPU free VRAM "
+               "(GPU{}: est {:.2f} GiB / free {:.2f} GiB, GPU{}: est {:.2f} GiB / free {:.2f} GiB); "
+               "try --kv-nvfp4, smaller --ctx, --tensor-split auto, or --pp",
+               max_ctx, slots, vx::kv_mode_name(kvm), dec.ratio0 * 100.0f, (1.0f - dec.ratio0) * 100.0f,
+               d0, static_cast<double>(dec.est_gpu0_bytes) / g, static_cast<double>(free0) / g,
+               d1, static_cast<double>(dec.est_gpu1_bytes) / g, static_cast<double>(free1) / g);
+    }
+    return dec.ratio0;
   }
 
   void init(const ref::RawDenseWeights& rw) {
