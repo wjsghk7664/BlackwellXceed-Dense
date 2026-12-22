@@ -3259,12 +3259,26 @@ struct MultiSlotSpecScheduler::Impl {
       auto& sl = slots[static_cast<size_t>(s)];
       init_slot_common_state(sl, item.req, item.comp_idx, item.fork_count);
 
-      const int max_match = engine::clamp_gemma4_boundary_outside_mm_spans(
+      int match_cap = engine::clamp_gemma4_boundary_outside_mm_spans(
           target.spec().family, std::max(0, prompt_len - 1), /*align_step=*/1, sl.cfg.mm_spans);
       int reuse_n = 0;
-      if (target.uses_paged_kv() && max_match >= engine::kKvPageTokens) {
-        const auto pm = target.match_and_bind_slot_prefix(s, item.req->prompt, sl.cfg.pos_mm_hashes, max_match);
-        reuse_n = pm.matched_tokens;
+      if (target.uses_paged_kv() && match_cap >= engine::kKvPageTokens) {
+        while (match_cap >= engine::kKvPageTokens) {
+          const auto pm = target.match_and_bind_slot_prefix(s, item.req->prompt, sl.cfg.pos_mm_hashes, match_cap);
+          const int safe_reuse = engine::clamp_gemma4_boundary_outside_mm_spans(
+              target.spec().family, pm.matched_tokens, engine::kKvPageTokens, sl.cfg.mm_spans);
+          if (safe_reuse == pm.matched_tokens) {
+            reuse_n = pm.matched_tokens;
+            break;
+          }
+          // Page-aligned Radix hit landed inside a Gemma 4 bidirectional vision block: unbind and retry below it.
+          target.release_slot(s);
+          if (safe_reuse < engine::kKvPageTokens) {
+            reuse_n = 0;
+            break;
+          }
+          match_cap = safe_reuse;
+        }
         if (reuse_n > 0 && dflash != nullptr) {
           (void)dflash->restore_slot_swa_snapshot(
               s, std::span<const int32_t>(item.req->prompt.data(), static_cast<size_t>(reuse_n)));
@@ -3275,12 +3289,14 @@ struct MultiSlotSpecScheduler::Impl {
           return (static_cast<size_t>(idx) < v.size()) ? v[static_cast<size_t>(idx)] : 0ull;
         };
         int lcp = 0;
-        const int lim = std::min(max_match, static_cast<int>(nonpaged_cached_tokens.size()));
+        const int lim = std::min(match_cap, static_cast<int>(nonpaged_cached_tokens.size()));
         while (lcp < lim &&
                nonpaged_cached_tokens[static_cast<size_t>(lcp)] == item.req->prompt[static_cast<size_t>(lcp)] &&
                mm_at(nonpaged_cached_mm_hashes, lcp) == mm_at(sl.cfg.pos_mm_hashes, lcp)) {
           ++lcp;
         }
+        lcp = engine::clamp_gemma4_boundary_outside_mm_spans(
+            target.spec().family, lcp, /*align_step=*/1, sl.cfg.mm_spans);
         if (lcp > 0 && target.can_reuse_kv_prefix(lcp) &&
             (!dflash || dflash->can_reuse_kv_prefix(lcp))) {
           target.truncate_slot(0, lcp);
@@ -3438,8 +3454,11 @@ struct MultiSlotSpecScheduler::Impl {
       for (const auto& sp : sl.cfg.mm_spans) {
         if (sp.num_tokens <= 0) continue;
         if (static_cast<size_t>(sp.num_tokens) > phys_cap) {
-          vx::fail("MultiSlotSpecScheduler: Gemma 4 image span ({} tokens) exceeds per-slot prefill capacity ({})",
-                   sp.num_tokens, phys_cap);
+          fail_slot(chosen,
+                    "Gemma 4 image span (" + std::to_string(sp.num_tokens) +
+                        " tokens) exceeds per-slot prefill capacity (" + std::to_string(phys_cap) + ")",
+                    /*kv_exh=*/false);
+          return true;
         }
         // When `cur_off` begins at or inside a bidirectional Gemma 4 image span, expand scheduling budget up to
         // physical capacity so the entire image block is ingested atomically in ONE chunk.
@@ -3483,8 +3502,12 @@ struct MultiSlotSpecScheduler::Impl {
         const int sp_hi = sp.token_offset + sp.num_tokens;
         const bool overlaps = (std::max(cur_off, sp_lo) < std::min(chunk_end, sp_hi));
         if (overlaps && (cur_off > sp_lo || chunk_end < sp_hi)) {
-          vx::fail("MultiSlotSpecScheduler: Gemma 4 image span [{}, {}) would be split by prefill chunk [{}, {})",
-                   sp_lo, sp_hi, cur_off, chunk_end);
+          fail_slot(chosen,
+                    "Gemma 4 image span [" + std::to_string(sp_lo) + ", " + std::to_string(sp_hi) +
+                        ") would be split by prefill chunk [" + std::to_string(cur_off) + ", " +
+                        std::to_string(chunk_end) + ")",
+                    /*kv_exh=*/false);
+          return true;
         }
       }
     }

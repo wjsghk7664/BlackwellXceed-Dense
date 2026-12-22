@@ -683,7 +683,9 @@ def main():
 
     _validate_final_output_paths(final_paths)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_paths = [fp.with_name(f"{fp.name}.tmp.{os.getpid()}") for fp in final_paths]
+    run_stamp = f"{os.getpid()}_{int(time.time() * 1e6)}"
+    tmp_paths = [fp.with_name(f"{fp.name}.bxd_tmp_{run_stamp}_{s_idx}") for s_idx, fp in enumerate(final_paths)]
+    created_tmp_paths = []
     t0 = time.time()
     file_cache = {}
     vtq_sqnr_sum, vtq_count, nvfp4_copied, nvfp4_quantized = 0.0, 0, 0, 0
@@ -707,7 +709,8 @@ def main():
             else:
                 shard_kvs.extend(kv for kv in kvs if kv[0] in ("general.architecture", "general.alignment"))
 
-            with open(tmp_paths[s_idx], "wb", buffering=16 * 1024 * 1024) as out:
+            with open(tmp_paths[s_idx], "xb", buffering=16 * 1024 * 1024) as out:
+                created_tmp_paths.append(tmp_paths[s_idx])
                 hdr_buf = bytearray()
                 hdr_buf += b"GGUF"
                 hdr_buf += struct.pack("<IQQ", 3, len(sub_plan), len(shard_kvs))
@@ -855,7 +858,7 @@ def main():
                 except OSError:
                     pass
     except Exception:
-        for tp in tmp_paths:
+        for tp in created_tmp_paths:
             if tp.exists():
                 try:
                     tp.unlink()

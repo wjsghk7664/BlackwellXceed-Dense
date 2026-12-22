@@ -3950,13 +3950,29 @@ void test_v040_host_paged_kv_nvfp4_ple_lora_split_and_ssrf() {
             1024, nullptr, [](std::ostream&) { vx::fail("simulated shard write failure"); }});
       }
     }
+    // Pre-existing `.tmp` file belonging to another run MUST NOT be deleted when shard 1 fails!
+    const fs::path preexist_tmp = vx::platform::utf8_path(vx::platform::path_to_utf8(v1_paths[1]) + ".tmp");
+    {
+      std::ofstream ptf(preexist_tmp, std::ios::binary);
+      ptf << "keep-preexisting-tmp";
+    }
     bool threw_fail = false;
     try {
       (void)vx::gguf::write_gguf_file_or_shards(base_p, kvs, bad_tensors, /*split_max_bytes=*/2048);
     } catch (const std::exception&) {
       threw_fail = true;
     }
-    AXD_EXPECT(threw_fail, "P0 #4: failing split GGUF overwrite throws cleanly");
+    std::string preexist_after;
+    {
+      std::ifstream ptr(preexist_tmp, std::ios::binary);
+      ptr >> preexist_after;
+    }
+    AXD_EXPECT(threw_fail && fs::exists(preexist_tmp) && preexist_after == "keep-preexisting-tmp",
+               "P0 #4 / R3 P0: failing split GGUF overwrite throws cleanly without deleting pre-existing .tmp files");
+    {
+      std::error_code rec;
+      fs::remove(preexist_tmp, rec);
+    }
     {
       const auto mf = vx::gguf::ModelFiles::open(v1_paths[0]);
       bool all_v1 = (mf.tensors().size() == 4);
@@ -4739,7 +4755,7 @@ void test_v040_live_gpu_batching_tp2_pp2_and_server() {
         {
           axd::engine::EngineConfig res_cfg;
           res_cfg.device = 0;
-          res_cfg.max_context = 512;  // 8 + 2 = 10 physical pages
+          res_cfg.max_context = 5120;  // 80 + 2 = 82 physical pages
           res_cfg.max_slots = 2;
           res_cfg.enable_paged_kv = true;
           res_cfg.kv_mode = vx::KvMode::F16;
@@ -4747,15 +4763,16 @@ void test_v040_live_gpu_batching_tp2_pp2_and_server() {
 
           axd::spec::MultiSlotSchedulerConfig sc_res;
           sc_res.max_parallel_slots = 2;
-          sc_res.prefill_chunk_tokens = 4;  // 448-tok prompt takes 112 ticks while slot A decodes >64 tokens!
+          sc_res.prefill_chunk_tokens = 64;  // 4,928-tok prompt takes 77 ticks while slot A decodes >64 tokens!
           axd::spec::MultiSlotSpecScheduler res_sched(res_eng, nullptr, sc_res);
 
-          std::vector<int32_t> p_a(128), p_b(448);
+          std::vector<int32_t> p_a(128), p_b(4928);
           for (int i = 0; i < 128; ++i) p_a[static_cast<size_t>(i)] = 5 + (i % 25);
-          for (int i = 0; i < 448; ++i) p_b[static_cast<size_t>(i)] = 35 + ((i * 7) % 25);
+          for (int i = 0; i < 4928; ++i) p_b[static_cast<size_t>(i)] = 35 + ((i * 7) % 25);
 
           axd::spec::SpecResult res_a{}, res_b{};
           bool done_a = false, done_b = false;
+          bool observed_concurrent_pf_and_dec = false;
           {
             axd::spec::BatchRequestSpec req_a;
             req_a.request_id = 901;
@@ -4768,8 +4785,8 @@ void test_v040_live_gpu_batching_tp2_pp2_and_server() {
               done_a = true;
             };
             res_sched.enqueue_request(std::move(req_a));
-            // Let request A finish prefill and enter Decoding (occupying 2 of 10 pages, leaving 8 free).
-            for (int t = 0; t < 40 && res_eng.slot_seq_len(0) < 128; ++t) {
+            // Let request A finish prefill and enter Decoding (occupying 2 of 82 pages, leaving 80 free).
+            for (int t = 0; t < 10 && res_eng.slot_seq_len(0) < 128; ++t) {
               (void)res_sched.step_tick();
             }
           }
@@ -4788,11 +4805,97 @@ void test_v040_live_gpu_batching_tp2_pp2_and_server() {
           }
           while (res_sched.has_active_work()) {
             (void)res_sched.step_tick();
+            const auto snaps = res_sched.slots_snapshot();
+            bool has_pf = false, has_dec = false;
+            for (const auto& sn : snaps) {
+              if (sn.phase == axd::spec::SlotRunPhase::Prefilling) has_pf = true;
+              if (sn.phase == axd::spec::SlotRunPhase::Decoding) has_dec = true;
+            }
+            if (has_pf && has_dec) observed_concurrent_pf_and_dec = true;
           }
-          AXD_EXPECT(done_a && done_b &&
+          AXD_EXPECT(done_a && done_b && observed_concurrent_pf_and_dec &&
                          !res_b.failed && res_b.tokens.size() == 4 &&
                          (!res_a.failed || res_a.kv_exhausted),
-                     "P1-1: Long multi-tick prefill preserves reserved KV pages; concurrent decode eviction isolates victim without failing prefilling peer");
+                     "P1-1: Real concurrent prefill+decode preserves reserved KV pages and isolates decode victim without failing prefilling peer");
+        }
+
+        // PR #7 R3 P1: Gemma 4 consecutive images `[10,266)` + `[268,524)` Radix cache reuse MUST NOT start mid-image!
+        {
+          axd::engine::EngineConfig g4mm_cfg;
+          g4mm_cfg.device = 0;
+          g4mm_cfg.max_context = 1024;
+          g4mm_cfg.max_slots = 2;
+          g4mm_cfg.enable_paged_kv = true;
+          g4mm_cfg.kv_mode = vx::KvMode::F16;
+          axd::engine::HybridDenseEngine g4mm_eng(syn_ple, plan_f16, g4mm_cfg);
+
+          axd::spec::MultiSlotSchedulerConfig sc_g4;
+          sc_g4.max_parallel_slots = 2;
+          sc_g4.prefill_chunk_tokens = 512;
+          axd::spec::MultiSlotSpecScheduler g4_sched(g4mm_eng, nullptr, sc_g4);
+
+          const int embd = syn_ple.spec.n_embd;
+          std::vector<float> img1_emb(static_cast<size_t>(256 * embd), 0.05f);
+          std::vector<float> img2_emb(static_cast<size_t>(256 * embd), -0.05f);
+
+          std::vector<int32_t> p1(576, 12);
+          std::vector<uint64_t> h1(576, 0ull);
+          for (int i = 0; i < 576; ++i) p1[static_cast<size_t>(i)] = 10 + (i % 40);
+          for (int i = 10; i < 266; ++i) h1[static_cast<size_t>(i)] = 0xAA11223344556677ull;
+          for (int i = 268; i < 524; ++i) h1[static_cast<size_t>(i)] = 0xBB8899AABBCCDDEEull;
+
+          axd::spec::SpecResult r_mm1{}, r_mm2{}, r_peer{};
+          {
+            axd::spec::BatchRequestSpec b1;
+            b1.request_id = 951;
+            b1.prompt = p1;
+            b1.max_new_tokens = 2;
+            b1.eos_id = -1;
+            b1.cfg.window_size = 1;
+            b1.cfg.mm_spans = {
+                {10, 256, img1_emb.data(), embd, img1_emb.size()},
+                {268, 256, img2_emb.data(), embd, img2_emb.size()},
+            };
+            b1.cfg.pos_mm_hashes = h1;
+            b1.on_completion_done = [&](int, axd::spec::SpecResult&& r) { r_mm1 = std::move(r); };
+            g4_sched.enqueue_request(std::move(b1));
+            while (g4_sched.has_active_work()) (void)g4_sched.step_tick();
+          }
+          // Turn 2: 536-tok prompt with identical `[0..524)` images + different trailing text `[524..536)`,
+          // running concurrently with an unrelated peer request!
+          std::vector<int32_t> p2(p1.begin(), p1.begin() + 536);
+          for (int i = 524; i < 536; ++i) p2[static_cast<size_t>(i)] = 55;
+          std::vector<uint64_t> h2(h1.begin(), h1.begin() + 536);
+          {
+            axd::spec::BatchRequestSpec b2;
+            b2.request_id = 952;
+            b2.prompt = p2;
+            b2.max_new_tokens = 2;
+            b2.eos_id = -1;
+            b2.cfg.window_size = 1;
+            b2.cfg.mm_spans = {
+                {10, 256, img1_emb.data(), embd, img1_emb.size()},
+                {268, 256, img2_emb.data(), embd, img2_emb.size()},
+            };
+            b2.cfg.pos_mm_hashes = h2;
+            b2.on_completion_done = [&](int, axd::spec::SpecResult&& r) { r_mm2 = std::move(r); };
+            g4_sched.enqueue_request(std::move(b2));
+
+            axd::spec::BatchRequestSpec bp;
+            bp.request_id = 953;
+            bp.prompt = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+            bp.max_new_tokens = 2;
+            bp.eos_id = -1;
+            bp.cfg.window_size = 1;
+            bp.on_completion_done = [&](int, axd::spec::SpecResult&& r) { r_peer = std::move(r); };
+            g4_sched.enqueue_request(std::move(bp));
+
+            while (g4_sched.has_active_work()) (void)g4_sched.step_tick();
+          }
+          AXD_EXPECT(!r_mm1.failed && !r_mm2.failed && !r_peer.failed &&
+                         r_mm2.reused_prefix_tokens == 0 &&
+                         r_mm2.tokens.size() == 2 && r_peer.tokens.size() == 2,
+                     "R3 P1: Gemma 4 consecutive-image Radix reuse clamps actual matched_tokens outside images and never fails concurrent peer");
         }
       }
     }

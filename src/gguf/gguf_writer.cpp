@@ -1,6 +1,7 @@
 #include "gguf/gguf_writer.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -222,13 +223,20 @@ std::vector<fs::path> write_gguf_file_or_shards(
   const int n_shards = static_cast<int>(shard_ranges.size());
   if (n_shards > 65535) fail("write_gguf_file_or_shards: shard count {} exceeds GGUF uint16 limit", n_shards);
 
+  static std::atomic<uint64_t> g_tmp_run_seq{0};
+  const uint64_t run_seq = g_tmp_run_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+  const std::string run_stamp = std::to_string(platform::now_ns()) + "_" + std::to_string(run_seq);
+
   std::vector<fs::path> final_paths;
   std::vector<fs::path> tmp_paths;
+  std::vector<fs::path> created_tmp_paths;
   final_paths.reserve(static_cast<size_t>(n_shards));
   tmp_paths.reserve(static_cast<size_t>(n_shards));
+  created_tmp_paths.reserve(static_cast<size_t>(n_shards));
   for (int s = 0; s < n_shards; ++s) {
     const fs::path dst_p = (n_shards == 1) ? out_path : format_split_shard_path(out_path, s + 1, n_shards);
-    const fs::path tmp_p = platform::utf8_path(platform::path_to_utf8(dst_p) + ".tmp");
+    const fs::path tmp_p = platform::utf8_path(
+        platform::path_to_utf8(dst_p) + ".bxd_tmp_" + run_stamp + "_" + std::to_string(s));
     final_paths.push_back(dst_p);
     tmp_paths.push_back(tmp_p);
   }
@@ -292,8 +300,20 @@ std::vector<fs::path> write_gguf_file_or_shards(
         cur_off += tensors[t_begin + idx].nbytes;
       }
 
+      {
+        std::error_code ec;
+        const auto tst = fs::symlink_status(tmp_p, ec);
+        if (ec && ec != std::errc::no_such_file_or_directory) {
+          fail("write_gguf_file_or_shards: cannot inspect temp path '{}': {}",
+               platform::path_to_utf8(tmp_p), ec.message());
+        }
+        if (fs::exists(tst)) {
+          fail("write_gguf_file_or_shards: temp path '{}' already exists", platform::path_to_utf8(tmp_p));
+        }
+      }
       std::ofstream out(tmp_p, std::ios::binary | std::ios::trunc);
       if (!out) fail("write_gguf_file_or_shards: cannot open '{}' for writing", platform::path_to_utf8(tmp_p));
+      created_tmp_paths.push_back(tmp_p);
 
       out.write("GGUF", 4);
       write_u32(out, 3);
@@ -359,7 +379,7 @@ std::vector<fs::path> write_gguf_file_or_shards(
     std::vector<fs::path> backup_paths(final_paths.size());
     std::vector<bool> has_backup(final_paths.size(), false);
     std::vector<bool> placed_new(final_paths.size(), false);
-    const std::string bak_tag = ".bxd_bak_" + std::to_string(platform::now_ns());
+    const std::string bak_tag = ".bxd_bak_" + run_stamp;
 
     auto rollback_swaps = [&]() {
       std::error_code rec;
@@ -426,7 +446,7 @@ std::vector<fs::path> write_gguf_file_or_shards(
     }
   } catch (...) {
     std::error_code ec;
-    for (const auto& tp : tmp_paths) fs::remove(tp, ec);
+    for (const auto& tp : created_tmp_paths) fs::remove(tp, ec);
     throw;
   }
 
