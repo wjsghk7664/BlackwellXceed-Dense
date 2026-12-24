@@ -1,84 +1,165 @@
 <#
 .SYNOPSIS
-  BlackwellXceed-Dense (`bxd`) Windows x64 Installer (sm_120a Blackwell)
+    CUDAXceed (`vx`) One-Line Windows Installer
 .EXAMPLE
-  irm https://raw.githubusercontent.com/wjsghk7664/BlackwellXceed-Dense/main/scripts/install.ps1 | iex
+    irm https://raw.githubusercontent.com/wjsghk7664/CUDAXceed/main/scripts/install.ps1 | iex
 #>
 param(
-  [string]$Version = "latest",
-  [string]$InstallDir = "$env:LOCALAPPDATA\BlackwellXceed",
-  [string]$Repo = "wjsghk7664/BlackwellXceed-Dense",
-  [switch]$NoPath
+    [string]$Version = "latest",
+    [string]$InstallDir = "$env:LOCALAPPDATA\CUDAXceed\bin",
+    [string]$Repo = "wjsghk7664/CUDAXceed",
+    [switch]$HostOnly
 )
 
 $ErrorActionPreference = "Stop"
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-if (-not [Environment]::Is64BitOperatingSystem) {
-  throw "BlackwellXceed-Dense requires 64-bit Windows (x64)."
-}
-
-$Asset = "bxd-win64-sm120a.exe"
-if ($Version -eq "latest") {
-  $BaseUrl = "https://github.com/$Repo/releases/latest/download"
+$apiUrl = if ($Version -eq "latest") {
+    "https://api.github.com/repos/$Repo/releases/latest"
 } else {
-  $BaseUrl = "https://github.com/$Repo/releases/download/$Version"
+    "https://api.github.com/repos/$Repo/releases/tags/$Version"
 }
 
-$TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("bxd-install-" + [Guid]::NewGuid().ToString("N"))
-New-Item -ItemType Directory -Path $TmpDir -Force | Out-Null
+Write-Host "[CUDAXceed] Querying GitHub release metadata ($Version)..." -ForegroundColor Cyan
+try {
+    $headers = @{ "User-Agent" = "CUDAXceed-Installer/0.4" }
+    $release = Invoke-RestMethod -Uri $apiUrl -Headers $headers -UseBasicParsing
+} catch {
+    Write-Error "[CUDAXceed] Failed querying release metadata from $apiUrl : $_"
+    exit 1
+}
+
+$tag = $release.tag_name
+$assets = @($release.assets)
+
+# Match published Windows release archives or executables dynamically:
+#   cudaxceed-*-windows-*-cuda*.zip / cudaxceed-*-windows-*-host.zip / vx-win64-*.exe
+$winAssets = @($assets | Where-Object {
+    $_.name -match '(?i)(windows|win64).*\.(zip|exe)$'
+})
+
+if ($winAssets.Count -eq 0) {
+    Write-Host "[CUDAXceed] Release '$tag' currently publishes Linux archives only (no prebuilt Windows binary asset found)." -ForegroundColor Yellow
+    Write-Host "[CUDAXceed] Check https://github.com/$Repo/releases or build from source on Windows:" -ForegroundColor Yellow
+    Write-Host "  git clone https://github.com/$Repo.git && cd CUDAXceed"
+    Write-Host "  cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=ON"
+    Write-Host "  cmake --build build --target vx"
+    exit 1
+}
+
+$chosen = $null
+if ($HostOnly) {
+    $chosen = $winAssets | Where-Object { $_.name -match '(?i)host' } | Select-Object -First 1
+} else {
+    $chosen = $winAssets | Where-Object { $_.name -match '(?i)cuda' } | Select-Object -First 1
+}
+if (-not $chosen) { $chosen = $winAssets | Select-Object -First 1 }
+
+$shaAsset = $assets | Where-Object { $_.name -ieq "SHA256SUMS.txt" } | Select-Object -First 1
+
+New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+$tmpDir = Join-Path $env:TEMP ("cudaxceed-install-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
 
 try {
-  $BinPath = Join-Path $TmpDir $Asset
-  $SumPath = Join-Path $TmpDir "SHA256SUMS.txt"
+    $tmpFile = Join-Path $tmpDir $chosen.name
+    Write-Host "[CUDAXceed] Downloading $($chosen.name) ($tag)..." -ForegroundColor Cyan
+    Invoke-WebRequest -Uri $chosen.browser_download_url -OutFile $tmpFile -UseBasicParsing
 
-  Write-Host "[bxd] Downloading $Asset ($Version) from $Repo..."
-  Invoke-WebRequest -Uri "$BaseUrl/$Asset" -OutFile $BinPath -UseBasicParsing
-  Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumPath -UseBasicParsing
-
-  $Expected = $null
-  foreach ($line in Get-Content -Path $SumPath) {
-    $trim = $line.Trim()
-    if ($trim -match '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
-      if ($Matches[2].Trim() -eq $Asset) {
-        $Expected = $Matches[1].ToLowerInvariant()
-        break
-      }
+    if (-not $shaAsset) {
+        throw "SHA256SUMS.txt asset is missing from release '$tag'; refusing unverified install."
     }
-  }
-  if (-not $Expected) {
-    throw "Could not find $Asset checksum in SHA256SUMS.txt"
-  }
-
-  $Actual = (Get-FileHash -Path $BinPath -Algorithm SHA256).Hash.ToLowerInvariant()
-  if ($Actual -ne $Expected) {
-    throw "SHA-256 mismatch for $Asset! Expected=$Expected Actual=$Actual"
-  }
-  Write-Host "[bxd] SHA-256 verified ($($Actual.Substring(0, 16))...)"
-
-  New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-  $DestExe = Join-Path $InstallDir "bxd.exe"
-  Copy-Item -Path $BinPath -Destination $DestExe -Force
-  Write-Host "[bxd] Installed to $DestExe"
-
-  if (-not $NoPath) {
-    $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    $Entries = @()
-    if ($UserPath) { $Entries = $UserPath -split ";" | Where-Object { $_ -ne "" } }
-    if ($Entries -notcontains $InstallDir) {
-      $NewPath = if ($UserPath) { "$UserPath;$InstallDir" } else { $InstallDir }
-      [Environment]::SetEnvironmentVariable("Path", $NewPath, "User")
-      $env:Path = "$env:Path;$InstallDir"
-      Write-Host "[bxd] Added $InstallDir to User PATH (restart terminal if needed)."
+    Write-Host "[CUDAXceed] Verifying SHA-256 via SHA256SUMS.txt..." -ForegroundColor Cyan
+    $shaText = (Invoke-WebRequest -Uri $shaAsset.browser_download_url -UseBasicParsing).Content
+    $expected = $null
+    foreach ($line in ($shaText -split "`r?`n")) {
+        $t = $line.Trim()
+        if ($t -match '^([0-9a-fA-F]{64})\s+\*?\.?/?(.+)$') {
+            if ($Matches[2].Trim() -ieq $chosen.name) {
+                $expected = $Matches[1].ToLowerInvariant()
+                break
+            }
+        }
     }
-  }
+    if (-not $expected) {
+        throw "Checksum entry for '$($chosen.name)' not found in SHA256SUMS.txt."
+    }
+    $got = (Get-FileHash -Path $tmpFile -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($got -ne $expected) {
+        throw "SHA-256 mismatch for $($chosen.name)! expected=$expected got=$got"
+    }
+    Write-Host "[CUDAXceed] SHA-256 verified ($got)." -ForegroundColor Green
 
-  & $DestExe --version
-  Write-Host ""
-  Write-Host "Quick Start:"
-  Write-Host "  bxd probe"
-  Write-Host "  bxd pull hf:karwin7664/BX-Gemma-4-31B-Win16G-DFlash-VTQ"
-  Write-Host "  bxd serve"
+    $installedCount = 0
+    if ($chosen.name -match '(?i)\.zip$') {
+        $extractDir = Join-Path $tmpDir "extract"
+        Expand-Archive -Path $tmpFile -DestinationPath $extractDir -Force
+        $vxFile = Get-ChildItem -Path $extractDir -Recurse -File -Filter "vx.exe" | Select-Object -First 1
+        if (-not $vxFile) {
+            throw "Archive '$($chosen.name)' did not contain vx.exe."
+        }
+        $binSrcDir = $vxFile.Directory.FullName
+        $pkgRoot = if ((Split-Path -Leaf $binSrcDir) -ieq "bin") { Split-Path -Parent $binSrcDir } else { $binSrcDir }
+        foreach ($binName in @("vx.exe", "vx-serve.exe", "vx-spec.exe", "vx-tier.exe", "vx-prefill.exe")) {
+            $cand = Join-Path $binSrcDir $binName
+            if (Test-Path -LiteralPath $cand -PathType Leaf) {
+                $dst = Join-Path $InstallDir $binName
+                Copy-Item -LiteralPath $cand -Destination $dst -Force
+                Write-Host "[CUDAXceed] Installed $dst" -ForegroundColor Green
+                $installedCount++
+            }
+        }
+        if ($installedCount -eq 0) {
+            throw "Archive '$($chosen.name)' did not install any binaries."
+        }
+        # Preserve relative CMake install layout: <prefix>/bin/* + <prefix>/share/cudaxceed/* + <prefix>/share/licenses/cudaxceed/*
+        $installLeaf = Split-Path -Leaf ($InstallDir.TrimEnd('\', '/'))
+        $shareDir = if ($installLeaf -ieq "bin") {
+            Join-Path (Split-Path -Parent ($InstallDir.TrimEnd('\', '/'))) "share"
+        } else {
+            Join-Path $InstallDir "share"
+        }
+        $srcShareCx = Join-Path $pkgRoot "share\cudaxceed"
+        if (Test-Path -LiteralPath $srcShareCx -PathType Container) {
+            $dstShareCx = Join-Path $shareDir "cudaxceed"
+            New-Item -ItemType Directory -Force -Path $dstShareCx | Out-Null
+            Copy-Item -Path (Join-Path $srcShareCx "*") -Destination $dstShareCx -Recurse -Force
+            if ($installLeaf -ine "bin") {
+                $srcScripts = Join-Path $srcShareCx "scripts"
+                if (Test-Path -LiteralPath $srcScripts -PathType Container) {
+                    $dstScripts = Join-Path $InstallDir "scripts"
+                    New-Item -ItemType Directory -Force -Path $dstScripts | Out-Null
+                    Copy-Item -Path (Join-Path $srcScripts "*") -Destination $dstScripts -Recurse -Force
+                }
+            }
+            Write-Host "[CUDAXceed] Installed companion assets/scripts into $dstShareCx" -ForegroundColor Green
+        }
+        $srcLic = Join-Path $pkgRoot "share\licenses\cudaxceed"
+        if (Test-Path -LiteralPath $srcLic -PathType Container) {
+            $dstLic = Join-Path $shareDir "licenses\cudaxceed"
+            New-Item -ItemType Directory -Force -Path $dstLic | Out-Null
+            Copy-Item -Path (Join-Path $srcLic "*") -Destination $dstLic -Recurse -Force
+        }
+    } else {
+        $dst = Join-Path $InstallDir "vx.exe"
+        Move-Item -LiteralPath $tmpFile -Destination $dst -Force
+        Write-Host "[CUDAXceed] Installed $dst" -ForegroundColor Green
+        $installedCount = 1
+    }
+
+    $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+    if (-not $userPath) { $userPath = "" }
+    $parts = @($userPath -split ';' | Where-Object { $_ -and $_.Trim() -ne "" })
+    if ($parts -notcontains $InstallDir) {
+        $newPath = (@($parts) + @($InstallDir)) -join ';'
+        [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
+        $env:Path = "$InstallDir;$env:Path"
+        Write-Host "[CUDAXceed] Added $InstallDir to user PATH." -ForegroundColor Green
+    }
+
+    Write-Host "`n[CUDAXceed] Ready! Open a new terminal or run:" -ForegroundColor Green
+    Write-Host "  vx --version"
+    Write-Host "  vx serve <model.gguf|model.fitq|dir> --ctx auto"
+    Write-Host "  vx dense pull hf:<org>/<repo>:Q4_K_M"
 } finally {
-  Remove-Item -Path $TmpDir -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmpDir
 }

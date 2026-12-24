@@ -445,9 +445,6 @@ def build_dense_model_kvs(model_dir: Path, cfg_raw: dict, tcfg: dict, arch: str,
         kvs.append(kv_f32(f"{arch}.final_logit_softcapping", softcap))
     if attn_softcap > 0.0:
         kvs.append(kv_f32(f"{arch}.attn_logit_softcapping", attn_softcap))
-    ple_dim = int(tcfg.get("hidden_size_per_layer_input") or 0)
-    if ple_dim > 0:
-        kvs.append(kv_u32(f"{arch}.embedding_length_per_layer_input", ple_dim))
 
     if rs_src is not None:
         def _opt_float(d, keys, default):

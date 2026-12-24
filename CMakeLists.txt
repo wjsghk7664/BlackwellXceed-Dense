@@ -6,24 +6,30 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-option(BXD_CUDA "Enable CUDA GPU execution (Blackwell sm_120a (RTX 50xx / PRO 6000) & sm_121a (DGX Spark GB10) Universal Dense/VLM Engine)" ON)
-option(BXD_WERROR "Treat compiler warnings as errors" OFF)
-option(BXD_PTXAS_AUDIT "Emit verbose ptxas register/spill telemetry (-Xptxas=-v)" OFF)
-
-# Accept unified VX_* / CX_* aliases cleanly across all Xceed engines.
+# Accept unified VX_* / CX_* aliases as defaults without letting stale cached aliases
+# silently override an explicit -DBXD_CUDA / -DBXD_WERROR / -DBXD_PTXAS_AUDIT.
+set(_XCEED_DEFAULT_CUDA ON)
 if(DEFINED VX_CUDA)
-  set(BXD_CUDA "${VX_CUDA}")
+  set(_XCEED_DEFAULT_CUDA "${VX_CUDA}")
 elseif(DEFINED CX_CUDA)
-  set(BXD_CUDA "${CX_CUDA}")
+  set(_XCEED_DEFAULT_CUDA "${CX_CUDA}")
 endif()
+set(_XCEED_DEFAULT_WERROR OFF)
 if(DEFINED VX_WERROR)
-  set(BXD_WERROR "${VX_WERROR}")
+  set(_XCEED_DEFAULT_WERROR "${VX_WERROR}")
 elseif(DEFINED CX_WERROR)
-  set(BXD_WERROR "${CX_WERROR}")
+  set(_XCEED_DEFAULT_WERROR "${CX_WERROR}")
 endif()
+set(_XCEED_DEFAULT_PTXAS_AUDIT OFF)
 if(DEFINED VX_PTXAS_AUDIT)
-  set(BXD_PTXAS_AUDIT "${VX_PTXAS_AUDIT}")
+  set(_XCEED_DEFAULT_PTXAS_AUDIT "${VX_PTXAS_AUDIT}")
+elseif(DEFINED CX_PTXAS_AUDIT)
+  set(_XCEED_DEFAULT_PTXAS_AUDIT "${CX_PTXAS_AUDIT}")
 endif()
+
+option(BXD_CUDA "Enable CUDA GPU execution (Blackwell sm_120a (RTX 50xx / PRO 6000) & sm_121a (DGX Spark GB10) Universal Dense/VLM Engine)" "${_XCEED_DEFAULT_CUDA}")
+option(BXD_WERROR "Treat compiler warnings as errors" "${_XCEED_DEFAULT_WERROR}")
+option(BXD_PTXAS_AUDIT "Emit verbose ptxas register/spill telemetry (-Xptxas=-v)" "${_XCEED_DEFAULT_PTXAS_AUDIT}")
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release)
@@ -78,6 +84,8 @@ if(BXD_CUDA)
       set(BXD_CUDA_ARCH "${VX_CUDA_ARCH}")
     elseif(DEFINED CX_CUDA_ARCH)
       set(BXD_CUDA_ARCH "${CX_CUDA_ARCH}")
+    elseif(DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT "${CMAKE_CUDA_ARCHITECTURES}" STREQUAL "" AND NOT "${CMAKE_CUDA_ARCHITECTURES}" STREQUAL "52")
+      set(BXD_CUDA_ARCH "${CMAKE_CUDA_ARCHITECTURES}")
     elseif(_XCEED_IS_ARM64)
       if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.9")
         set(BXD_CUDA_ARCH "121a-real")
@@ -98,6 +106,9 @@ if(BXD_CUDA)
         "Use -DBXD_CUDA_ARCH=120a-real (or 121a-real for DGX Spark) instead.")
     endif()
   endforeach()
+  if(BXD_CUDA_ARCH MATCHES "(^|;)[0-9]+a(-|;|$)" AND CMAKE_VERSION VERSION_LESS "3.26")
+    message(FATAL_ERROR "BlackwellXceed-Dense: CUDA architecture 'a' targets (${BXD_CUDA_ARCH}) require CMake >= 3.26 (found ${CMAKE_VERSION}).")
+  endif()
   set(CMAKE_CUDA_ARCHITECTURES "${BXD_CUDA_ARCH}")
   set(CMAKE_CUDA_RUNTIME_LIBRARY Static)
   if(MSVC)
@@ -148,6 +159,8 @@ set_source_files_properties(
   src/cli/axd_main.cpp
   src/plan/dense_planner.cpp
   src/probe/probe_host.cpp
+  src/server/protocol_adapters.cpp
+  src/server/openai_server.cpp
   PROPERTIES COMPILE_DEFINITIONS
     "VX_VERSION_STR=\"${PROJECT_VERSION}\";CX_BRAND_NAME=\"BlackwellXceed-Dense\";CX_BRAND_SLUG=\"blackwellxceed-dense\""
 )
@@ -188,7 +201,7 @@ target_include_directories(bxdhost PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_include_directories(bxdhost SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
 target_compile_definitions(bxdhost PUBLIC CX_ARCH_PACK_NAME="blackwell,ampere,portable" CX_ARCH_PACK_BLACKWELL=1 CX_ARCH_PACK_AMPERE=1 CX_ARCH_PACK_PORTABLE=1)
 if(WIN32)
-  target_link_libraries(bxdhost PUBLIC synchronization ws2_32 shell32 winhttp secur32 crypt32)
+  target_link_libraries(bxdhost PUBLIC synchronization ws2_32 shell32 secur32 crypt32)
 else()
   find_package(Threads REQUIRED)
   target_link_libraries(bxdhost PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
