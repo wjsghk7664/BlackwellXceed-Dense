@@ -16,11 +16,9 @@
 #include "core/ggml_types.h"
 #include "kern/arch_policy.cuh"
 #include "kern/gpu_fitq_sm86.cuh"
-#include "kern/gpu_nvfp4_sm120.cuh"
 #include "kern/gpu_vtq_sm70.cuh"
 #include "probe/probe.h"
 #include "quant/dequant.h"
-#include "quant/nvfp4.h"
 #include "quant/vtq.h"
 
 namespace axd::vision {
@@ -427,8 +425,8 @@ __global__ void __launch_bounds__(256, 3) k_vision_flash_attn_d96_f16(
     float scale) {
   constexpr int kBK = 32;
   constexpr int kStride = 100;  // padded from 96 halfs (200B) to eliminate 32-bank conflicts
-  __shared__ __half sm_k[kBK][kStride];
-  __shared__ __half sm_v[kBK][kStride];
+  __shared__ alignas(16) __half sm_k[kBK][kStride];
+  __shared__ alignas(16) __half sm_v[kBK][kStride];
 
   const int tile_idx = static_cast<int>(blockIdx.x);
   const int h = static_cast<int>(blockIdx.y);
@@ -1113,8 +1111,8 @@ __global__ void __launch_bounds__(256, 3) k_vision_flash_attn_d72_f16(
     float scale) {
   constexpr int kBK = 32;
   constexpr int kStride = 76;
-  __shared__ __half sm_k[kBK][kStride];
-  __shared__ __half sm_v[kBK][kStride];
+  __shared__ alignas(16) __half sm_k[kBK][kStride];
+  __shared__ alignas(16) __half sm_v[kBK][kStride];
 
   const int tile_idx = static_cast<int>(blockIdx.x);
   const int h = static_cast<int>(blockIdx.y);
@@ -1247,21 +1245,11 @@ std::vector<uint8_t> prepare_weight_host(const vx::gguf::ModelFiles& mf, const v
     if ((K % 128) != 0) vx::fail("vision: VTQ weight '{}' has K={} not divisible by 128", ti.name, K);
     const size_t src_rb = vx::quant::row_bytes(ti.type, K);
     std::vector<uint8_t> packed(ti.nbytes);
+    // Vision encoder feeds rotated FP16 activations (`d_chunk_x_f16`, `d_xq == nullptr`) to WMMA/TC kernels;
+    // keep canonical Quadpair packing unconditionally so weights and activations match on all SM architectures.
     axd::kern::vtq_gpu::pack_vtq_qp(ti.type, raw, N, src_rb, packed.data(), K / 128);
     out_is_qp = true;
     return packed;
-  }
-  if (vx::quant::nvfp4::is_nvfp4(static_cast<int>(ti.type))) {
-    if (ti.shape.size() != 2) vx::fail("vision: expected 2D NVFP4 weight for '{}'", ti.name);
-    const int K = static_cast<int>(ti.shape[0]);
-    const int N = static_cast<int>(ti.shape[1]);
-    if ((K % 64) == 0) {
-      const size_t src_rb = vx::quant::row_bytes(ti.type, K);
-      std::vector<uint8_t> packed(ti.nbytes);
-      axd::kern::nvfp4_gpu::pack_nvfp4_sp(raw, N, src_rb, packed.data(), K / 64);
-      out_is_qp = true;
-      return packed;
-    }
   }
   std::vector<uint8_t> buf(ti.nbytes);
   std::memcpy(buf.data(), raw, ti.nbytes);
@@ -1271,8 +1259,10 @@ std::vector<uint8_t> prepare_weight_host(const vx::gguf::ModelFiles& mf, const v
 float load_scale2_opt(const vx::gguf::ModelFiles& mf, const std::string& name) {
   const auto* ti = mf.tensor(name + ".scale2");
   if (!ti || ti->n_elems == 0) return 1.0f;
+  const uint8_t* raw = mf.tensor_data(*ti);
+  if (!raw) return 1.0f;
   float v = 1.0f;
-  vx::quant::dequant_row(ti->type, mf.tensor_data(*ti), 1, &v);
+  vx::quant::dequant_row(ti->type, raw, 1, &v);
   return (std::isfinite(v) && v != 0.0f) ? v : 1.0f;
 }
 
@@ -1590,7 +1580,10 @@ struct VisionEncoder::Impl {
 
     // 3. Measure per-layer matrix slab sizes across all encoder layers.
     const auto needs_unpack = [](uint32_t t) {
-      return vx::quant::vtq::is_vtq(static_cast<int>(t)) || vx::quant::nvfp4::is_blackwell_fp(static_cast<int>(t));
+      return vx::quant::vtq::is_vtq(static_cast<int>(t)) ||
+             vx::quant::nvfp4::is_nvfp4(static_cast<int>(t)) ||
+             t == static_cast<uint32_t>(vx::GgmlType::MXFP4) ||
+             t == static_cast<uint32_t>(vx::GgmlType::MXFP8);
     };
     bool any_vtq = (!is_gemma4 && (needs_unpack(w_adapter_fc1.type) || needs_unpack(w_adapter_fc2.type))) ||
                    needs_unpack(w_projection.type);
@@ -1858,7 +1851,12 @@ struct VisionEncoder::Impl {
       if (ev_dma_ready[pp]) { (void)cudaEventDestroy(ev_dma_ready[pp]); ev_dma_ready[pp] = nullptr; }
       if (ev_dma_consumed[pp]) { (void)cudaEventDestroy(ev_dma_consumed[pp]); ev_dma_consumed[pp] = nullptr; }
     }
-    if (compute_stream) { (void)cudaStreamDestroy(compute_stream); compute_stream = nullptr; }
+    if (compute_stream) {
+      axd::kern::gpu::release_volta_splitk_scratch(cfg.device, compute_stream);
+      kern::gpu::release_fitq_sp_scratch(compute_stream);
+      (void)cudaStreamDestroy(compute_stream);
+      compute_stream = nullptr;
+    }
     if (dma_stream) { (void)cudaStreamDestroy(dma_stream); dma_stream = nullptr; }
   }
 
@@ -1871,25 +1869,14 @@ struct VisionEncoder::Impl {
     if (vx::quant::vtq::is_vtq(static_cast<int>(type))) {
       axd::kern::gpu::launch_quantize_fitq_act(
           compute_stream, d_x_f32, K, m, K,
-          nullptr, nullptr, nullptr, d_chunk_x_f16, /*vtq_r64=*/true);
+          nullptr, nullptr, nullptr, d_chunk_x_f16, /*vtq_r64=*/true, /*allow_adapair=*/false);
       axd::kern::gpu::launch_dense_linear_cuda(
           compute_stream, type, d_w, rb, N_out, K,
           d_x_f32, K, nullptr, nullptr, nullptr,
           m, d_y_f32, N_out,
           /*accumulate=*/false, /*exact_fp32=*/false, /*allow_tc=*/true,
           d_chunk_x_f16, /*force_wmma_fp16=*/false,
-          d_w_unpack_scratch, w_unpack_bytes, /*fitq_sp=*/is_qp, scale2);
-      return;
-    }
-    if (vx::quant::nvfp4::is_blackwell_fp(static_cast<int>(type))) {
-      axd::kern::nvfp4_gpu::launch_cast_f32_to_f16_rows(compute_stream, d_x_f32, K, m, K, d_chunk_x_f16);
-      axd::kern::gpu::launch_dense_linear_cuda(
-          compute_stream, type, d_w, rb, N_out, K,
-          d_x_f32, K, nullptr, nullptr, nullptr,
-          m, d_y_f32, N_out,
-          /*accumulate=*/false, /*exact_fp32=*/false, /*allow_tc=*/true,
-          d_chunk_x_f16, /*force_wmma_fp16=*/false,
-          d_w_unpack_scratch, w_unpack_bytes, /*fitq_sp=*/is_qp, scale2);
+          d_w_unpack_scratch, w_unpack_bytes, /*fitq_sp=*/is_qp, /*allow_adapair=*/false, scale2);
       return;
     }
     if (type == static_cast<uint32_t>(vx::GgmlType::F16)) {
@@ -1905,10 +1892,25 @@ struct VisionEncoder::Impl {
       }
       return;
     }
+    const bool is_nvfp4_or_mxfp = (type == static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4)) ||
+                                  (type == static_cast<uint32_t>(vx::GgmlType::MXFP4)) ||
+                                  (type == static_cast<uint32_t>(vx::GgmlType::MXFP8));
+    if (is_nvfp4_or_mxfp) {
+      const size_t n_el = static_cast<size_t>(m) * static_cast<size_t>(K);
+      k_cast_f32_to_f16<<<static_cast<unsigned>((n_el + 255) / 256), 256, 0, compute_stream>>>(
+          d_x_f32, d_chunk_x_f16, n_el);
+      axd::kern::gpu::launch_dense_linear_cuda(
+          compute_stream, type, d_w, rb, N_out, K, d_x_f32, K,
+          nullptr, nullptr, nullptr, m, d_y_f32, N_out,
+          /*accumulate=*/false, /*exact_fp32=*/false, /*allow_tc=*/true,
+          d_chunk_x_f16, /*force_wmma_fp16=*/false,
+          d_w_unpack_scratch, w_unpack_bytes, /*fitq_sp=*/is_qp, /*allow_adapair=*/false, scale2);
+      return;
+    }
     axd::kern::gpu::launch_dense_linear_cuda(
         compute_stream, type, d_w, rb, N_out, K, d_x_f32, K,
         nullptr, nullptr, nullptr, m, d_y_f32, N_out,
-        false, false, false, nullptr, false, nullptr, 0, false, scale2);
+        false, false, /*allow_tc=*/true, nullptr, false, d_w_unpack_scratch, w_unpack_bytes, false, false, scale2);
   }
 
   std::vector<AttnTile> build_attn_tiles(const std::vector<int32_t>& cu_seqlens, int q_step = 8) const {
@@ -1930,7 +1932,7 @@ struct VisionEncoder::Impl {
         img, spec.patch_size, spec.merge_size, spec.max_image_tokens);
     const Gemma4VisionGeometry geo = build_gemma4_vision_geometry(
         prep.grid_h, prep.grid_w, spec.merge_size, spec.head_dim, spec.rope_theta);
-    const bool no_tc_env = (std::getenv("BXD_VISION_NO_TC_ATTN") && std::getenv("BXD_VISION_NO_TC_ATTN")[0] == '1');
+    const bool no_tc_env = (std::getenv("AXD_VISION_NO_TC_ATTN") && std::getenv("AXD_VISION_NO_TC_ATTN")[0] == '1') || (std::getenv("BXD_VISION_NO_TC_ATTN") && std::getenv("BXD_VISION_NO_TC_ATTN")[0] == '1');
     const bool use_tc_attn_d72 = (!no_tc_env) && (spec.head_dim == 72) && (kern::gpu::current_device_cc_major() >= 8);
     const int attn_q_step = use_tc_attn_d72 ? 64 : 8;
     const auto full_tiles_h = build_attn_tiles(geo.cu_full_seqlens, attn_q_step);
@@ -2181,7 +2183,7 @@ struct VisionEncoder::Impl {
     const VisionGridGeometry geo = build_muse_vision_geometry(
         prep.grid_h, prep.grid_w, spec.pos_emb_height, spec.patch_size, spec.merge_size,
         spec.head_dim, spec.rope_theta);
-    const bool no_tc_env = (std::getenv("BXD_VISION_NO_TC_ATTN") && std::getenv("BXD_VISION_NO_TC_ATTN")[0] == '1');
+    const bool no_tc_env = (std::getenv("AXD_VISION_NO_TC_ATTN") && std::getenv("AXD_VISION_NO_TC_ATTN")[0] == '1') || (std::getenv("BXD_VISION_NO_TC_ATTN") && std::getenv("BXD_VISION_NO_TC_ATTN")[0] == '1');
     const bool use_tc_attn_d96 = (!no_tc_env) && (spec.head_dim == 96) && (kern::gpu::current_device_cc_major() >= 8);
     const int attn_q_step = use_tc_attn_d96 ? 64 : 8;
     const auto full_tiles_h = build_attn_tiles(geo.cu_full_seqlens, attn_q_step);
@@ -2485,9 +2487,7 @@ const VisionSpec& VisionEncoder::spec() const { return impl_->spec; }
 const VisionPlacementSummary& VisionEncoder::placement() const { return impl_->placement; }
 
 VisionEncodeResult VisionEncoder::encode_rgb(const RgbImage& img) { return impl_->encode_rgb(img); }
-VisionEncodeResult VisionEncoder::encode_source(std::string_view src,
-                                                bool allow_local_files,
-                                                bool allow_remote_urls) {
+VisionEncodeResult VisionEncoder::encode_source(std::string_view src, bool allow_local_files, bool allow_remote_urls) {
   return impl_->encode_rgb(load_image_from_source(src, allow_local_files, allow_remote_urls));
 }
 

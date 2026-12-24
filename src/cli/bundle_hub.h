@@ -1,11 +1,14 @@
 #pragma once
-// Zero-friction CLI Model Bundle Auto-Discovery, HuggingFace Hub Pull/Cache,
-// Config File (.json / .toml) Loader, and Strict Flag Parsing for BlackwellXceed-Dense (`bxd`).
+// Zero-friction local bundle auto-discovery (GGUF single/split + FITQ 1.0),
+// Hugging Face `hf:org/repo[:quant]` atomic pull hub, TOML/JSON config loader,
+// strict CLI parsing helpers, and Levenshtein typo suggestions for CUDAXceed Dense.
+
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <string>
 #include <string_view>
-#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace axd::cli {
@@ -19,124 +22,144 @@ enum class GgufRole : uint8_t {
 };
 
 struct DiscoveredBundle {
-  std::string id;                   // Clean model ID (alias / stem / repo name)
-  std::string display_name;         // Human-friendly label
-  std::filesystem::path main_path;  // Primary GGUF (shard 1 for split GGUF)
-  std::filesystem::path drafter_path;
-  std::filesystem::path mmproj_path;
-  uint64_t main_bytes = 0;
-  uint64_t drafter_bytes = 0;
-  uint64_t mmproj_bytes = 0;
-  int num_shards = 1;
-  std::string family;
-  std::string quant_hint;
-  std::string source_dir;
+  std::filesystem::path model_path;    // Primary .gguf (shard 1 for split GGUF) or .fitq file
+  std::filesystem::path drafter_path;  // Auto-discovered DFlash / MTP drafter (optional)
+  std::filesystem::path vision_path;   // Auto-discovered mmproj vision projector (optional)
+  std::string model_id;                // Clean alias / invariant display ID derived from bundle
+  std::string display_name;            // Short base stem (without -00001-of-NNNNN for split GGUF)
+  std::string quant_tag;               // Inferred quant tag (e.g., Q4_K_M, FITQ_T3P5, VTQ_T3P5)
+  std::string architecture;            // GGUF general.architecture (when readable)
+  std::string source_dir;              // Canonical directory holding primary model file
+  uint64_t total_bytes = 0;            // Combined size across shards / primary model file
+  int shard_count = 1;                 // >1 for split GGUF bundles
+  std::vector<std::filesystem::path> shard_paths;  // Exact verified 1-per-index shard paths when shard_count > 1
+  bool is_fitq = false;                // True when model_path is a FITQ 1.0 container
 };
 
-struct HfRepoSpec {
-  bool valid = false;
-  std::string org;
-  std::string repo;
-  std::string filter;  // Optional `:tag` / quant / filename filter (e.g. `Win16G` or `Q4_K_M`)
+struct CachedBundleInfo {
+  std::string id;
+  std::filesystem::path dir;
+  DiscoveredBundle bundle;
+  int64_t modified_unix = 0;
+};
 
-  std::string repo_id() const { return org + "/" + repo; }
-  std::string cache_slug() const { return org + "__" + repo; }
+struct HfSpec {
+  std::string repo;           // "org/repo"
+  std::string quant_filter;   // Optional ":Q4_K_M" or ":FITQ" filter (empty = auto)
+  std::string revision = "main";
+  bool explicit_revision = false;  // True when user explicitly passed `@rev` / `@tag` / `@sha`
+  bool valid = false;
 };
 
 struct PullOptions {
+  std::filesystem::path cache_dir;
+  std::string hf_token;
+  std::string api_base = "https://huggingface.co";
   bool verify_sha256 = true;
+  bool force_redownload = false;
   bool quiet = false;
-  std::filesystem::path cache_dir;  // Empty -> `default_bxd_cache_dir()`
-  std::string hf_token;             // Empty -> reads `HF_TOKEN` / `HUGGING_FACE_HUB_TOKEN`
 };
 
-// Default local model cache directory: `$BXD_CACHE_DIR`, else `%LOCALAPPDATA%\bxd\models` (Windows)
-// or `$XDG_CACHE_HOME/bxd/models` / `$HOME/.cache/bxd/models` (POSIX).
-std::filesystem::path default_bxd_cache_dir();
+struct PullResult {
+  bool ok = false;
+  std::string error;
+  DiscoveredBundle bundle;
+  std::filesystem::path bundle_dir;
+  std::vector<std::string> downloaded_files;
+  std::vector<std::string> skipped_files;
+};
 
-// Parses `hf:org/repo[:filter]`, `hf://org/repo[:filter]`, `https://huggingface.co/org/repo`,
-// or bare `org/repo[:filter]` (when `allow_bare == true` and not an existing local path).
-// Validates strict character sets and rejects path traversal (`..`, slashes, leading `-`).
-HfRepoSpec parse_hf_spec(std::string_view raw, bool allow_bare = true);
+// Default model cache directory:
+//   $VX_CACHE_DIR -> $AXD_CACHE_DIR -> $BXD_CACHE_DIR
+//   -> %LOCALAPPDATA%/CUDAXceed/models (Windows)
+//   -> $XDG_CACHE_HOME/cudaxceed/models or $HOME/.cache/cudaxceed/models (POSIX)
+std::filesystem::path resolve_cache_dir(const std::filesystem::path& override_dir = {});
 
-// Classifies a GGUF file into MainModel / DFlashDrafter / VisionMmproj / LoraAdapter using
-// lightweight GGUF header metadata + filename heuristics.
+// Parse `hf:org/repo[:quant]` or `org/repo[:quant]` (rejects existing local paths / drive letters).
+HfSpec parse_hf_spec(std::string_view spec);
+
+// Inspect GGUF header metadata (read-only mmap) with filename fallback to classify role.
 GgufRole classify_gguf_role(const std::filesystem::path& path,
                             std::string* out_arch = nullptr,
                             std::string* out_quant_hint = nullptr);
 
-// Discovers a runnable model bundle from either:
-//   - a single `.gguf` file (auto-finding sibling DFlash drafter & Vision mmproj in its folder), OR
-//   - a directory (grouping split GGUFs and picking the best-fitting MainModel + DFlash + Vision).
-// When `avail_vram_bytes > 0`, prefers NVFP4 drafters/quants that fit VRAM and falls back to compact VTQ tiers.
-DiscoveredBundle discover_model_bundle(const std::filesystem::path& path_or_dir,
-                                       uint64_t avail_vram_bytes = 0,
-                                       std::string_view preferred_filter = "",
-                                       bool auto_drafter = true,
-                                       bool auto_vision = true);
+// Auto-discover model (.gguf single/split OR .fitq) + compatible sibling drafter + vision mmproj
+// from a file, directory, or cached bundle name.
+// When `preferred_filter` is non-empty, only models matching that exact split/filter are considered.
+DiscoveredBundle discover_local_bundle(const std::filesystem::path& input_path,
+                                       bool disable_drafter = false,
+                                       bool disable_vision = false,
+                                       const std::filesystem::path& cache_dir = {},
+                                       std::string_view preferred_filter = {});
 
-// Scans one or more directories (including 1-level subdirectories) and returns all runnable model bundles
-// (used by `bxd list` and Router Mode `bxd serve --models-dir`).
-std::vector<DiscoveredBundle> discover_all_models_in_dirs(const std::vector<std::filesystem::path>& dirs,
-                                                          uint64_t avail_vram_bytes = 0);
+// Scan a `--models-dir` directory (root + direct child subdirectories) for all runnable .gguf and .fitq bundles.
+// Uses OS canonical paths, `(base_stem, shard_total)` split completeness validation, and invariant shard-1 stem IDs.
+std::vector<DiscoveredBundle> scan_models_dir(const std::filesystem::path& dir,
+                                              bool disable_drafter = false,
+                                              bool disable_vision = false);
 
-// Downloads (or resumes from cache) a HuggingFace GGUF repo/bundle using zero-dependency argv-safe `curl`
-// with optional SHA-256 verification against `SHA256SUMS.txt`, returning the discovered runnable bundle.
-DiscoveredBundle pull_hf_model(const HfRepoSpec& spec, const PullOptions& opts = {});
+// List all cached bundles in cache_dir (sorted newest first).
+std::vector<CachedBundleInfo> list_cached_bundles(const std::filesystem::path& cache_dir = {});
 
-// Lists all cached bundles in `cache_dir` (defaults to `default_bxd_cache_dir()`).
-std::vector<DiscoveredBundle> list_cached_bundles(const std::filesystem::path& cache_dir = {});
+// Remove a cached bundle by exact listed ID, unambiguous qualified alias, or explicit `hf:org/repo`.
+// Refuses ambiguous queries or repository/model-ID collisions rather than deleting the wrong bundle.
+bool remove_cached_bundle(std::string_view query,
+                          std::string& removed_id_out,
+                          std::string& err_out,
+                          const std::filesystem::path& cache_dir = {});
 
-// Removes a cached bundle matching `query` (slug, `org/repo`, or model ID). Returns true if removed.
-bool remove_cached_bundle(std::string_view query, const std::filesystem::path& cache_dir = {});
+// Pull a model bundle from Hugging Face (`hf:org/repo[:quant]`) via argv-safe `curl` (`-K -` auth stdin),
+// immutable 40-hex commit pinning, split shard expansion, SHA-256 + LFS OID cross-verification,
+// and atomic multi-file transactional commit with rollback.
+PullResult pull_hf_model(std::string_view spec, const PullOptions& opts = {});
 
-// Computes lowercase hex SHA-256 of a file (pure C++20 FIPS 180-4, zero external dependencies).
-std::string sha256_file_hex(const std::filesystem::path& path);
-
-// Transactionally commits staged temp files `{tmp_path, dst_path}` into place (and optionally
-// invalidates/removes obsolete sidecar paths in `removals`) with backup + rollback:
-// never deletes live targets before replacement, and restores all prior targets & sidecars if any step fails.
-void commit_staged_files_atomic(
-    const std::vector<std::pair<std::filesystem::path, std::filesystem::path>>& swaps,
-    const std::vector<std::filesystem::path>& removals = {});
-
-// Expands any selected split GGUF shard filename (`*-NNNNN-of-MMMMM.gguf`) to the full `1..MMMMM`
-// shard group from `all_repo_files`, validating shard completeness (`1..MMMMM` all present).
+// Atomic pull & split-selection hardening primitives (used by pull_hf_model and unit tests).
 std::vector<std::string> expand_and_validate_split_selection(
     const std::vector<std::string>& all_repo_files,
     const std::vector<std::string>& initial_selected);
 
-// Resolves the expected 64-hex SHA-256 from `SHA256SUMS.txt` and HuggingFace Git LFS `lfs.oid`.
-// Throws immediately if both sources are present and disagree (preventing mixed-revision reuse).
 std::string resolve_verified_expected_sha(std::string_view sha256sums_hex,
                                           std::string_view lfs_oid_hex,
                                           bool verify_enabled,
                                           std::string_view filename);
 
-// Validates that a file to be downloaded/installed has EITHER a 64-hex cryptographic SHA-256
-// checksum OR an immutable provenance token (`rev|oid|size`), throwing if both are absent.
 void require_verifiable_pull_identity(std::string_view expected_sha_hex,
                                       std::string_view provenance_token,
                                       std::string_view filename);
 
-// Loads flat/sectioned `.json` or `.toml` config file into normalized lowercase snake_case keys
-// (e.g., `ctx`, `parallel`, `kv_mode`, `host`, `port`, `api_key`, `model`, `drafter`, `mmproj`, ...).
-std::unordered_map<std::string, std::string> load_bxd_config_file(const std::filesystem::path& path);
+void commit_staged_files_atomic(
+    const std::vector<std::pair<std::filesystem::path, std::filesystem::path>>& swaps,
+    const std::vector<std::filesystem::path>& removals = {});
 
-// Strict numeric CLI parsers that always name the offending flag on error.
-int parse_int_flag(std::string_view raw, std::string_view flag_name, int min_v, int max_v);
-float parse_float_flag(std::string_view raw, std::string_view flag_name, float min_v, float max_v);
-uint64_t parse_u64_flag(std::string_view raw, std::string_view flag_name, uint64_t min_v, uint64_t max_v);
+// Streaming SHA-256 hex digest of a file (returns empty string on I/O failure).
+std::string sha256_file_hex(const std::filesystem::path& path);
 
-// Parses `--ctx` value: `"auto"` sets `out_auto = true`, otherwise validates `[128, 4194304]`.
-int parse_ctx_flag(std::string_view raw, std::string_view flag_name, bool& out_auto);
+// Load `.toml` or `.json` server/CLI configuration into flat `key -> value` pairs (normalized with `-`).
+bool load_config_file(const std::filesystem::path& path,
+                      std::map<std::string, std::string>& out_kv,
+                      std::string& err_out);
 
-// Parses `--tensor-split` value: `"auto"` returns empty vector (auto VRAM/BW proportional),
-// otherwise parses positive comma-separated weights (e.g. `"75,25"` or `"32,16"`).
-std::vector<float> parse_tensor_split_flag(std::string_view raw, bool& out_auto);
+// Strict numeric & flag parsers (throw std::runtime_error on invalid input).
+int parse_strict_int_flag(std::string_view raw, const char* flag_name);
+double parse_strict_double_flag(std::string_view raw, const char* flag_name);
 
-// Returns the closest known flag within edit distance <= 3 (empty if none close).
-std::string suggest_closest_flag(std::string_view unknown_flag,
-                                 const std::vector<std::string_view>& known_flags);
+// Parse `--ctx` flag: accepts positive integer or `"auto"` (returns true and sets out_auto=true).
+bool parse_ctx_flag(std::string_view raw, int& out_ctx, bool& out_auto, std::string& err_out);
+
+// Parse `--tensor-split` / `--gpu-share`: accepts `"auto"`, comma-separated (`75,25`),
+// or colon-separated (`70:30`) positive weights. Normalizes weights to sum to 1.0 (empty vector for `"auto"`).
+bool parse_tensor_split_flag(std::string_view raw,
+                             std::vector<double>& out_weights,
+                             bool& out_auto,
+                             std::string& err_out);
+
+// Damerau-Levenshtein edit distance & closest flag/subcommand suggestion (`did you mean '...'?`).
+size_t levenshtein_distance(std::string_view a, std::string_view b);
+std::string suggest_closest_flag(std::string_view unknown,
+                                 const std::vector<std::string>& known,
+                                 size_t max_dist = 3);
+
+// Human-readable byte size formatter (e.g., "14.2 GB").
+std::string format_bytes(uint64_t bytes);
 
 }  // namespace axd::cli

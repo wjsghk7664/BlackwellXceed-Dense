@@ -94,18 +94,47 @@ void classify_bytes(const std::string& b, int (&c)[11], int& lead, int& trail, i
 
 }  // namespace
 
+struct ProseCacheEntry {
+  int vocab_size = 0;
+  uint64_t fingerprint = 0;
+  std::shared_ptr<const ProseTable> table;
+};
+
+uint64_t vocab_fingerprint(const tok::Tokenizer& tok) {
+  const auto& toks = tok.config().tokens;
+  uint64_t h = 14695981039346656037ull ^ static_cast<uint64_t>(toks.size());
+  auto mix_str = [&](const std::string& s) {
+    for (unsigned char c : s) {
+      h ^= static_cast<uint64_t>(c);
+      h *= 1099511628211ull;
+    }
+    h ^= 0xFFull;
+    h *= 1099511628211ull;
+  };
+  const size_t n = toks.size();
+  if (n > 0) {
+    const size_t idxs[5] = {0, n / 4, n / 2, (3 * n) / 4, n - 1};
+    for (size_t idx : idxs) mix_str(toks[idx]);
+  }
+  return h;
+}
+
 std::shared_ptr<const ProseTable> ProseTable::from_tokenizer(const tok::Tokenizer& tok) {
   static std::mutex cache_mu;
-  static std::unordered_map<const void*, std::shared_ptr<const ProseTable>> cache;
+  static std::unordered_map<const void*, ProseCacheEntry> cache;
   const void* key = static_cast<const void*>(tok.config().tokens.data());
+  const int V_in = std::max(0, tok.vocab_size());
+  const uint64_t fp = vocab_fingerprint(tok);
   if (key != nullptr) {
     std::lock_guard<std::mutex> lk(cache_mu);
     auto it = cache.find(key);
-    if (it != cache.end()) return it->second;
+    if (it != cache.end() && it->second.vocab_size == V_in && it->second.fingerprint == fp) {
+      return it->second.table;
+    }
   }
 
   auto t = std::make_shared<ProseTable>();
-  const int V = std::max(0, tok.vocab_size());
+  const int V = V_in;
   t->v.assign(static_cast<size_t>(4 * V), 0);
   t->f.assign(static_cast<size_t>(4 * V), 0);
   t->br.assign(static_cast<size_t>(V), 0);
@@ -137,7 +166,7 @@ std::shared_ptr<const ProseTable> ProseTable::from_tokenizer(const tok::Tokenize
   if (key != nullptr) {
     std::lock_guard<std::mutex> lk(cache_mu);
     if (cache.size() >= 8) cache.clear();
-    cache[key] = t;
+    cache[key] = ProseCacheEntry{V, fp, t};
   }
   return t;
 }

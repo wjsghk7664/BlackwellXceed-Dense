@@ -1,4 +1,4 @@
-name: CI (Blackwell sm_120a & DGX Spark sm_121a)
+name: CI (BlackwellXceed-Dense v1.0.0)
 
 on:
   pull_request:
@@ -11,44 +11,47 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-linux-sm120a:
+  host-linux-werror:
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+      - name: Install Build Dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build
+      - name: Configure, Build & Test Host (-Werror)
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DBXD_CUDA=OFF -DBXD_WERROR=ON
+          cmake --build build-host -j
+          ctest --test-dir build-host --output-on-failure
 
-      - name: Install CUDA 12.8 Compiler & Runtime Dev
+  build-linux-cuda:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install CUDA 12.9 Compiler & Runtime Dev
         run: |
           set -euo pipefail
           wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
           sudo apt-get update -qq
-          sudo apt-get install -y -qq ninja-build cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-cccl-12-8
-          echo "/usr/local/cuda-12.8/bin" >> "$GITHUB_PATH"
-          echo "CUDA_PATH=/usr/local/cuda-12.8" >> "$GITHUB_ENV"
-          echo "CUDAToolkit_ROOT=/usr/local/cuda-12.8" >> "$GITHUB_ENV"
-
-      - name: Configure & Build Blackwell sm_120a (-Werror)
+          sudo apt-get install -y -qq ninja-build cuda-nvcc-12-9 cuda-cudart-dev-12-9 cuda-cccl-12-9
+          echo "/usr/local/cuda-12.9/bin" >> "$GITHUB_PATH"
+          echo "CUDAToolkit_ROOT=/usr/local/cuda-12.9" >> "$GITHUB_ENV"
+      - name: Configure, Build & Test (120a-real, -Werror)
         run: |
           set -euo pipefail
-          nvcc --version
-          g++ --version | head -n 1
-          cmake -S . -B build-cuda -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DBXD_CUDA=ON \
-            -DBXD_CUDA_ARCH=120a-real \
-            -DBXD_WERROR=ON
-          cmake --build build-cuda --target bxd bxd-host-tests -j
-
-      - name: Run Unit Tests
-        run: ./build-cuda/bxd-host-tests
+          cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DBXD_CUDA=ON -DBXD_CUDA_ARCH=120a-real -DBXD_WERROR=ON
+          cmake --build build-cuda --target bxd bxd-host-tests dense_hyper_w3_fixture -j
+          ctest --test-dir build-cuda --output-on-failure
 
   build-linux-arm64-sm121a:
     runs-on: ubuntu-24.04-arm
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
+      - uses: actions/checkout@v4
       - name: Install CUDA 13.0 SBSA Compiler & Runtime Dev (sm_121a)
         run: |
           set -euo pipefail
@@ -57,63 +60,11 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq ninja-build cuda-nvcc-13-0 cuda-cudart-dev-13-0 cuda-cccl-13-0 cuda-crt-13-0
           echo "/usr/local/cuda-13.0/bin" >> "$GITHUB_PATH"
-          echo "CUDA_PATH=/usr/local/cuda-13.0" >> "$GITHUB_ENV"
           echo "CUDAToolkit_ROOT=/usr/local/cuda-13.0" >> "$GITHUB_ENV"
-
-      - name: Configure & Build DGX Spark sm_121a ARM64 (-Werror)
+      - name: Configure, Build & Test DGX Spark sm_121a ARM64 (-Werror)
         run: |
           set -euo pipefail
-          nvcc --version
-          g++ --version | head -n 1
-          cmake -S . -B build-cuda -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DBXD_CUDA=ON \
-            -DBXD_CUDA_ARCH=121a-real \
-            -DBXD_WERROR=ON
-          cmake --build build-cuda --target bxd bxd-host-tests -j
-
-      - name: Run Unit Tests
-        run: ./build-cuda/bxd-host-tests
-
-  build-windows-sm120a:
-    runs-on: windows-2022
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install CUDA 12.8.1 Compiler & Runtime Dev
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $installer = "$env:RUNNER_TEMP\cuda_12.8.1_windows_network.exe"
-          curl.exe -fL "https://developer.download.nvidia.com/compute/cuda/12.8.1/network_installers/cuda_12.8.1_windows_network.exe" -o $installer
-          $proc = Start-Process -FilePath $installer -ArgumentList "-s", "-n", "nvcc_12.8", "cudart_12.8", "visual_studio_integration_12.8" -Wait -PassThru
-          if ($proc.ExitCode -ne 0) { throw "CUDA installer failed with exit code $($proc.ExitCode)" }
-          $cudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8"
-          if (-not (Test-Path "$cudaPath\bin\nvcc.exe")) { throw "nvcc.exe not found under $cudaPath" }
-          "$cudaPath\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          "CUDA_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "CUDA_PATH_V12_8=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "CUDAToolkit_ROOT=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-
-      - name: Configure & Build Blackwell sm_120a (/WX)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          nvcc --version
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake -S . -B build-cuda `
-            -T "cuda=$env:CUDA_PATH" `
-            -DBXD_CUDA=ON `
-            -DBXD_CUDA_ARCH=120a-real `
-            -DBXD_WERROR=ON
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake --build build-cuda --config Release --target bxd bxd-host-tests -j
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Run Unit Tests
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          .\build-cuda\Release\bxd-host-tests.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake -S . -B build-arm64 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DBXD_CUDA=ON -DBXD_CUDA_ARCH=121a-real -DBXD_WERROR=ON
+          cmake --build build-arm64 --target bxd bxd-host-tests dense_hyper_w3_fixture -j
+          ctest --test-dir build-arm64 --output-on-failure

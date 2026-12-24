@@ -25,10 +25,9 @@ enum class GgmlType : uint32_t {
   // 58-63 = FITQ 128-element self-contained rotated trellis superblocks (quant/fitq.h):
   // [2 B fp16 d | 4*W128 B FITQ 1.0 ring-128 stream] in the R_128 = D(s_128) * H_128 basis.
   FITQ_T2 = 58, FITQ_T2P5 = 59, FITQ_T3 = 60, FITQ_T3P5 = 61, FITQ_T4 = 62, FITQ_T5 = 63,
-  // 64-69 = VTQ 1.0 Tensor-Core E8 Lattice Quantization 128-element superblocks (quant/vtq.h):
-  // [2 B fp16 d | Coupled Companded-E8 payload] in the dual R_64 = (1/8)*H_64*D(s_64) basis.
+  // 64-69 = VTQ 1.0 Volta Tensor-Core Lattice Quantization 128-element (2 x R_64) superblocks (quant/vtq.h):
   VTQ_T2 = 64, VTQ_T2P5 = 65, VTQ_T3 = 66, VTQ_T3P5 = 67, VTQ_T4 = 68, VTQ_T5 = 69,
-  // 70 = MXFP8 (Blackwell sm_120 native E4M3FN + per-32 UE8M0 scale: 33 B / 32 elems = 8.25 bpw, e.g. QAT Vision Tower).
+  // 70 = MXFP8 (Blackwell sm_120 native E4M3FN + per-32 UE8M0 scale: 33 B / 32 elems = 8.25 bpw)
   MXFP8 = 70,
 };
 
@@ -63,7 +62,7 @@ std::optional<uint64_t> ggml_tensor_bytes(uint32_t id, uint64_t n_elems);
   X(64, VTQ_T2) X(65, VTQ_T2P5) X(66, VTQ_T3) X(67, VTQ_T3P5) X(68, VTQ_T4) X(69, VTQ_T5)
 
 #define VX_ALL_FORMATS(X) \
-  VX_ALL_30_FORMATS(X) X(40, GGML_NVFP4) X(41, Q1_0) VX_FITQ_FORMATS(X) VX_VTQ_FORMATS(X) X(70, MXFP8)
+  VX_ALL_30_FORMATS(X) X(40, GGML_NVFP4) X(41, Q1_0) VX_FITQ_FORMATS(X) VX_VTQ_FORMATS(X)
 
 #define VX_ALL_30_FORMAT_IDS(X) \
   X(0)  X(1)  X(2)  X(3)  X(6)  X(7)  X(8)  X(9)  X(10) X(11) \
@@ -77,7 +76,7 @@ std::optional<uint64_t> ggml_tensor_bytes(uint32_t id, uint64_t n_elems);
   X(64) X(65) X(66) X(67) X(68) X(69)
 
 #define VX_ALL_FORMAT_IDS(X) \
-  VX_ALL_30_FORMAT_IDS(X) X(40) X(41) VX_FITQ_FORMAT_IDS(X) VX_VTQ_FORMAT_IDS(X) X(70)
+  VX_ALL_30_FORMAT_IDS(X) X(40) X(41) VX_FITQ_FORMAT_IDS(X) VX_VTQ_FORMAT_IDS(X)
 
 inline constexpr uint32_t kAll30Formats[30] = {
 #define VX_FMT_ID_ITEM(id, name) static_cast<uint32_t>(id),
@@ -85,10 +84,47 @@ inline constexpr uint32_t kAll30Formats[30] = {
 #undef VX_FMT_ID_ITEM
 };
 
-inline constexpr uint32_t kAllFormats[45] = {
+inline constexpr uint32_t kAllFormats[44] = {
 #define VX_FMT_ID_ITEM(id, name) static_cast<uint32_t>(id),
   VX_ALL_FORMATS(VX_FMT_ID_ITEM)
 #undef VX_FMT_ID_ITEM
 };
+
+// True iff `id` is supported by the engine's runtime 32-element dequantizer (`kern::deq32_rt` & `quant::dequant_row`).
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+inline constexpr bool ggml_deq32_supported(uint32_t id) noexcept {
+  switch (id) {
+#define VX_DEQ32_SUP_CASE(ID) case ID:
+    VX_ALL_FORMAT_IDS(VX_DEQ32_SUP_CASE)
+#undef VX_DEQ32_SUP_CASE
+      return true;
+    default:
+      return false;
+  }
+}
+
+// True iff `id` is supported for routed expert gate/up matrices with dimensions [cols, rows] (either any standard
+// 32-aligned deq32 format or VoltaXceed's 4-row lane-laid L4/NL3/NL4 formats with cols == 2560 and rows % 4 == 0).
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+inline constexpr bool ggml_routed_gate_up_supported(uint32_t id, uint64_t cols, uint64_t rows) noexcept {
+  if (ggml_deq32_supported(id)) return (cols > 0) && ((cols % 32) == 0);
+  switch (id) {
+    case static_cast<uint32_t>(GgmlType::IQ3_XXS_L4):
+    case static_cast<uint32_t>(GgmlType::IQ3_S_L4):
+    case static_cast<uint32_t>(GgmlType::IQ2_S_L4):
+    case static_cast<uint32_t>(GgmlType::NL3_32):
+    case static_cast<uint32_t>(GgmlType::NL3_16):
+    case static_cast<uint32_t>(GgmlType::NL3_8):
+    case static_cast<uint32_t>(GgmlType::NL4_32):
+    case static_cast<uint32_t>(GgmlType::NL4_16):
+      return (cols == 2560) && (rows > 0) && ((rows % 4) == 0);
+    default:
+      return false;
+  }
+}
 
 }  // namespace vx

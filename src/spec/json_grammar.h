@@ -107,6 +107,11 @@ class JsonSchemaGrammar {
   // Masks disallowed tokens in `logits[0 .. V-1]` to `-1e38f` and returns the argmax valid token ID.
   int32_t mask_logits(const JsonGrammarState& st, float* logits, int V) const;
 
+  // Cached per-state allowed token bitset (`ceil(vocab_size / 64)` uint64 words, includes `end_tokens` when `can_end`).
+  const std::vector<uint64_t>& allowed_bitset(const JsonGrammarState& st) const;
+  int32_t vocab_size() const { return trie_ ? trie_->vocab_size() : 0; }
+  const std::vector<int32_t>& end_tokens() const { return end_tokens_; }
+
   // Validates a complete UTF-8 JSON string against the compiled schema (`step_bytes` + `can_end`).
   bool validate_complete_json(std::string_view json_text) const;
 
@@ -142,7 +147,6 @@ class JsonSchemaGrammar {
 
   void push_node(JsonGrammarState& st, int idx) const;
   bool node_accepts_first_byte(int idx, uint8_t b, int depth = 0) const;
-  const std::vector<uint64_t>& allowed_bitset(const JsonGrammarState& st) const;
   static std::string serialize_state(const JsonGrammarState& st);
 
   std::shared_ptr<const VocabByteTrie> trie_;

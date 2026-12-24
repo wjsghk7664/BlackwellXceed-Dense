@@ -97,6 +97,7 @@ MappedFile& MappedFile::operator=(MappedFile&& o) noexcept {
     data_ = o.data_;
     size_ = o.size_;
     prefetch_claimed_ = o.prefetch_claimed_;
+    prefetch_cancel_ = std::move(o.prefetch_cancel_);
     handle_ = o.handle_;
     file_handle_ = o.file_handle_;
     path_ = std::move(o.path_);
@@ -150,10 +151,34 @@ void MappedFile::advise_willneed(uint64_t offset, uint64_t length) const {
                          ? size_
                          : std::min(size_, (end_raw + kPage - 1) & ~(kPage - 1));
   if (e > b) {
-    std::lock_guard<std::mutex> lk(keep_mu_);
-    keep_ranges_.emplace_back(b, e);
+    {
+      std::lock_guard<std::mutex> lk(keep_mu_);
+      keep_ranges_.emplace_back(b, e);
+    }
+    // Issue asynchronous clustered OS prefetch via PrefetchVirtualMemory (Win8+ kernel32.dll)
+    // so mapped offloaded weights warm in large sequential NVMe bursts rather than 4 KB hard faults.
+    using PrefetchVmFn = BOOL(WINAPI*)(HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
+    static const PrefetchVmFn prefetch_vm = []() -> PrefetchVmFn {
+      HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+      if (!k32) return nullptr;
+      return reinterpret_cast<PrefetchVmFn>(GetProcAddress(k32, "PrefetchVirtualMemory"));
+    }();
+    if (prefetch_vm) {
+      constexpr uint64_t kChunk = 64ull << 20;
+      const HANDLE proc = GetCurrentProcess();
+      uint64_t cur = b;
+      while (cur < e) {
+        const uint64_t ln = std::min<uint64_t>(kChunk, e - cur);
+        WIN32_MEMORY_RANGE_ENTRY entry{};
+        entry.VirtualAddress = const_cast<uint8_t*>(data_ + cur);
+        entry.NumberOfBytes = static_cast<SIZE_T>(ln);
+        (void)prefetch_vm(proc, 1, &entry, 0);
+        cur += ln;
+      }
+    }
   }
 }
+void MappedFile::advise_random() const {}
 
 ProcessMemory process_memory() {
   ProcessMemory m;
@@ -203,8 +228,9 @@ uint64_t DirectFile::read(uint64_t off, uint64_t len, void* buf) const {
     DWORD got = 0;
     const DWORD want = static_cast<DWORD>(std::min<uint64_t>(len - done, 1u << 30));
     if (!ReadFile(reinterpret_cast<HANDLE>(fd_), static_cast<uint8_t*>(buf) + done, want, &got, &ov)) {
-      if (GetLastError() == ERROR_HANDLE_EOF) break;
-      fail("direct read of {} bytes at {} failed (error {})", len, off, GetLastError());
+      const DWORD err = GetLastError();
+      if (err == ERROR_HANDLE_EOF) break;
+      fail("direct read of {} bytes at {} failed (error {})", len, off, err);
     }
     done += got;
     if (got < want) break;  // short read = end of file (the next offset would be unaligned)
@@ -328,9 +354,9 @@ StorageInfo storage_for(const fs::path& p) {
   std::error_code ec;
   const fs::path abs_p = fs::absolute(p, ec);
   if (ec) return si;
-  std::vector<wchar_t> vol(std::max<size_t>(MAX_PATH, abs_p.native().size() + 2), L'\0');
-  if (!GetVolumePathNameW(abs_p.c_str(), vol.data(), static_cast<DWORD>(vol.size()))) return si;
-  std::wstring v = vol.data();  // "D:\"
+  wchar_t vol[MAX_PATH] = {};
+  if (!GetVolumePathNameW(abs_p.c_str(), vol, MAX_PATH)) return si;
+  std::wstring v = vol;  // "D:\"
   if (v.size() < 2 || v[1] != L':') {
     si.kind = StorageKind::Network;
     return si;
@@ -438,29 +464,36 @@ std::string os_name() {
 }
 
 std::string hostname() {
-  DWORD n = 0;
-  GetComputerNameExW(ComputerNameDnsHostname, nullptr, &n);
-  if (n > 0) {
-    std::wstring wb(n, L'\0');
-    if (GetComputerNameExW(ComputerNameDnsHostname, wb.data(), &n)) {
-      const int u8len = WideCharToMultiByte(CP_UTF8, 0, wb.data(), static_cast<int>(n), nullptr, 0, nullptr, nullptr);
-      if (u8len > 0) {
-        std::string out(static_cast<size_t>(u8len), '\0');
-        WideCharToMultiByte(CP_UTF8, 0, wb.data(), static_cast<int>(n), out.data(), u8len, nullptr, nullptr);
-        return out;
-      }
-    }
-  }
-  char b[MAX_COMPUTERNAME_LENGTH + 1] = {};
-  DWORD na = sizeof b;
-  GetComputerNameA(b, &na);
-  return b;
+  wchar_t wb[MAX_COMPUTERNAME_LENGTH + 1] = {};
+  DWORD n = MAX_COMPUTERNAME_LENGTH + 1;
+  if (!GetComputerNameW(wb, &n) || n == 0) return {};
+  const int u8n = WideCharToMultiByte(CP_UTF8, 0, wb, static_cast<int>(n), nullptr, 0, nullptr, nullptr);
+  if (u8n <= 0) return {};
+  std::string out(static_cast<size_t>(u8n), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, wb, static_cast<int>(n), out.data(), u8n, nullptr, nullptr);
+  return out;
 }
 
 fs::path cache_dir() {
-  if (auto a = env_utf8("LOCALAPPDATA"); a && !a->empty()) return utf8_path(*a) / "blackwellxceed";
-  if (auto u = env_utf8("USERPROFILE"); u && !u->empty()) return utf8_path(*u) / ".cache" / "blackwellxceed";
-  return fs::temp_directory_path() / "blackwellxceed";
+  if (const auto a = env_utf8("LOCALAPPDATA"); a && !a->empty()) return utf8_path(*a) / "voltaxceed";
+  if (const auto u = env_utf8("USERPROFILE"); u && !u->empty()) return utf8_path(*u) / ".cache" / "voltaxceed";
+  std::error_code ec;
+  fs::path tmp = fs::temp_directory_path(ec);
+  return (ec ? fs::path(".") : tmp) / "voltaxceed";
+}
+
+fs::path executable_dir() {
+  std::wstring buf(MAX_PATH, L'\0');
+  for (;;) {
+    const DWORD n = ::GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+    if (n == 0) return {};
+    if (n < buf.size() - 1) {
+      buf.resize(n);
+      return fs::path(buf).parent_path();
+    }
+    if (buf.size() >= 32768) return {};
+    buf.resize(buf.size() * 2);
+  }
 }
 
 }  // namespace vx::platform

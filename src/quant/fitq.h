@@ -46,24 +46,28 @@ inline constexpr float kInvSqrt128 = 0.08838834764831844f;
 // Fixed non-periodic balanced 128-bit sign vector (64 ones, 64 zeros; 16 ones per u32 word).
 // Bit i == 1 flips coordinate i by -1; bit i == 0 keeps +1.
 VX_FITQ_HD VX_FITQ_FI uint32_t sign128_word(int w) {
-  // Branchless ternary avoids both CUDA 12.8 sm_120a cicc local-array miscompiles and MSVC 19.44 switch-in-loop ICE.
-  return (w & 2) ? ((w & 1) ? 0x8F4359B2u : 0x2B95C6E4u)
-                 : ((w & 1) ? 0x71E8A34Du : 0xD4B26E19u);
+  constexpr uint32_t S[4] = {
+      0xD4B26E19u,
+      0x71E8A34Du,
+      0x2B95C6E4u,
+      0x8F4359B2u,
+  };
+  return S[w & 3];
 }
 
 VX_FITQ_HD VX_FITQ_FI uint32_t k_syav(int phase) {
-  return (phase & 2) ? ((phase & 1) ? 0xEF93FDEDu : 0x1CBE79B1u)
-                     : ((phase & 1) ? 0x1721C301u : 0x229C08B7u);
+  constexpr uint32_t K[4] = {0x229C08B7u, 0x1721C301u, 0x1CBE79B1u, 0xEF93FDEDu};
+  return K[phase & 3];
 }
 
 VX_FITQ_HD VX_FITQ_FI uint32_t k_fitq0(int phase) {
-  return (phase & 2) ? ((phase & 1) ? 0xED744423u : 0x67BC822Du)
-                     : ((phase & 1) ? 0x56A38BFBu : 0xA4B0A0D3u);
+  constexpr uint32_t K0[4] = {0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u};
+  return K0[phase & 3];
 }
 
 VX_FITQ_HD VX_FITQ_FI uint32_t k_fitq1(int phase) {
-  return (phase & 2) ? ((phase & 1) ? 0x6764AA37u : 0x30541CA5u)
-                     : ((phase & 1) ? 0xE0A3BAE7u : 0xCA260199u);
+  constexpr uint32_t K1[4] = {0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u};
+  return K1[phase & 3];
 }
 
 VX_FITQ_HD VX_FITQ_FI uint32_t shl_pair(uint32_t lo, uint32_t hi, int sh) {
@@ -402,17 +406,17 @@ VX_FITQ_HD inline void decode_block_rot(const uint8_t* blk, float y_rot[128]) {
 
 // Decode a single 128-element FITQ block to its exact unrotated weights (for dequant_row / reference / fallback).
 template <int TYPE>
-VX_FITQ_HD inline void dequant_block(const uint8_t* blk, float* y) {
+VX_FITQ_HD inline void dequant_block(const uint8_t* blk, float y[128]) {
   decode_block_rot<TYPE>(blk, y);
   rot128_inv(y);
 }
 
-inline void dequant_block_fitq_t2(const uint8_t* blk, float* y) { dequant_block<kFITQ_T2>(blk, y); }
-inline void dequant_block_fitq_t2p5(const uint8_t* blk, float* y) { dequant_block<kFITQ_T2P5>(blk, y); }
-inline void dequant_block_fitq_t3(const uint8_t* blk, float* y) { dequant_block<kFITQ_T3>(blk, y); }
-inline void dequant_block_fitq_t3p5(const uint8_t* blk, float* y) { dequant_block<kFITQ_T3P5>(blk, y); }
-inline void dequant_block_fitq_t4(const uint8_t* blk, float* y) { dequant_block<kFITQ_T4>(blk, y); }
-inline void dequant_block_fitq_t5(const uint8_t* blk, float* y) { dequant_block<kFITQ_T5>(blk, y); }
+inline void dequant_block_fitq_t2(const uint8_t* blk, float* y) { dequant_block<kFITQ_T2>(blk, reinterpret_cast<float (&)[128]>(*y)); }
+inline void dequant_block_fitq_t2p5(const uint8_t* blk, float* y) { dequant_block<kFITQ_T2P5>(blk, reinterpret_cast<float (&)[128]>(*y)); }
+inline void dequant_block_fitq_t3(const uint8_t* blk, float* y) { dequant_block<kFITQ_T3>(blk, reinterpret_cast<float (&)[128]>(*y)); }
+inline void dequant_block_fitq_t3p5(const uint8_t* blk, float* y) { dequant_block<kFITQ_T3P5>(blk, reinterpret_cast<float (&)[128]>(*y)); }
+inline void dequant_block_fitq_t4(const uint8_t* blk, float* y) { dequant_block<kFITQ_T4>(blk, reinterpret_cast<float (&)[128]>(*y)); }
+inline void dequant_block_fitq_t5(const uint8_t* blk, float* y) { dequant_block<kFITQ_T5>(blk, reinterpret_cast<float (&)[128]>(*y)); }
 
 // Normative general ring decoder (FORMAT.md section 6.6) for unit-testing against section 6.8 test vectors (nvals = 32*m).
 inline void decode_ring_ref(int type, const uint32_t* w, int nvals, uint8_t* q_out) {

@@ -75,7 +75,7 @@ struct DynamicCublas {
 #else
     static constexpr const wchar_t* kDlls[] = {L"cublas64_12.dll", L"cublas64_13.dll"};
 #endif
-    for (const wchar_t* ek : {L"BXD_CUBLAS_LIB", L"VXD_CUBLAS_LIB", L"VX_CUBLAS_LIB"}) {
+    for (const wchar_t* ek : {L"AXD_CUBLAS_LIB", L"VXD_CUBLAS_LIB", L"VX_CUBLAS_LIB"}) {
       if (auto v = get_env_w(ek); !v.empty()) {
         if (void* h = try_open_w(v, true)) return h;
       }
@@ -111,7 +111,7 @@ struct DynamicCublas {
     auto try_open = [](const char* p) -> void* {
       return (p && *p) ? dlopen(p, RTLD_LAZY | RTLD_LOCAL) : nullptr;
     };
-    if (void* h = try_open(std::getenv("BXD_CUBLAS_LIB"))) return h;
+    if (void* h = try_open(std::getenv("AXD_CUBLAS_LIB"))) return h;
     if (void* h = try_open(std::getenv("VXD_CUBLAS_LIB"))) return h;
     if (void* h = try_open(std::getenv("VX_CUBLAS_LIB"))) return h;
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 13000)
@@ -132,7 +132,7 @@ struct DynamicCublas {
     for (const char* env_k : {"CUDA_HOME", "CUDA_PATH", "CUDAToolkit_ROOT"}) {
       const char* base = std::getenv(env_k);
       if (!base || !*base) continue;
-      for (const char* sub : {"/lib64", "/lib", "/targets/x86_64-linux/lib", "/targets/sbsa-linux/lib"}) {
+      for (const char* sub : {"/lib64", "/lib", "/targets/x86_64-linux/lib"}) {
         if (void* h = try_dir(std::string(base) + sub)) return h;
       }
     }
@@ -153,18 +153,12 @@ struct DynamicCublas {
     static constexpr const char* kFallbackDirs[] = {
         "/usr/local/cuda/lib64",
         "/usr/local/cuda/targets/x86_64-linux/lib",
-        "/usr/local/cuda/targets/sbsa-linux/lib",
-        "/usr/local/cuda-13.3/lib64",
-        "/usr/local/cuda-13.2/lib64",
-        "/usr/local/cuda-13.1/lib64",
-        "/usr/local/cuda-13.0/lib64",
         "/usr/local/cuda-13/lib64",
         "/usr/local/cuda-12.9/lib64",
         "/usr/local/cuda-12.8/lib64",
         "/usr/local/cuda-12.6/lib64",
         "/usr/local/cuda-12/lib64",
         "/usr/lib/x86_64-linux-gnu",
-        "/usr/lib/aarch64-linux-gnu",
         "/usr/lib64",
     };
     for (const char* dir : kFallbackDirs) {
@@ -186,7 +180,7 @@ struct DynamicCublas {
   bool ensure_loaded_locked() {
     if (init_tried) return ok;
     init_tried = true;
-    if (const char* dis = std::getenv("BXD_DISABLE_CUBLAS"); dis && dis[0] == '1') {
+    if (const char* dis = std::getenv("AXD_DISABLE_CUBLAS"); dis && dis[0] == '1') {
       return false;
     }
     if (const char* dis = std::getenv("VXD_DISABLE_CUBLAS"); dis && dis[0] == '1') {
@@ -214,11 +208,9 @@ struct DynamicCublas {
     return handles[dev];
   }
 
-  bool warmup(int dev = -1) {
+  bool available() {
     std::lock_guard<std::mutex> lk(mu);
-    if (!ensure_loaded_locked()) return false;
-    if (dev < 0) (void)cudaGetDevice(&dev);
-    return handle_for_device_locked(dev) != nullptr;
+    return ensure_loaded_locked();
   }
 
   // Row-major: Y[M, N] (ldy) = alpha * X[M, K] (ldx) * W[N, K]^T (ldw) + beta * Y[M, N]
@@ -229,7 +221,7 @@ struct DynamicCublas {
                        const __half* d_x_f16, int ldx,
                        float beta,
                        float* d_y, int ldy) {
-    if (N <= 0 || M <= 0 || K <= 0 || (K & 7) != 0 || (ldw & 7) != 0 || (ldx & 7) != 0) return false;
+    if ((N & 7) != 0 || (K & 7) != 0 || (ldw & 7) != 0 || (ldx & 7) != 0) return false;
     std::lock_guard<std::mutex> lk(mu);
     if (!ensure_loaded_locked()) return false;
     int dev = 0;

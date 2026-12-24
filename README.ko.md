@@ -12,6 +12,16 @@
   <a href="#다중-요청-연속-배칭-실측-벤치마크-v031--muse-glimmer-15-30b"><img src="https://img.shields.io/badge/Multi--Req%20DFlash--2-10,104.4%20tok%2Fs%20무손실-059669.svg" alt="Multi-Req DFlash-2 무손실" /></a>
 </p>
 
+
+<!-- XCEED_V1_CONVERGENCE_START -->
+> [!NOTE]
+> **v1.0.0 생태계 통합 수렴 (`BlackwellXceed-Dense` · `bxd` (+ unified `vx` alias))** — NVIDIA Blackwell (`sm_120a` RTX 50xx / PRO 6000 및 `sm_121a` DGX Spark GB10 ARM64) 전용으로 `CUDAXceed v1.0.0` SSOT에서 동기화되었습니다.
+> - **CUDAXceed v1.0.0 SSOT**에서 MoE 데드웨이트 없이 경량 독립 추출(`191` 파일, `sm_120a` + ARM64 `sm_121a` CI 포함 독립 `CMakeLists.txt` v1.0.0 + `audit_ptxas_spills.py` zero-spill 게이트)했습니다.
+> - 기존 Blackwell 강점(5세대 `NVFP4` / `W4A4` / `MXFP8` / `VTQ`, Pipeline Parallelism `pp_engine.cu`, `kv_page_pool`, `gguf_writer`, 이기종 멀티 GPU 비대칭 분할, DGX Spark GB10 ARM64 `sm_121a`, 실사용성 스위트)을 100% 보존했습니다.
+> - 생태계 통합 Dense v1.0.0 업그레이드(**TP=2/TP=4 Extreme Collectives**, **Split-K Flash-Decoding**, `fitq1_tp2_backend.cu`, `lora_adapter`, **Hyper-W3** 정책, RAII `ScopedStreamCapture`, 통합 `vx::KvInvalidatedError`, 통합 3개국어 WebUI)를 반영했습니다.
+> - Linux GCC 13.3 `-Werror` **4/4 CTest PASS**(경고 0건)를 통과했으며, 정식 `v1.0.0` 태그·배포 전 저용량/고용량 Vast.ai 실측 벤치마크를 진행할 예정입니다.
+<!-- XCEED_V1_CONVERGENCE_END -->
+
 **BlackwellXceed-Dense (`bxd`)**는 **NVIDIA Blackwell** (`sm_120a` & `sm_121a`) GPU 전용 네이티브 C++20/CUDA 추론 엔진입니다.
 
 - **대상 하드웨어 & 이기종 멀티 GPU (`v0.4.0`)**:

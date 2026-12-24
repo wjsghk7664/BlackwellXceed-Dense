@@ -3,8 +3,10 @@
 // (file mapping, topology, memory limits, thread placement, storage kind). The rest of the engine
 // never calls an OS API directly. Every value here is read from the running machine; nothing is
 // assumed about the box it was developed on.
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -26,6 +28,14 @@ std::optional<std::string> env_utf8(const char* name);
 // Sets an environment variable from UTF-8 key/value (via _wputenv_s on Windows, setenv on POSIX).
 bool set_env_utf8(std::string_view name, std::string_view value);
 
+// Owns UTF-8 CLI argument storage converted from GetCommandLineW() on Windows (no-op on POSIX).
+// Keep the returned value alive for the lifetime of main().
+struct Utf8CliArgs {
+  std::vector<std::string> storage;
+  std::vector<char*> argv;
+};
+Utf8CliArgs init_cli_utf8(int& argc, char**& argv);
+
 // ---- file mapping ------------------------------------------------------------------------------
 class MappedFile {
  public:
@@ -45,6 +55,7 @@ class MappedFile {
   // Windows: no-op.
   void drop_cache(bool whole_file) const;
   void advise_willneed(uint64_t offset, uint64_t length) const;
+  void advise_random() const;
 
  private:
   void close();
@@ -52,6 +63,7 @@ class MappedFile {
   const uint8_t* data_ = nullptr;
   uint64_t size_ = 0;
   uint64_t prefetch_claimed_ = 0;
+  mutable std::shared_ptr<std::atomic<bool>> prefetch_cancel_;
   mutable std::mutex keep_mu_;
   mutable std::vector<std::pair<uint64_t, uint64_t>> keep_ranges_;
   void* handle_ = nullptr;      // Windows: file mapping handle
@@ -84,7 +96,7 @@ class DirectFile {
   void close();
   intptr_t fd_ = -1;  // Linux file descriptor / Windows HANDLE
   uint64_t size_ = 0;
-  mutable std::mutex read_mu_;
+  mutable std::mutex read_mu_;  // serializes synchronous OVERLAPPED ReadFile on Windows
 };
 void* aligned_bytes(uint64_t bytes, uint64_t alignment);  // zeroed; freed with free_aligned_bytes; throws on failure
 void free_aligned_bytes(void* p);
@@ -162,6 +174,7 @@ uint64_t now_ns();
 std::string os_name();      // "Linux 6.8.0-147-generic", "Windows 10.0.19045"
 std::string hostname();
 std::filesystem::path cache_dir();  // per-user cache folder for probe results
+std::filesystem::path executable_dir();  // directory containing the running executable (empty on failure)
 // When VX_CUDA_EAGER_LOAD=1 is set (and CUDA_MODULE_LOADING is unset), sets CUDA_MODULE_LOADING=EAGER before any CUDA
 // context is created (so lazy module loading cannot fail with OOM after the expert cache fills VRAM; adapted from Strata
 // generate.cpp, MIT); always warns if CUDA_LAUNCH_BLOCKING=1 is set.

@@ -512,12 +512,6 @@ JsonSchemaGrammar::JsonSchemaGrammar(std::string_view schema_json,
       return (target_idx >= 0) ? target_idx : any_val_idx_;
     }
 
-    const MiniJson* one_of_node = dom.find("oneOf");
-    const MiniJson* any_of_node = dom.find("anyOf");
-    if (one_of_node && any_of_node) {
-      vx::fail("JsonSchemaGrammar: combining oneOf and anyOf in the same schema node is unsupported");
-    }
-
     // 1) Resolve local JSON Pointer `$ref` (e.g. `#/$defs/Address`, `#/definitions/Item`), supporting recursive schemas!
     if (const MiniJson* rf = dom.find("$ref"); rf && rf->type == MiniJson::Type::String) {
       if (auto it = ref_cache.find(rf->sval); it != ref_cache.end()) {
@@ -585,6 +579,11 @@ JsonSchemaGrammar::JsonSchemaGrammar(std::string_view schema_json,
     }
 
     // 4) `oneOf` (mutually exclusive) / `anyOf` (disjunctive) union
+    const MiniJson* one_of_node = dom.find("oneOf");
+    const MiniJson* any_of_node = dom.find("anyOf");
+    if (one_of_node && any_of_node) {
+      vx::fail("JsonSchemaGrammar: combining oneOf and anyOf in the same schema node is unsupported");
+    }
     const MiniJson* unode = one_of_node ? one_of_node : any_of_node;
     const bool is_one_of = (one_of_node != nullptr);
     if (unode && unode->type == MiniJson::Type::Array && !unode->arr.empty()) {

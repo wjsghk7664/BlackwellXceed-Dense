@@ -12,6 +12,16 @@
   <a href="#multi-request-continuous-batching-benchmarks-v031--muse-glimmer-15-30b"><img src="https://img.shields.io/badge/Multi--Req%20DFlash--2-10,104.4%20tok%2Fs%20Lossless-059669.svg" alt="Multi-Req DFlash-2 Lossless" /></a>
 </p>
 
+
+<!-- XCEED_V1_CONVERGENCE_START -->
+> [!NOTE]
+> **v1.0.0 Ecosystem Convergence (`BlackwellXceed-Dense` · `bxd` (+ unified `vx` alias))** — Synced from `CUDAXceed v1.0.0` SSOT for NVIDIA Blackwell (`sm_120a` RTX 50xx / PRO 6000 & `sm_121a` DGX Spark GB10 ARM64).
+> - Lean standalone export from **CUDAXceed v1.0.0 SSOT** (`191` total files, **zero MoE dead weight**, standalone `CMakeLists.txt` v1.0.0 with `sm_120a` + ARM64 `sm_121a` CI + `audit_ptxas_spills.py` zero-spill gate).
+> - Preserves all Blackwell strengths (5th-gen `NVFP4` / `W4A4` / `MXFP8` / `VTQ`, Pipeline Parallelism `pp_engine.cu`, `kv_page_pool`, `gguf_writer`, heterogeneous multi-GPU asymmetric split, DGX Spark GB10 ARM64 `sm_121a`, and daily usability suite).
+> - Absorbs cross-repo Dense v1.0.0 upgrades (**TP=2/TP=4 Extreme Collectives**, **Split-K Flash-Decoding**, **82-SM / INT4 TC prefill**, `fitq1_tp2_backend.cu`, `lora_adapter`, **Hyper-W3** policies, RAII `ScopedStreamCapture`, unified `vx::KvInvalidatedError`, and clean 3-language WebUI).
+> - Verified on Linux GCC 13.3 `-Werror` (**4/4 CTest PASS**, 0 warnings). Pre-release low-VRAM & high-VRAM Vast.ai physical benchmarks are scheduled before tagging `v1.0.0`.
+<!-- XCEED_V1_CONVERGENCE_END -->
+
 **BlackwellXceed-Dense (`bxd`)** is a native C++20/CUDA inference engine engineered exclusively for **NVIDIA Blackwell** (`sm_120a` & `sm_121a`) GPUs.
 
 - **Target Hardware & Heterogeneous Multi-GPU (`v0.4.0`)**:

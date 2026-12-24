@@ -10,7 +10,6 @@
 //   3. Zero-VRAM Online Suffix / N-Gram Tree Drafter (`SuffixTreeDrafter`).
 #include <cstdint>
 #include <functional>
-#include <memory>
 #include <random>
 #include <span>
 #include <utility>
@@ -22,27 +21,6 @@
 #include "tokenizer/tokenizer.h"
 
 namespace axd::spec {
-
-struct TokenLogprobEntry {
-  int32_t id = 0;
-  float logprob = 0.0f;
-};
-
-struct TokenLogprob {
-  int32_t id = 0;
-  float logprob = 0.0f;
-  std::vector<TokenLogprobEntry> top;
-};
-
-struct DynamicGrammarSwitch {
-  const JsonSchemaGrammar* grammar = nullptr;
-  JsonGrammarState state = {};
-};
-
-using GrammarSwitchCallback = std::function<bool(int32_t emitted_tok,
-                                                 const JsonSchemaGrammar* cur_grammar,
-                                                 const JsonGrammarState& cur_state,
-                                                 DynamicGrammarSwitch& out_switch)>;
 
 struct SpecConfig {
   int window_size = 16;      // Total verification window M (root + up to M-1 drafted nodes, max 32)
@@ -59,24 +37,17 @@ struct SpecConfig {
   float relax_r = 0.0f;       // 0.0f = 100% strict lossless; > 0.0f (e.g. 0.30) = VoltaXceed quality-gated relaxed greedy
   float relax_r_prose = 0.0f; // Prose relaxed threshold (e.g. 0.10 when ProseState detects prose)
   bool adaptive_relax = true; // VoltaXceed Adaptive Variable Relaxed Acceptance (VXD_ADAPTIVE_RELAX=1)
-  bool collect_logprobs = false;
-  int top_logprobs = 0;       // 0..20 OpenAI top_logprobs
-  std::vector<int32_t> extra_eos_ids;          // Additional stop tokens (e.g. `<|eot|>`, `<turn|>`, `stop_token_ids`)
+  std::vector<int32_t> extra_eos_ids;          // Additional stop tokens (e.g. `<|eot|>`, `<turn|>`)
   const JsonSchemaGrammar* grammar = nullptr;  // Optional Grammar-Guided JSON Schema constraint
-  GrammarSwitchCallback on_grammar_switch;     // Optional dynamic grammar switch (tool calling + response_format coexistence)
   const tok::Tokenizer* tokenizer = nullptr;   // Optional tokenizer enabling VoltaXceed `ProseState` & special-token guard
   int reuse_prefix_len = 0;                    // Number of prefix tokens `0 .. reuse_prefix_len - 1` already in KV cache
   bool preserve_kv_on_exit = false;            // Keep target & DFlash KV synchronized on exit for multi-turn reuse
   std::vector<engine::MultimodalEmbedSpan> mm_spans;  // Optional pre-encoded vision embeddings aligned to `prompt`
-  std::vector<uint64_t> pos_mm_hashes;                // Optional per-token multimodal hash for Radix KV prefix matching
-  std::function<bool(int32_t)> on_token;              // Streaming callback for non-EOS tokens; return false to stop early
-  std::function<bool(int32_t, const TokenLogprob*)> on_token_ex;  // Extended callback carrying optional TokenLogprob
-  std::function<bool()> is_cancelled;                 // Non-blocking cancellation / disconnect probe
+  std::function<bool(int32_t)> on_token;       // Streaming callback for non-EOS tokens; return false to stop early
 };
 
 struct SpecResult {
   std::vector<int32_t> tokens;
-  std::vector<TokenLogprob> logprobs;
   uint64_t rounds = 0;
   uint64_t total_accepted = 0;  // sum of tau across rounds (tau >= 1 every round)
   uint64_t relaxed_accepts = 0; // non-argmax relaxed token acceptances (0 in strict lossless / T>0 / grammar)
@@ -89,10 +60,6 @@ struct SpecResult {
   int committed_kv_len = 0;
   bool hit_stop_token = false;
   bool stopped_by_callback = false;
-  bool cancelled = false;
-  bool failed = false;
-  bool kv_exhausted = false;
-  std::string error_message;
 
   double mean_tau() const { return rounds > 0 ? (static_cast<double>(total_accepted) / rounds) : 1.0; }
   double tok_per_sec() const {
@@ -157,6 +124,7 @@ struct DFlashTreeBuildInput {
   bool greedy = true;
   bool force_full_chain = false;
   bool prose_now = false;
+  bool is_target_offloading = false;
   float eff_relax_r = 0.0f;
   bool gram_jump_on = true;
   bool dflash_suffix_on = false;
@@ -193,121 +161,5 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
                                 int32_t eos_id = -1,
                                 const SpecConfig& cfg = {},
                                 DFlashDrafter* dflash_drafter = nullptr);
-
-// ---- Multi-Request Continuous-Batching & 1-Pass Batched Speculative Decoding Scheduler (`c = 1..16`) ----
-
-enum class SlotRunPhase : uint8_t {
-  Idle = 0,
-  Prefilling = 1,
-  Decoding = 2,
-};
-
-struct SlotStatusSnapshot {
-  int slot_id = 0;
-  bool busy = false;
-  uint64_t request_id = 0;
-  int completion_idx = 0;
-  SlotRunPhase phase = SlotRunPhase::Idle;
-  int prompt_tokens = 0;
-  int reused_prefix_tokens = 0;
-  int prefilled_tokens = 0;
-  int generated_tokens = 0;
-  int max_new_tokens = 0;
-  int committed_kv_len = 0;
-};
-
-struct SchedulerTelemetrySnapshot {
-  int max_slots = 1;
-  int active_slots = 0;
-  int prefilling_slots = 0;
-  int decoding_slots = 0;
-  uint64_t queued_requests = 0;
-  uint64_t completed_requests = 0;
-  uint64_t cancelled_requests = 0;
-  uint64_t total_prompt_tokens = 0;
-  uint64_t total_cached_prefix_tokens = 0;
-  uint64_t total_generated_tokens = 0;
-  uint64_t total_decode_ticks = 0;
-  uint64_t total_accepted_tokens = 0;
-};
-
-struct MultiSlotSchedulerConfig {
-  int max_parallel_slots = 16;   // Clamped to `target.max_slots()`
-  int prefill_chunk_tokens = 512; // Bounded chunked prefill size interleaved between decode ticks
-};
-
-struct BatchRequestSpec {
-  uint64_t request_id = 0;
-  std::vector<int32_t> prompt;
-  int max_new_tokens = 128;
-  int32_t eos_id = -1;
-  int num_completions = 1;  // `n >= 1`: prefills once and forks `n - 1` sibling completions via `fork_slot` / Radix CoW
-  SpecConfig cfg;
-  // Per-completion callbacks (`comp_idx in [0, num_completions)`):
-  std::function<GrammarSwitchCallback(int comp_idx)> make_grammar_switcher;
-  std::function<bool(int comp_idx, int32_t tok, const TokenLogprob* lp)> on_completion_token;
-  std::function<void(int comp_idx, SpecResult&& result)> on_completion_done;
-};
-
-class MultiSlotSpecScheduler {
- public:
-  MultiSlotSpecScheduler(engine::HybridDenseEngine& target,
-                         DFlashDrafter* dflash_drafter = nullptr,
-                         const MultiSlotSchedulerConfig& cfg = {});
-  ~MultiSlotSpecScheduler();
-  MultiSlotSpecScheduler(const MultiSlotSpecScheduler&) = delete;
-  MultiSlotSpecScheduler& operator=(const MultiSlotSpecScheduler&) = delete;
-
-  int max_slots() const;
-  int prefill_chunk_tokens() const;
-
-  // Thread-safe submission from HTTP handler threads or benchmark drivers.
-  void enqueue_request(BatchRequestSpec req);
-
-  // Executes one scheduler iteration on the GPU owner thread:
-  //   1. Cancels any disconnected/aborted queued or active slots immediately,
-  //   2. Admits queued requests into free slots with Radix CoW shared-prefix matching,
-  //   3. Runs at most ONE bounded prefill chunk (`<= prefill_chunk_tokens`) when decode slots are active,
-  //   4. Executes ONE 1-pass batched speculative draft + target verification + commit + tap ingest tick across all decoding slots.
-  // Returns `true` if work was performed or active/queued work still remains.
-  bool step_tick();
-
-  // Blocks until `has_active_work()` or `shutdown` or `timeout_ms` elapses (for dedicated server worker thread).
-  bool wait_for_work(int timeout_ms = 50);
-  void notify_work();
-  void notify_shutdown();
-  void invalidate_nonpaged_prefix_cache();
-
-  bool has_active_work() const;
-  std::vector<SlotStatusSnapshot> slots_snapshot() const;
-  SchedulerTelemetrySnapshot telemetry() const;
-
- private:
-  struct Impl;
-  std::unique_ptr<Impl> impl_;
-};
-
-struct BatchRunSummary {
-  std::vector<SpecResult> results;
-  double wall_ms = 0.0;
-  uint64_t total_prompt_tokens = 0;
-  uint64_t total_reused_prefix_tokens = 0;
-  uint64_t total_generated_tokens = 0;
-  uint64_t total_decode_ticks = 0;
-  uint64_t total_accepted_tokens = 0;
-
-  double aggregate_tok_per_sec() const {
-    if (wall_ms <= 0.0 || total_generated_tokens == 0) return 0.0;
-    return static_cast<double>(total_generated_tokens) * 1000.0 / wall_ms;
-  }
-  double mean_slot_tau(uint64_t total_slot_rounds) const {
-    return total_slot_rounds > 0 ? (static_cast<double>(total_accepted_tokens) / total_slot_rounds) : 1.0;
-  }
-};
-
-BatchRunSummary run_batch_speculative(engine::HybridDenseEngine& target,
-                                      DFlashDrafter* dflash_drafter,
-                                      std::vector<BatchRequestSpec> requests,
-                                      const MultiSlotSchedulerConfig& cfg = {});
 
 }  // namespace axd::spec
