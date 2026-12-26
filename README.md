@@ -27,7 +27,7 @@
   - `Gemma 2/3/4`, `Llama 3/3.1/3.2/3.3/4`, `Qwen 2/2.5/3`, `Mistral`/`Ministral`/`Devstral`/`Codestral`, `Phi-3/4`, `DeepSeek-R1-Distill`, and `EXAONE` across **all 28 standard GGML quant formats** (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`, `IQ4_XS`, `BF16`, ...).
   - Zero external driver-API/TMA dependencies on **Windows MSVC**, **Linux x86_64**, and **Linux ARM64 (`aarch64`)**.
 
-**Jump to:** [Quick Start](#quick-start) · [Multi-Protocol Serving & Multi-GPU](#multi-protocol-serving-claude-code--codex-cli--ollama--router-mode) · [Pre-Quantized Models](#pre-quantized-models-on-huggingface) · [Key Architecture](#key-architecture-highlights) · [Multi-Request Benchmarks (`v0.3.1`)](#multi-request-continuous-batching-benchmarks-v031--muse-glimmer-15-30b) · [Gemma 4 31B Benchmarks (`v0.3.0`)](#gemma-4-31b-dense-benchmarks-v030) · [Muse-Glimmer & DGX Spark Benchmarks](#muse-glimmer-15-30b-vram-ledger--benchmarks) · [Multimodal Vision](#multimodal-vision-gemma-4-27l--muse-50l)
+**Jump to:** [Quick Start](#quick-start) · [Multi-Protocol Serving & Multi-GPU](#multi-protocol-serving-claude-code--codex-cli--ollama--router-mode) · [Pre-Quantized Models](#pre-quantized-models-on-huggingface) · [Key Architecture](#key-architecture-highlights) · [Multi-Request Benchmarks (`v0.3.1`)](#multi-request-continuous-batching-benchmarks-v031--muse-glimmer-15-30b) · [Gemma 4 31B Benchmarks (`v0.3.0`)](#gemma-4-31b-dense-benchmarks-v030) · [Muse-Glimmer & DGX Spark Benchmarks](#muse-glimmer-15-30b-vram-ledger--benchmarks) · [RTX 5070 Ti Benchmarks](#5-rtx-5070-ti-16gb-win16g) · [Multimodal Vision](#multimodal-vision-gemma-4-27l--muse-50l)
 
 ---
 
@@ -670,6 +670,28 @@ Measured on **`1× NVIDIA GeForce RTX 5060 Ti 16GB`** (`36 SMs`, `180 W`, `448 G
 
 </details>
 
+### 5. RTX 5070 Ti 16GB Win16G
+
+Measured with BXD `v0.1.1` on one RTX 5070 Ti (300 W) with Muse Glimmer 1.5 Win16G and the NVFP4 DFlash-2 drafter. Each cell reports the best of three runs after warmup.
+
+| 4K prefill | 16K prefill | 32K prefill | 50L vision encoder (512×512) |
+| ---: | ---: | ---: | ---: |
+| 3,375.9 tok/s | 3,189.7 tok/s | 2,992.9 tok/s | 56.13 ms |
+
+Decode in tok/s with mean tokens per verification round in parentheses. C1, 4,096 context, INT8 KV, auto routing, T=0, up to 256 tokens. [Method and commands](docs/rtx5070ti-win16g.md)
+
+| sparkDash | AR | M=8 strict | M=16 strict | M=16 relaxed |
+| :--- | ---: | ---: | ---: | ---: |
+| EN `structured_c1` | 51.93 | 292.54 (7.97) | 505.34 (15.94) | — |
+| EN `code_c1` | 52.18 | 248.31 (6.69) | 462.78 (14.50) | 464.23 (14.33) |
+| EN `json_c1` | 51.19 | 207.80 (5.54) | 244.44 (7.50) | 275.80 (8.50) |
+| EN `json_guided_c1` | 50.03 | 202.48 (5.93) | 230.43 (7.73) | — |
+| EN `prose_c1` | 51.55 | 127.93 (3.49) | 134.03 (3.86) | 163.55 (5.10) |
+| KO `structured_c1` | 51.25 | 287.98 (7.97) | 498.62 (15.94) | — |
+| KO `code_c1` | 51.81 | 247.07 (6.69) | 356.30 (10.88) | 459.99 (14.50) |
+| KO `json_c1` | 50.83 | 250.03 (6.71) | 290.57 (9.11) | 279.58 (8.79) |
+| KO `json_guided_c1` | 49.61 | 200.65 (5.93) | 239.72 (7.97) | — |
+| KO `prose_c1` | 51.09 | 98.64 (2.71) | 107.85 (3.07) | 103.31 (3.19) |
 ---
 
 ## Multimodal Vision (Gemma 4 27L & Muse 50L)
