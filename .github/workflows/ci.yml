@@ -66,5 +66,5 @@ jobs:
           set -euo pipefail
           cmake -S . -B build-arm64 -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DBXD_CUDA=ON -DBXD_CUDA_ARCH=121a-real -DBXD_WERROR=ON
-          cmake --build build-arm64 --target bxd bxd-host-tests dense_hyper_w3_fixture fitq_encoder vtq_encoder -j
+          cmake --build build-arm64 --target bxd bxd-host-tests dense_hyper_w3_fixture fitq_encoder vtq_encoder -j 1
           ctest --test-dir build-arm64 --output-on-failure
