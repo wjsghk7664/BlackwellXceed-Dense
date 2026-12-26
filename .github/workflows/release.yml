@@ -1,74 +1,266 @@
-name: Release Binaries (Blackwell sm_120a & DGX Spark sm_121a)
+# Auto-generated from CUDAXceed v1.0.1 SSOT via scripts/export_fork.py (blackwellxceed-dense)
+name: Release (BlackwellXceed-Dense)
 
 on:
+  push:
+    tags:
+      - 'v*'
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build & attach assets (e.g. v0.2.0)"
-        required: true
+        description: 'Release tag to package (defaults to github.ref_name)'
+        required: false
         type: string
-  push:
-    tags:
-      - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build-linux:
+  build-host:
+    name: Build Host Tarball (Linux x86_64, glibc 2.35+)
     runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    container:
+      image: ubuntu:22.04
     steps:
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.tag || github.ref }}
 
-      - name: Install CUDA 12.8 Compiler & Runtime Dev
+      - name: Install build tools (Ubuntu 22.04 glibc 2.35 + GCC 13 + CMake 3.28+)
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
-          set -euo pipefail
-          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
-          sudo dpkg -i cuda-keyring_1.1-1_all.deb
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ninja-build cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-cccl-12-8
-          echo "/usr/local/cuda-12.8/bin" >> "$GITHUB_PATH"
-          echo "CUDA_PATH=/usr/local/cuda-12.8" >> "$GITHUB_ENV"
-          echo "CUDAToolkit_ROOT=/usr/local/cuda-12.8" >> "$GITHUB_ENV"
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl software-properties-common gpg-agent ninja-build python3 python3-pip binutils
+          add-apt-repository -y ppa:ubuntu-toolchain-r/test
+          apt-get update
+          apt-get install -y --no-install-recommends g++-13
+          pip3 install --no-cache-dir "cmake>=3.28,<4.0"
 
-      - name: Configure & Build Blackwell sm_120a (-Werror)
+      - name: Configure & Build (Host-Only, WERROR, Portable glibc 2.35)
         run: |
-          set -euo pipefail
-          nvcc --version
-          g++ --version | head -n 1
-          cmake -S . -B build-cuda -G Ninja \
+          SHORT_SHA="$(printf '%s' "${GITHUB_SHA}" | cut -c1-12)"
+          cmake -S . -B build-host -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DBXD_CUDA=ON \
-            -DBXD_CUDA_ARCH=120a-real \
-            -DBXD_WERROR=ON
-          cmake --build build-cuda --target bxd bxd-host-tests -j
+            -DCMAKE_CXX_COMPILER=g++-13 \
+            -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \
+            -DBXD_CUDA=OFF \
+            -DBXD_WERROR=ON \
+            -DVX_GIT_SHA="${SHORT_SHA}"
+          cmake --build build-host -j
+          ctest --test-dir build-host --output-on-failure
 
-      - name: Run Unit Tests
-        run: ./build-cuda/bxd-host-tests
-
-      - name: Stage Linux Binary
+      - name: Verify GLIBC <= 2.35 & Static libstdc++ Portability
         run: |
-          mkdir -p dist
-          cp build-cuda/bxd dist/bxd-linux-x86_64-sm120a
-          chmod +x dist/bxd-linux-x86_64-sm120a
-          ls -lh dist/bxd-linux-x86_64-sm120a
+          for bin in build-host/bxd build-host/vx; do
+            test -x "$bin" || continue
+            if ldd "$bin" | grep -q 'libstdc++\.so'; then
+              echo "ERROR: $bin dynamically links libstdc++.so" >&2
+              exit 1
+            fi
+            BAD_GLIBC="$(readelf --version-info -W "$bin" | grep -oE 'GLIBC_2\.(3[6-9]|[4-9][0-9])' | sort -u || true)"
+            if [ -n "$BAD_GLIBC" ]; then
+              echo "ERROR: $bin requires glibc > 2.35: $BAD_GLIBC" >&2
+              exit 1
+            fi
+          done
 
-      - name: Upload Linux Artifact
+      - name: Package Host Tarball
+        env:
+          REL_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          SAFE_TAG="$(printf '%s' "${REL_TAG}" | tr -c 'A-Za-z0-9._-' '-')"
+          PKG="blackwellxceed-dense-${SAFE_TAG}-linux-x86_64-host"
+          cmake --install build-host --prefix "${PWD}/dist/${PKG}"
+          tar -C "${PWD}/dist" -czf "${PKG}.tar.gz" "${PKG}"
+          sha256sum "${PKG}.tar.gz" > "${PKG}.sha256"
+
+      - name: Upload Host Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: bxd-linux-x86_64-sm120a
-          path: dist/bxd-linux-x86_64-sm120a
+          name: release-host
+          path: |
+            blackwellxceed-dense-*-linux-x86_64-host.tar.gz
+            blackwellxceed-dense-*-linux-x86_64-host.sha256
 
-  build-linux-arm64:
-    runs-on: ubuntu-24.04-arm
+  build-cuda:
+    name: Build CUDA 12.9 Tarball (120a-real, Linux x86_64, glibc 2.35+)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    container:
+      image: nvidia/cuda:12.9.1-devel-ubuntu22.04
     steps:
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Install build tools (Ubuntu 22.04 glibc 2.35 + GCC 13 + CMake 3.28+)
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl software-properties-common gpg-agent ninja-build python3 python3-pip binutils
+          add-apt-repository -y ppa:ubuntu-toolchain-r/test
+          apt-get update
+          apt-get install -y --no-install-recommends g++-13
+          pip3 install --no-cache-dir "cmake>=3.28,<4.0"
+
+      - name: Configure & Build (120a-real, WERROR, Portable glibc 2.35)
+        run: |
+          SHORT_SHA="$(printf '%s' "${GITHUB_SHA}" | cut -c1-12)"
+          cmake -S . -B build-cuda -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=g++-13 \
+            -DCMAKE_CUDA_HOST_COMPILER=g++-13 \
+            -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \
+            -DBXD_CUDA=ON \
+            -DBXD_CUDA_ARCH="120a-real" \
+            -DBXD_WERROR=ON \
+            -DVX_GIT_SHA="${SHORT_SHA}"
+          cmake --build build-cuda -j 2
+          ctest --test-dir build-cuda --output-on-failure
+
+      - name: Verify GLIBC <= 2.35 & Static libstdc++ Portability
+        run: |
+          for bin in build-cuda/bxd build-cuda/vx; do
+            test -x "$bin" || continue
+            if ldd "$bin" | grep -q 'libstdc++\.so'; then
+              echo "ERROR: $bin dynamically links libstdc++.so" >&2
+              exit 1
+            fi
+            BAD_GLIBC="$(readelf --version-info -W "$bin" | grep -oE 'GLIBC_2\.(3[6-9]|[4-9][0-9])' | sort -u || true)"
+            if [ -n "$BAD_GLIBC" ]; then
+              echo "ERROR: $bin requires glibc > 2.35: $BAD_GLIBC" >&2
+              exit 1
+            fi
+          done
+
+      - name: Package CUDA Tarball (cuda12.9-sm120a)
+        env:
+          REL_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          SAFE_TAG="$(printf '%s' "${REL_TAG}" | tr -c 'A-Za-z0-9._-' '-')"
+          PKG="blackwellxceed-dense-${SAFE_TAG}-linux-x86_64-cuda12.9-sm120a"
+          cmake --install build-cuda --prefix "${PWD}/dist/${PKG}"
+          rm -rf build-cuda
+          tar -C "${PWD}/dist" -czf "${PKG}.tar.gz" "${PKG}"
+          rm -rf "${PWD}/dist"
+          sha256sum "${PKG}.tar.gz" > "${PKG}.sha256"
+
+      - name: Upload CUDA Artifact (cuda12.9-sm120a)
+        uses: actions/upload-artifact@v4
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          name: release-cuda12.9-sm120a
+          path: |
+            blackwellxceed-dense-*-linux-x86_64-cuda12.9-sm120a.tar.gz
+            blackwellxceed-dense-*-linux-x86_64-cuda12.9-sm120a.sha256
+
+  build-windows:
+    name: Build Windows x64 Archive (${{ matrix.label }})
+    runs-on: windows-2022
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suffix: cuda12.9-sm120a
+            label: "CUDA 12.9 (120a-real)"
+            cuda: "ON"
+            archs: "120a-real"
+          - suffix: host
+            label: "Host-Only"
+            cuda: "OFF"
+            archs: ""
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Activate Visual Studio 2022 x64 MSVC toolchain
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Ensure Ninja is installed
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install -y --no-progress ninja
+          }
+
+      - name: Install CUDA 12.9 Toolkit (minimal compiler & runtime dev)
+        if: matrix.cuda == 'ON'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cudaUrl = "https://developer.download.nvidia.com/compute/cuda/12.9.1/network_installers/cuda_12.9.1_windows_network.exe"
+          $installer = Join-Path $env:RUNNER_TEMP "cuda_12.9.1_windows_network.exe"
+          curl.exe -fsSL "$cudaUrl" -o "$installer"
+          $args = @("-s", "nvcc_12.9", "cudart_12.9", "cublas_dev_12.9", "cublas_12.9", "cccl_12.9", "crt_12.9", "curand_dev_12.9")
+          $p = Start-Process -FilePath $installer -ArgumentList $args -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "CUDA 12.9 installer exited with $($p.ExitCode)" }
+          $cudaRoot = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9"
+          if (-not (Test-Path "$cudaRoot\bin\nvcc.exe")) { throw "nvcc.exe not found under $cudaRoot" }
+          "$cudaRoot\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "CUDA_PATH=$cudaRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CUDAToolkit_ROOT=$cudaRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Remove-Item -Force -ErrorAction SilentlyContinue $installer
+
+      - name: Configure, Build & Test (${{ matrix.label }}, /WX)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $shortSha = $env:GITHUB_SHA.Substring(0, [Math]::Min(12, $env:GITHUB_SHA.Length))
+          $cmakeArgs = @(
+            "-S", ".", "-B", "build-win", "-G", "Ninja",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DBXD_CUDA=${{ matrix.cuda }}",
+            "-DBXD_WERROR=ON",
+            "-DVX_GIT_SHA=$shortSha"
+          )
+          if ("${{ matrix.cuda }}" -eq "ON") {
+            $cmakeArgs += @("-DBXD_CUDA_ARCH=${{ matrix.archs }}")
+          }
+          cmake @cmakeArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $jobs = if ("${{ matrix.cuda }}" -eq "ON") { 2 } else { 4 }
+          cmake --build build-win --parallel $jobs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir build-win --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package Windows Zip Archive (${{ matrix.suffix }})
+        shell: pwsh
+        env:
+          REL_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $safeTag = ($env:REL_TAG -replace '[^A-Za-z0-9._-]', '-')
+          $pkg = "blackwellxceed-dense-$safeTag-windows-x64-${{ matrix.suffix }}"
+          $stage = Join-Path $PWD "dist\$pkg"
+          cmake --install build-win --prefix "$stage"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item -Recurse -Force build-win
+          Compress-Archive -Path "$stage" -DestinationPath "$pkg.zip" -CompressionLevel Optimal
+          Remove-Item -Recurse -Force dist
+          $hash = (Get-FileHash -Path "$pkg.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText("$PWD\$pkg.sha256", "$hash  $pkg.zip`n", [System.Text.UTF8Encoding]::new($false))
+
+      - name: Upload Windows Artifact (${{ matrix.suffix }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-${{ matrix.suffix }}
+          path: |
+            blackwellxceed-dense-*-windows-x64-${{ matrix.suffix }}.zip
+            blackwellxceed-dense-*-windows-x64-${{ matrix.suffix }}.sha256
+
+  build-arm64:
+    name: Build ARM64 DGX Spark Tarball (sm_121a, CUDA 13.0)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Install CUDA 13.0 SBSA Compiler & Runtime Dev (sm_121a)
         run: |
@@ -78,116 +270,73 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq ninja-build cuda-nvcc-13-0 cuda-cudart-dev-13-0 cuda-cccl-13-0 cuda-crt-13-0
           echo "/usr/local/cuda-13.0/bin" >> "$GITHUB_PATH"
-          echo "CUDA_PATH=/usr/local/cuda-13.0" >> "$GITHUB_ENV"
           echo "CUDAToolkit_ROOT=/usr/local/cuda-13.0" >> "$GITHUB_ENV"
 
-      - name: Configure & Build DGX Spark sm_121a ARM64 (-Werror)
+      - name: Configure, Build & Test (ARM64 sm_121a, -Werror)
         run: |
           set -euo pipefail
-          nvcc --version
-          g++ --version | head -n 1
-          cmake -S . -B build-cuda -G Ninja \
+          SHORT_SHA="$(printf '%s' "${GITHUB_SHA}" | cut -c1-12)"
+          cmake -S . -B build-arm64 -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DBXD_CUDA=ON \
-            -DBXD_CUDA_ARCH=121a-real \
-            -DBXD_WERROR=ON
-          cmake --build build-cuda --target bxd bxd-host-tests -j
+            -DBXD_CUDA_ARCH="121a-real" \
+            -DBXD_WERROR=ON \
+            -DVX_GIT_SHA="${SHORT_SHA}"
+          cmake --build build-arm64 -j 2
+          ctest --test-dir build-arm64 --output-on-failure
 
-      - name: Run Unit Tests
-        run: ./build-cuda/bxd-host-tests
-
-      - name: Stage Linux ARM64 Binary
-        run: |
-          mkdir -p dist
-          cp build-cuda/bxd dist/bxd-linux-aarch64-sm121a
-          chmod +x dist/bxd-linux-aarch64-sm121a
-          ls -lh dist/bxd-linux-aarch64-sm121a
-
-      - name: Upload Linux ARM64 Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: bxd-linux-aarch64-sm121a
-          path: dist/bxd-linux-aarch64-sm121a
-
-  build-windows:
-    runs-on: windows-2022
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.tag || github.ref }}
-
-      - name: Install CUDA 12.8.1 Compiler & Runtime Dev
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $installer = "$env:RUNNER_TEMP\cuda_12.8.1_windows_network.exe"
-          curl.exe -fL "https://developer.download.nvidia.com/compute/cuda/12.8.1/network_installers/cuda_12.8.1_windows_network.exe" -o $installer
-          $proc = Start-Process -FilePath $installer -ArgumentList "-s", "-n", "nvcc_12.8", "cudart_12.8", "visual_studio_integration_12.8" -Wait -PassThru
-          if ($proc.ExitCode -ne 0) { throw "CUDA installer failed with exit code $($proc.ExitCode)" }
-          $cudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8"
-          if (-not (Test-Path "$cudaPath\bin\nvcc.exe")) { throw "nvcc.exe not found under $cudaPath" }
-          "$cudaPath\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          "CUDA_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "CUDA_PATH_V12_8=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "CUDAToolkit_ROOT=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-
-      - name: Configure & Build Blackwell sm_120a (/WX)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          nvcc --version
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake -S . -B build-cuda `
-            -T "cuda=$env:CUDA_PATH" `
-            -DBXD_CUDA=ON `
-            -DBXD_CUDA_ARCH=120a-real `
-            -DBXD_WERROR=ON
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake --build build-cuda --config Release --target bxd bxd-host-tests -j
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Run Unit Tests
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          .\build-cuda\Release\bxd-host-tests.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Stage Windows Binary
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item build-cuda\Release\bxd.exe dist\bxd-win64-sm120a.exe
-          Get-Item dist\bxd-win64-sm120a.exe
-
-      - name: Upload Windows Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: bxd-win64-sm120a.exe
-          path: dist/bxd-win64-sm120a.exe
-
-  publish-assets:
-    needs: [build-linux, build-linux-arm64, build-windows]
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Download Artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: dist
-          merge-multiple: true
-
-      - name: Generate SHA256SUMS.txt & Upload to Release
+      - name: Package ARM64 Tarball
         env:
-          GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+          REL_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
-          cd dist
-          chmod +x bxd-linux-x86_64-sm120a bxd-linux-aarch64-sm121a
-          sha256sum bxd-linux-x86_64-sm120a bxd-linux-aarch64-sm121a bxd-win64-sm120a.exe > SHA256SUMS.txt
+          SAFE_TAG="$(printf '%s' "${REL_TAG}" | tr -c 'A-Za-z0-9._-' '-')"
+          PKG="blackwellxceed-dense-${SAFE_TAG}-linux-arm64-cuda13.0-sm121a"
+          cmake --install build-arm64 --prefix "${PWD}/dist/${PKG}"
+          rm -rf build-arm64
+          tar -C "${PWD}/dist" -czf "${PKG}.tar.gz" "${PKG}"
+          rm -rf "${PWD}/dist"
+          sha256sum "${PKG}.tar.gz" > "${PKG}.sha256"
+
+      - name: Upload ARM64 Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-arm64-sm121a
+          path: |
+            blackwellxceed-dense-*-linux-arm64-cuda13.0-sm121a.tar.gz
+            blackwellxceed-dense-*-linux-arm64-cuda13.0-sm121a.sha256
+
+  publish-release:
+    name: Publish GitHub Release Assets
+    needs: [build-host, build-cuda, build-windows, build-arm64]
+    runs-on: ubuntu-24.04
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Combine SHA256SUMS.txt
+        run: |
+          cd release-assets
+          cat *.sha256 | tr -d '\r' | sort -k2,2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
-          if ! gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create "$TAG_NAME" --repo "$GITHUB_REPOSITORY" --title "BlackwellXceed-Dense $TAG_NAME" --generate-notes
+
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REL_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          shopt -s nullglob
+          ASSETS=(release-assets/*.tar.gz release-assets/*.zip release-assets/SHA256SUMS.txt)
+          if gh release view "${REL_TAG}" >/dev/null 2>&1; then
+            gh release upload "${REL_TAG}" "${ASSETS[@]}" --clobber
+          else
+            gh release create "${REL_TAG}" "${ASSETS[@]}" \
+              --verify-tag --title "BlackwellXceed-Dense ${REL_TAG}" --generate-notes
           fi
-          gh release upload "$TAG_NAME" --repo "$GITHUB_REPOSITORY" bxd-linux-x86_64-sm120a bxd-linux-aarch64-sm121a bxd-win64-sm120a.exe SHA256SUMS.txt --clobber
