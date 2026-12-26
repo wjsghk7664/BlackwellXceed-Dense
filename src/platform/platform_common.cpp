@@ -8,6 +8,7 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#include <shellapi.h>
 #endif
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
@@ -278,6 +279,34 @@ bool set_env_utf8(std::string_view name, std::string_view value) {
   const std::string v(value);
   return ::setenv(n.c_str(), v.c_str(), 1) == 0;
 #endif
+}
+
+Utf8CliArgs init_cli_utf8(int& argc, char**& argv) {
+  Utf8CliArgs out;
+#if defined(_WIN32)
+  SetConsoleCP(CP_UTF8);
+  SetConsoleOutputCP(CP_UTF8);
+  int wargc = 0;
+  if (LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc)) {
+    out.storage.reserve(static_cast<size_t>(wargc));
+    out.argv.reserve(static_cast<size_t>(wargc) + 1);
+    for (int i = 0; i < wargc; ++i) {
+      const int n = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, nullptr, 0, nullptr, nullptr);
+      std::string s(n > 0 ? static_cast<size_t>(n - 1) : 0, '\0');
+      if (n > 1) WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, s.data(), n, nullptr, nullptr);
+      out.storage.push_back(std::move(s));
+    }
+    LocalFree(wargv);
+    for (auto& s : out.storage) out.argv.push_back(s.data());
+    out.argv.push_back(nullptr);
+    argc = static_cast<int>(out.storage.size());
+    argv = out.argv.data();
+  }
+#else
+  (void)argc;
+  (void)argv;
+#endif
+  return out;
 }
 
 }  // namespace vx::platform

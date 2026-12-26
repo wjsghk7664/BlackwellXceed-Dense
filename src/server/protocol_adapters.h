@@ -1,13 +1,14 @@
 #pragma once
-// Native Multi-Protocol API Adapters for BlackwellXceed-Dense (`bxd serve`):
-//   1. Anthropic Messages API (`POST /v1/messages`, `POST /v1/messages/count_tokens`) — zero-proxy Claude Code & SDK support
-//   2. OpenAI Responses API (`POST /v1/responses`, `GET/DELETE /v1/responses/{id}`) — Codex CLI & agentic `previous_response_id` support
-//   3. Ollama Compatibility API (`/api/tags`, `/api/show`, `/api/ps`, `/api/version`, `/api/chat`, `/api/generate`)
-//
-// Pure C++20 host module (compiled in `bxdhost`, zero external deps, 100% unit-testable without CUDA).
+// Protocol Adapters for CUDAXceed Dense OpenAIServer:
+//   1. Anthropic Messages API (/v1/messages, /v1/messages/count_tokens, SSE)
+//   2. OpenAI Responses API (/v1/responses, GET/DELETE /v1/responses/{id}, previous_response_id LRU, SSE)
+//   3. Ollama Compatibility API (/api/version, /api/tags, /api/ps, /api/show, /api/chat, /api/generate)
+
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -17,173 +18,229 @@
 
 namespace axd::server {
 
-// Canonical inference request produced by Anthropic, OpenAI Responses, and Ollama adapters.
-struct CanonicalChatInput {
-  std::string requested_model;
+struct CanonicalChatRequest {
+  std::string model;
   std::vector<ChatMessage> messages;
   std::vector<ToolDef> tools;
   ToolChoiceMode tool_choice = ToolChoiceMode::Auto;
   std::string forced_tool_name;
   bool parallel_tool_calls = true;
-  std::string response_schema_json;
-
-  int max_tokens = 0;  // 0 -> caller fills default
-  float temperature = 0.0f;
-  float top_p = 1.0f;
-  int top_k = 0;
-  float min_p = 0.0f;
-  float repetition_penalty = 1.0f;
-  float presence_penalty = 0.0f;
-  float frequency_penalty = 0.0f;
-  uint64_t seed = 42;
-  bool has_seed = false;
+  std::string json_schema_str;
   std::vector<std::string> stop_sequences;
-
-  std::string reasoning_effort;  // "", "auto", "none", "low", "medium", "high"
-  bool has_explicit_thinking = false;
-  bool explicit_thinking = false;
   bool stream = false;
-  bool store_response = true;
+  bool raw_prompt = false;
+  std::string raw_prompt_text;
+  bool has_temperature = false;
+  float temperature = 0.7f;
+  bool has_top_p = false;
+  float top_p = 0.95f;
+  bool has_top_k = false;
+  int top_k = 40;
+  bool has_min_p = false;
+  float min_p = 0.05f;
+  bool has_repeat_penalty = false;
+  float repeat_penalty = 1.0f;
+  bool has_presence_penalty = false;
+  float presence_penalty = 0.0f;
+  bool has_frequency_penalty = false;
+  float frequency_penalty = 0.0f;
+  bool has_max_tokens = false;
+  int max_tokens = 2048;
+  bool has_seed = false;
+  uint64_t seed = 0;
+  bool has_enable_thinking = false;
+  bool enable_thinking = true;
+  std::string reasoning_effort = "low";
   std::string previous_response_id;
+  bool store_response = true;
 };
 
-struct CanonicalChatOutcome {
-  std::string id;
-  std::string model;
-  int64_t created_unix = 0;
+struct CanonicalChatResult {
   std::string content;
   std::string reasoning;
   std::vector<ToolCall> tool_calls;
-  std::string stop_reason;  // "stop", "length", "stop_sequence", "tool_calls"
-  std::string matched_stop_seq;
+  std::string finish_reason = "stop";  // "stop", "length", "tool_calls"
+  bool hit_max_tokens = false;         // Preserved even when tool_calls is non-empty!
   int prompt_tokens = 0;
-  int cached_prompt_tokens = 0;
   int completion_tokens = 0;
-  double prefill_ms = 0.0;
-  double gen_ms = 0.0;
+  int reused_prefix_tokens = 0;
+  std::string matched_stop;
+  int64_t total_duration_ns = 0;
+  int64_t prompt_eval_duration_ns = 0;
+  int64_t eval_duration_ns = 0;
 };
 
-// Bounded thread-safe LRU store for OpenAI Responses API `previous_response_id` chaining + `GET/DELETE`.
-struct StoredResponseRecord {
-  std::string response_id;
+// Bounded thread-safe LRU store for OpenAI Responses API `previous_response_id` + GET/DELETE.
+struct StoredResponse {
+  std::string id;
   std::string model;
-  std::vector<ChatMessage> conversation;  // Full message history including assistant output
+  int64_t created_at = 0;
   std::string response_json;
+  std::vector<ChatMessage> history;
 };
 
 class ResponseStateStore {
  public:
-  static constexpr size_t kMaxEntries = 256;
-
-  bool get(const std::string& id, StoredResponseRecord& out) const;
-  void put(StoredResponseRecord rec);
-  bool erase(const std::string& id);
+  explicit ResponseStateStore(size_t max_entries = 256);
+  void put(StoredResponse rec);
+  std::optional<StoredResponse> get(std::string_view id) const;
+  bool erase(std::string_view id);
+  size_t size() const;
 
  private:
+  size_t max_entries_ = 256;
   mutable std::mutex mu_;
+  std::unordered_map<std::string, StoredResponse> map_;
   std::deque<std::string> order_;
-  std::unordered_map<std::string, StoredResponseRecord> map_;
 };
 
-// --- 1. Anthropic Messages API (`/v1/messages`, `/v1/messages/count_tokens`) ---
+// ---- 1. Anthropic Messages API ----
 bool parse_anthropic_messages_request(const JsonValue& body,
-                                      int default_max_tokens,
-                                      CanonicalChatInput& out,
-                                      std::string& err_out);
-
-std::string format_anthropic_message_response(const CanonicalChatOutcome& o);
-
-class AnthropicSseFormatter {
- public:
-  AnthropicSseFormatter(std::string msg_id, std::string model, int input_tokens, int cached_input_tokens);
-
-  std::string emit_start();
-  std::string emit_thinking_delta(std::string_view delta);
-  std::string emit_text_delta(std::string_view delta);
-  std::string emit_tool_call(const ToolCall& tc);
-  std::string emit_finish(std::string_view canonical_stop_reason, int output_tokens);
-
- private:
-  std::string close_active_block();
-
-  std::string msg_id_;
-  std::string model_;
-  int input_tokens_ = 0;
-  int cached_input_tokens_ = 0;
-  int next_block_idx_ = 0;
-  int active_block_idx_ = -1;
-  enum class BlockKind : uint8_t { None, Thinking, Text } active_kind_ = BlockKind::None;
-  bool started_ = false;
-  bool finished_ = false;
+                                      CanonicalChatRequest& out,
+                                      std::string& err_out,
+                                      bool require_max_tokens = true);
+struct AnthropicUsageSplit {
+  int input_tokens = 0;
+  int output_tokens = 0;
+  int cache_creation_input_tokens = 0;
+  int cache_read_input_tokens = 0;
 };
+AnthropicUsageSplit split_anthropic_usage(int prompt_tokens, int reused_prefix_tokens, int completion_tokens);
 
-// --- 2. OpenAI Responses API (`/v1/responses`) ---
+std::string format_anthropic_messages_response(const std::string& msg_id,
+                                               const std::string& model,
+                                               const CanonicalChatResult& res);
+std::string format_anthropic_error(std::string_view err_type, std::string_view message);
+std::string format_anthropic_sse_event(std::string_view event_name, std::string_view json_data);
+
+// ---- 2. OpenAI Responses API ----
 bool parse_openai_responses_request(const JsonValue& body,
-                                    const ResponseStateStore& store,
-                                    int default_max_tokens,
-                                    CanonicalChatInput& out,
-                                    int& err_http_code,
+                                    const ResponseStateStore* store,
+                                    CanonicalChatRequest& out,
                                     std::string& err_out);
+std::string format_openai_responses_object(const std::string& resp_id,
+                                           const std::string& model,
+                                           int64_t created_at,
+                                           const CanonicalChatResult& res,
+                                           std::string_view status_override = "");
+std::string format_openai_responses_sse_event(std::string_view event_name, std::string_view json_data);
 
-std::string format_openai_response_object(const CanonicalChatOutcome& o);
-
+// Stateful SSE event builder for OpenAI Responses API (`/v1/responses`, `stream: true`).
+// Tracks per-output-item ID & segment buffers across interleaved `Text A -> Tool call -> Text B`,
+// guarantees matching `output_index` / `item_id`s in final `response.output`, and emits
+// `event: response.incomplete` with `incomplete_details` when truncated (`finish_reason == "length"`).
 class ResponsesSseFormatter {
  public:
-  ResponsesSseFormatter(std::string resp_id, std::string model, int64_t created_unix);
+  ResponsesSseFormatter(std::string resp_id, std::string model, int64_t created_at);
 
-  std::string emit_start();
+  std::string emit_created();
   std::string emit_reasoning_delta(std::string_view delta);
   std::string emit_text_delta(std::string_view delta);
   std::string emit_tool_call(const ToolCall& tc);
-  std::string emit_completed(const CanonicalChatOutcome& final_outcome);
+  // Closes any still-open output item (marking it `"incomplete"` when truncated) and returns its SSE events
+  // along with the exact final response JSON matching every emitted `output_index` and `item_id` 1:1.
+  std::string close_open_items_for_completion(const CanonicalChatResult& res);
+  std::string build_final_response_json(const CanonicalChatResult& res) const;
+  std::string emit_completed(const CanonicalChatResult& res, std::string_view prebuilt_response_json = "");
 
  private:
-  std::string close_reasoning_if_open();
-  std::string close_text_if_open();
+  enum class ItemKind : uint8_t { Reasoning = 0, Message = 1, FunctionCall = 2 };
+  struct CompletedItem {
+    ItemKind kind = ItemKind::Message;
+    int output_index = 0;
+    std::string id;
+    std::string status = "completed";
+    std::string text;      // reasoning summary or message output_text
+    std::string call_id;
+    std::string name;
+    std::string arguments;
+  };
+
+  std::string close_reasoning_if_open(std::string_view final_status = "completed");
+  std::string close_text_if_open(std::string_view final_status = "completed");
 
   std::string resp_id_;
   std::string model_;
-  int64_t created_unix_ = 0;
-  int seq_ = 0;
+  int64_t created_at_ = 0;
   int next_output_idx_ = 0;
+  int next_reasoning_seq_ = 0;
+  int next_message_seq_ = 0;
   int next_tool_call_idx_ = 0;
   int reasoning_out_idx_ = -1;
   int message_out_idx_ = -1;
-  std::string reasoning_item_id_;
-  std::string message_item_id_;
-  std::string full_reasoning_;
-  std::string full_text_;
-  bool started_ = false;
+  std::string cur_reasoning_id_;
+  std::string cur_message_id_;
+  std::string reasoning_acc_;
+  std::string text_acc_;
+  std::string total_text_acc_;
+  std::vector<CompletedItem> completed_items_;
+  bool created_emitted_ = false;
 };
 
-// --- 3. Ollama Compatibility API (`/api/tags`, `/api/show`, `/api/ps`, `/api/chat`, `/api/generate`) ---
-// `ModelCatalogInfo` is declared in `server/openai_server.h`.
-
+// ---- 3. Ollama Compatibility API ----
 bool parse_ollama_chat_request(const JsonValue& body,
-                               int default_max_tokens,
-                               CanonicalChatInput& out,
+                               CanonicalChatRequest& out,
                                std::string& err_out);
-
 bool parse_ollama_generate_request(const JsonValue& body,
-                                   int default_max_tokens,
-                                   CanonicalChatInput& out,
+                                   CanonicalChatRequest& out,
                                    std::string& err_out);
-
-std::string format_ollama_chat_chunk_ndjson(std::string_view model,
+std::string format_ollama_version();
+std::string format_ollama_tags(const std::vector<ModelCatalogInfo>& catalog,
+                               const std::string& active_model_id,
+                               uint64_t active_size_bytes,
+                               const std::string& active_quant,
+                               const std::string& active_family);
+std::string format_ollama_ps(const std::string& active_model_id,
+                             bool loaded,
+                             uint64_t vram_bytes,
+                             int context_length,
+                             const std::string& quant,
+                             const std::string& family);
+std::string format_ollama_show(const std::string& model_id,
+                               const std::string& family,
+                               const std::string& quant,
+                               int n_layer,
+                               int n_embd,
+                               int context_length,
+                               bool has_vision);
+std::string format_ollama_chat_response(const std::string& model,
+                                        const CanonicalChatResult& res);
+std::string format_ollama_generate_response(const std::string& model,
+                                            const CanonicalChatResult& res);
+std::string format_ollama_chat_stream_chunk(const std::string& model,
                                             std::string_view content_delta,
                                             std::string_view thinking_delta,
-                                            const std::vector<ToolCall>& tool_calls,
                                             bool done,
-                                            const CanonicalChatOutcome* final_outcome = nullptr);
-
-std::string format_ollama_generate_chunk_ndjson(std::string_view model,
+                                            const CanonicalChatResult* final_res = nullptr);
+std::string format_ollama_generate_stream_chunk(const std::string& model,
                                                 std::string_view response_delta,
                                                 std::string_view thinking_delta,
                                                 bool done,
-                                                const CanonicalChatOutcome* final_outcome = nullptr);
+                                                const CanonicalChatResult* final_res = nullptr);
 
-std::string format_ollama_tags_json(const std::vector<ModelCatalogInfo>& models);
-std::string format_ollama_ps_json(const std::vector<ModelCatalogInfo>& models);
-std::string format_ollama_show_json(const ModelCatalogInfo& m);
+// Shared inline MuseOutputStreamParser -> canonical delta + tool-call dispatcher used by
+// `OpenAIServer::run_canonical_chat()` (and directly host-tested) so tool calls stream inline at
+// the exact point they occur (`Text A -> Tool -> Text B`, NEVER coalesced `Text AB -> Tool`)!
+bool dispatch_muse_chunk_inline(
+    MuseParsedChunk& ch,
+    StopSequenceFilter& stop_filter,
+    bool parallel_tool_calls,
+    CanonicalChatResult& out_res,
+    const std::function<bool(std::string_view content_delta, std::string_view reasoning_delta)>& emit_pair,
+    const std::function<bool(const ToolCall&)>& emit_tool_call,
+    bool is_final_flush = false,
+    bool* stopped_on_single_tool_out = nullptr);
+
+// Derives canonical `hit_max_tokens` and `finish_reason`, distinguishing genuine token/context
+// limit exhaustion from clean EOS, stop-sequence, and single-tool (`parallel_tool_calls=false`) stops!
+void finalize_canonical_stop_reason(CanonicalChatResult& out_res,
+                                    int generated_tokens,
+                                    int max_new_tokens,
+                                    bool hit_stop_token,
+                                    bool hit_stop_sequence,
+                                    bool stopped_on_single_tool,
+                                    bool stopped_by_callback);
+
+std::string iso8601_utc_now();
 
 }  // namespace axd::server

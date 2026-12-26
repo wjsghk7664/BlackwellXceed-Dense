@@ -187,7 +187,7 @@ template <bool FUSE_RMSNORM>
 static __global__ void __launch_bounds__(256, 4) k_gather_dequant_nvfp4_embd_f32(
     const uint8_t* __restrict__ embd_table, int n_vocab,
     const int32_t* __restrict__ token_ids, int M, int K,
-    float total_scale, float rms_eps, float* __restrict__ dst_f32) {
+    float pre_scale, float post_scale, float rms_eps, float* __restrict__ dst_f32) {
   __shared__ float s_wsum[8];
   __shared__ float s_row_f32[FUSE_RMSNORM ? 8192 : 1];
 
@@ -208,10 +208,11 @@ static __global__ void __launch_bounds__(256, 4) k_gather_dequant_nvfp4_embd_f32
   if constexpr (!FUSE_RMSNORM) {
     (void)s_wsum;
     (void)s_row_f32;
+    (void)post_scale;
     (void)rms_eps;
     for (int b = warp; b < nb; b += 8) {
       const uint8_t* blk = row_raw + static_cast<size_t>(b) * kNvfp4BlockBytes;
-      const float sc = ue4m3_to_f32_dev(blk[sb]) * total_scale;
+      const float sc = ue4m3_to_f32_dev(blk[sb]) * pre_scale;
       const float2 fv = __half22float2(fp4x2_to_half2(blk[4 + lane]));
       const int col = b * 64 + sb * 16 + byte_in_sb * 2;
       out_row[col + 0] = fv.x * sc;
@@ -223,7 +224,7 @@ static __global__ void __launch_bounds__(256, 4) k_gather_dequant_nvfp4_embd_f32
     float sum_sq = 0.0f;
     for (int b = warp; b < nb; b += 8) {
       const uint8_t* blk = row_raw + static_cast<size_t>(b) * kNvfp4BlockBytes;
-      const float sc = ue4m3_to_f32_dev(blk[sb]) * total_scale;
+      const float sc = ue4m3_to_f32_dev(blk[sb]) * pre_scale;
       const float2 fv = __half22float2(fp4x2_to_half2(blk[4 + lane]));
       const float v0 = fv.x * sc;
       const float v1 = fv.y * sc;
@@ -245,7 +246,7 @@ static __global__ void __launch_bounds__(256, 4) k_gather_dequant_nvfp4_embd_f32
       for (int mask = 4; mask > 0; mask >>= 1) {
         tot += __shfl_xor_sync(0xFFFFFFFFu, tot, mask);
       }
-      if (lane == 0) s_wsum[0] = rsqrtf(tot / static_cast<float>(K) + rms_eps);
+      if (lane == 0) s_wsum[0] = rsqrtf(tot / static_cast<float>(K) + rms_eps) * post_scale;
     }
     __syncthreads();
     const float inv_rms = s_wsum[0];
@@ -268,10 +269,10 @@ inline bool launch_gather_dequant_nvfp4_embd_f32(cudaStream_t stream,
   const unsigned grid = static_cast<unsigned>(M);
   if (fuse_weightless_rmsnorm) {
     k_gather_dequant_nvfp4_embd_f32<true><<<grid, 256, 0, stream>>>(
-        d_embd_table, n_vocab, d_token_ids, M, K, scale2 * embd_scale, rms_eps, d_dst_f32);
+        d_embd_table, n_vocab, d_token_ids, M, K, scale2, embd_scale, rms_eps, d_dst_f32);
   } else {
     k_gather_dequant_nvfp4_embd_f32<false><<<grid, 256, 0, stream>>>(
-        d_embd_table, n_vocab, d_token_ids, M, K, scale2 * embd_scale, 0.0f, d_dst_f32);
+        d_embd_table, n_vocab, d_token_ids, M, K, scale2 * embd_scale, 1.0f, 0.0f, d_dst_f32);
   }
   return true;
 }
@@ -296,9 +297,8 @@ __global__ void __launch_bounds__(128, 6) k_nvfp4_sp_m1_sm120(
   if (tile * 32 >= N) return;
   const int full_rows = N & ~7;
   const int s = SPLIT_K ? static_cast<int>(blockIdx.y) : 0;
-  const int blks_per_split = SPLIT_K ? (((nb + S - 1) / S + 3) & ~3) : nb;
-  const int b_start = SPLIT_K ? (s * blks_per_split) : 0;
-  const int b_end = SPLIT_K ? min(nb, b_start + blks_per_split) : nb;
+  const int b_start = SPLIT_K ? ((s * nb) / S) : 0;
+  const int b_end = SPLIT_K ? (((s + 1) * nb) / S) : nb;
 
   const int row0 = tile * 32 + warp * 8;
   const int g_row = row0 + r_loc;
@@ -325,14 +325,19 @@ __global__ void __launch_bounds__(128, 6) k_nvfp4_sp_m1_sm120(
         const uint4 x0 = __ldg(x_u4_base + static_cast<size_t>(b) * 8 + sb * 2 + 0);
         const uint4 x1 = __ldg(x_u4_base + static_cast<size_t>(b) * 8 + sb * 2 + 1);
 
-        const __half2 w0 = fp4x2_to_half2(static_cast<uint8_t>(q2_cur.x & 0xFFu));
-        const __half2 w1 = fp4x2_to_half2(static_cast<uint8_t>((q2_cur.x >> 8) & 0xFFu));
-        const __half2 w2 = fp4x2_to_half2(static_cast<uint8_t>((q2_cur.x >> 16) & 0xFFu));
-        const __half2 w3 = fp4x2_to_half2(static_cast<uint8_t>(q2_cur.x >> 24));
-        const __half2 w4 = fp4x2_to_half2(static_cast<uint8_t>(q2_cur.y & 0xFFu));
-        const __half2 w5 = fp4x2_to_half2(static_cast<uint8_t>((q2_cur.y >> 8) & 0xFFu));
-        const __half2 w6 = fp4x2_to_half2(static_cast<uint8_t>((q2_cur.y >> 16) & 0xFFu));
-        const __half2 w7 = fp4x2_to_half2(static_cast<uint8_t>(q2_cur.y >> 24));
+        uint32_t w0_u, w1_u, w2_u, w3_u, w4_u, w5_u, w6_u, w7_u;
+        vx::gpu::cvt_e2m1x4_to_f16x4_u32x2(static_cast<uint16_t>(q2_cur.x & 0xFFFFu), w0_u, w1_u);
+        vx::gpu::cvt_e2m1x4_to_f16x4_u32x2(static_cast<uint16_t>(q2_cur.x >> 16), w2_u, w3_u);
+        vx::gpu::cvt_e2m1x4_to_f16x4_u32x2(static_cast<uint16_t>(q2_cur.y & 0xFFFFu), w4_u, w5_u);
+        vx::gpu::cvt_e2m1x4_to_f16x4_u32x2(static_cast<uint16_t>(q2_cur.y >> 16), w6_u, w7_u);
+        const __half2 w0 = *reinterpret_cast<const __half2*>(&w0_u);
+        const __half2 w1 = *reinterpret_cast<const __half2*>(&w1_u);
+        const __half2 w2 = *reinterpret_cast<const __half2*>(&w2_u);
+        const __half2 w3 = *reinterpret_cast<const __half2*>(&w3_u);
+        const __half2 w4 = *reinterpret_cast<const __half2*>(&w4_u);
+        const __half2 w5 = *reinterpret_cast<const __half2*>(&w5_u);
+        const __half2 w6 = *reinterpret_cast<const __half2*>(&w6_u);
+        const __half2 w7 = *reinterpret_cast<const __half2*>(&w7_u);
 
         __half2 h0 = __hmul2(w0, *reinterpret_cast<const __half2*>(&x0.x));
         __half2 h1 = __hmul2(w1, *reinterpret_cast<const __half2*>(&x0.y));
@@ -404,8 +409,9 @@ __global__ void __launch_bounds__(128, 6) k_nvfp4_sp_m1_sm120(
       if (tid < tile_rows) {
         const int r = tile * 32 + tid;
         float sum = 0.0f;
+#pragma unroll 1
         for (int ks = 0; ks < S; ++ks) {
-          const float* p_ws = split_ws + static_cast<size_t>(ks) * N + r;
+          const float* p_ws = split_ws + static_cast<size_t>(ks) * static_cast<size_t>(N) + r;
 #if defined(__CUDA_ARCH__)
           float val;
           asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(val) : "l"(p_ws));
@@ -427,11 +433,11 @@ __global__ void __launch_bounds__(128, 6) k_nvfp4_sp_m1_sm120(
 // Notice `NVFP4-SP` lane row `r = lane >> 2` MATCHES `mma_m16n8k16` row `g = lane >> 2` identically!
 // `NP = 4` (`M = 17..32`) stages `32 x 256` FP16 activations (`16.5 KiB` SMEM, 0 bank conflicts) and evaluates all
 // 32 speculative tree nodes in ONE single weight read across LPDDR5X / GDDR7 (cutting `M=17..32` latency in half on GB10!).
-template <int NP>
+template <int NP, bool kHalfChunk = (NP == 4)>
 struct alignas(16) Nvfp4TcSmem {
-  static constexpr int kChunkBlks = (NP == 4) ? 4 : 8;          // 256 cols (NP=4) or 512 cols (NP=1,2) per barrier
-  static constexpr int kTokStrideU32 = kChunkBlks * 32 + 4;     // 132 (NP=4) or 260 (NP=1,2) uint32 (16B aligned, 0 bank conflicts!)
-  uint32_t x_h2[NP * 8][kTokStrideU32];                         // 8.3 KiB (NP=1), 16.6 KiB (NP=2), or 16.5 KiB (NP=4)
+  static constexpr int kChunkBlks = kHalfChunk ? 4 : 8;         // 256 cols (half-chunk) or 512 cols (full-chunk) per barrier
+  static constexpr int kTokStrideU32 = kChunkBlks * 32 + 4;     // 132 or 260 uint32 (16B aligned, 0 bank conflicts!)
+  uint32_t x_h2[NP * 8][kTokStrideU32];                         // 8.3 KiB (NP=1), 8.4/16.6 KiB (NP=2), or 16.5 KiB (NP=4)
   int is_last_split;
 };
 
@@ -442,11 +448,18 @@ __global__ void __launch_bounds__(128, (NP == 4) ? 5 : 6) k_nvfp4_sp_tc_sm120(
     OutSegT out_segs, bool accumulate,
     int S, float* __restrict__ split_ws, unsigned int* __restrict__ split_cnt) {
   static_assert(NP == 1 || NP == 2 || NP == 4, "NP must be 1 (M<=8), 2 (M<=16), or 4 (M<=32)");
-  static constexpr int kChunkBlks = Nvfp4TcSmem<NP>::kChunkBlks;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 1000)
+  // On Ada sm_89, halving NP=2 SMEM (16.6 -> 8.4 KiB) unlocks 6+ CTAs/SM (+8.5% DFlash);
+  // on Blackwell sm_120a (170 SMs), full 8-block chunks avoid 2x barrier overhead (+4-8% at M=16!).
+  static constexpr bool kHalfChunk = (NP >= 2);
+#else
+  static constexpr bool kHalfChunk = (NP == 4);
+#endif
+  static constexpr int kChunkBlks = Nvfp4TcSmem<NP, kHalfChunk>::kChunkBlks;
   static constexpr int kChunkU4 = kChunkBlks * 8;
-  static constexpr int kChunkU4Shift = (NP == 4) ? 5 : 6;
+  static constexpr int kChunkU4Shift = kHalfChunk ? 5 : 6;
   static constexpr int kStageIters = (NP * 8 * kChunkU4) / 128;
-  __shared__ Nvfp4TcSmem<NP> sm;
+  __shared__ Nvfp4TcSmem<NP, kHalfChunk> sm;
 
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
@@ -461,9 +474,15 @@ __global__ void __launch_bounds__(128, (NP == 4) ? 5 : 6) k_nvfp4_sp_tc_sm120(
   (void)full_rows;
 
   const int s = SPLIT_K ? static_cast<int>(blockIdx.y) : 0;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 1000)
+  const int n_chunks = (nb + kChunkBlks - 1) / kChunkBlks;
+  const int b_start = SPLIT_K ? (((s * n_chunks) / S) * kChunkBlks) : 0;
+  const int b_end = SPLIT_K ? min(nb, (((s + 1) * n_chunks) / S) * kChunkBlks) : nb;
+#else
   const int blks_per_split = SPLIT_K ? (((nb + S - 1) / S + 7) & ~7) : nb;
   const int b_start = SPLIT_K ? (s * blks_per_split) : 0;
   const int b_end = SPLIT_K ? min(nb, b_start + blks_per_split) : nb;
+#endif
 
   const int row0 = tile * 64 + warp * 16;
   const int row1 = row0 + 8;
@@ -569,8 +588,16 @@ __global__ void __launch_bounds__(128, (NP == 4) ? 5 : 6) k_nvfp4_sp_tc_sm120(
           // Sprint C Full-Rate `mma_m16n8k16_f16_f16` (104 TFLOPS on 5060 Ti / 419 TFLOPS on 5090 — 2x faster!):
           // Pure E2M1 in [-6,+6] feeds directly into `mma_m16n8k16_f16_f16` (0 `__hmul2` weight scaling!),
           // then exact `4.0f * ue4m3` scale is applied in FP32 (`0` overflow even when `ue4m3 == 448.0`!).
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890) && (__CUDA_ARCH__ < 1000)
+          const uint32_t sc01_h2 = vx::gpu::cvt_ue4m3x2_to_f16x2_u32(
+              static_cast<uint16_t>(sc0_cur) | (static_cast<uint16_t>(sc1_cur) << 8));
+          const float2 sc01_f = __half22float2(*reinterpret_cast<const __half2*>(&sc01_h2));
+          const float sc0_f32_lane = sc01_f.x * 4.0f;
+          const float sc1_f32_lane = sc01_f.y * 4.0f;
+#else
           const float sc0_f32_lane = ue4m3_to_f32_dev(sc0_cur) * 4.0f;
           const float sc1_f32_lane = ue4m3_to_f32_dev(sc1_cur) * 4.0f;
+#endif
 
           const uint32_t* x_ldm_blk = &sm.x_h2[ldm_tok][bl * 32 + ldm_k4];
 
@@ -584,10 +611,13 @@ __global__ void __launch_bounds__(128, (NP == 4) ? 5 : 6) k_nvfp4_sp_tc_sm120(
             const uint32_t q1_lo = __shfl_sync(0xFFFFFFFFu, q1_cur.x, src);
             const uint32_t q1_hi = __shfl_sync(0xFFFFFFFFu, q1_cur.y, src);
 
-            const uint32_t a0 = vx::gpu::cvt_e2m1x2_to_f16x2_u32(static_cast<uint8_t>((q0_lo >> shift_t4) & 0xFFu));
-            const uint32_t a2 = vx::gpu::cvt_e2m1x2_to_f16x2_u32(static_cast<uint8_t>((q0_hi >> shift_t4) & 0xFFu));
-            const uint32_t a1 = vx::gpu::cvt_e2m1x2_to_f16x2_u32(static_cast<uint8_t>((q1_lo >> shift_t4) & 0xFFu));
-            const uint32_t a3 = vx::gpu::cvt_e2m1x2_to_f16x2_u32(static_cast<uint8_t>((q1_hi >> shift_t4) & 0xFFu));
+            uint32_t a0, a1, a2, a3;
+            const uint16_t p02 = static_cast<uint16_t>(((q0_lo >> shift_t4) & 0xFFu) |
+                                                       (((q0_hi >> shift_t4) & 0xFFu) << 8));
+            const uint16_t p13 = static_cast<uint16_t>(((q1_lo >> shift_t4) & 0xFFu) |
+                                                       (((q1_hi >> shift_t4) & 0xFFu) << 8));
+            vx::gpu::cvt_e2m1x4_to_f16x4_u32x2(p02, a0, a2);
+            vx::gpu::cvt_e2m1x4_to_f16x4_u32x2(p13, a1, a3);
 
             if constexpr (NP >= 2) {
               uint32_t bf[4];
@@ -728,7 +758,7 @@ __global__ void __launch_bounds__(128, (NP == 4) ? 5 : 6) k_nvfp4_sp_tc_sm120(
         const int g_row = tile * 64 + r_loc;
         float sum = 0.0f;
         for (int ks = 0; ks < S; ++ks) {
-          const float* p_ws = split_ws + (static_cast<size_t>(ks) * kSplitTokStride + t) * N + g_row;
+          const float* p_ws = split_ws + (static_cast<size_t>(ks) * kSplitTokStride + t) * static_cast<size_t>(N) + g_row;
 #if defined(__CUDA_ARCH__)
           float val;
           asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(val) : "l"(p_ws));
@@ -755,11 +785,16 @@ __global__ void __launch_bounds__(128, 5) k_f16_tc_sm120(
     OutSegT out_segs, bool accumulate,
     int S, float* __restrict__ split_ws, unsigned int* __restrict__ split_cnt) {
   static_assert(NP == 1 || NP == 2 || NP == 4, "NP must be 1, 2, or 4");
-  static constexpr int kChunkBlks = Nvfp4TcSmem<NP>::kChunkBlks;  // 8 (NP=1,2) or 4 (NP=4) blocks of 64 cols
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 1000)
+  static constexpr bool kHalfChunk = (NP >= 2);
+#else
+  static constexpr bool kHalfChunk = (NP == 4);
+#endif
+  static constexpr int kChunkBlks = Nvfp4TcSmem<NP, kHalfChunk>::kChunkBlks;
   static constexpr int kChunkU4 = kChunkBlks * 8;
-  static constexpr int kChunkU4Shift = (NP == 4) ? 5 : 6;
+  static constexpr int kChunkU4Shift = kHalfChunk ? 5 : 6;
   static constexpr int kStageIters = (NP * 8 * kChunkU4) / 128;
-  __shared__ Nvfp4TcSmem<NP> sm;
+  __shared__ Nvfp4TcSmem<NP, kHalfChunk> sm;
   __shared__ alignas(16) __half w_sm[4][16][24];  // 3,072 B, stride 48B (12 banks -> gcd(12,32)=4 -> 0 bank conflicts!)
 
   const int tid = static_cast<int>(threadIdx.x);
@@ -773,9 +808,15 @@ __global__ void __launch_bounds__(128, 5) k_f16_tc_sm120(
   if (tile * 64 >= N) return;
 
   const int s = SPLIT_K ? static_cast<int>(blockIdx.y) : 0;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 1000)
+  const int n_chunks = (nb + kChunkBlks - 1) / kChunkBlks;
+  const int b_start = SPLIT_K ? (((s * n_chunks) / S) * kChunkBlks) : 0;
+  const int b_end = SPLIT_K ? min(nb, (((s + 1) * n_chunks) / S) * kChunkBlks) : nb;
+#else
   const int blks_per_split = SPLIT_K ? (((nb + S - 1) / S + 3) & ~3) : nb;
   const int b_start = SPLIT_K ? (s * blks_per_split) : 0;
   const int b_end = SPLIT_K ? min(nb, b_start + blks_per_split) : nb;
+#endif
 
   const int row0 = tile * 64 + warp * 16;
   const int row1 = row0 + 8;
@@ -917,7 +958,7 @@ __global__ void __launch_bounds__(128, 5) k_f16_tc_sm120(
         const int g_row = tile * 64 + r_loc;
         float sum = 0.0f;
         for (int ks = 0; ks < S; ++ks) {
-          const float* p_ws = split_ws + (static_cast<size_t>(ks) * kSplitTokStride + t) * N + g_row;
+          const float* p_ws = split_ws + (static_cast<size_t>(ks) * kSplitTokStride + t) * static_cast<size_t>(N) + g_row;
 #if defined(__CUDA_ARCH__)
           float val;
           asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(val) : "l"(p_ws));
@@ -1089,8 +1130,9 @@ static __global__ void __launch_bounds__(256, 4) k_unpack_mxfp4_strip_f16_sm120(
     const float2 fv = __half22float2(fp4x2_to_half2(__ldg(blk + 1 + b_lane)));
     const float y0 = fminf(65504.0f, fmaxf(-65504.0f, fv.x * sc));
     const float y1 = fminf(65504.0f, fmaxf(-65504.0f, fv.y * sc));
-    *reinterpret_cast<__half2*>(w_f16_out + static_cast<size_t>(r) * K + b * 32 + b_lane * 2) =
-        __floats2half2_rn(y0, y1);
+    __half* dst_blk = w_f16_out + static_cast<size_t>(r) * K + b * 32;
+    dst_blk[b_lane]      = __float2half_rn(y0);
+    dst_blk[b_lane + 16] = __float2half_rn(y1);
   }
 }
 
@@ -1118,13 +1160,13 @@ __global__ void __launch_bounds__(256, 4) k_mxfp4_gemv_sm120(
         const float2 fv = __half22float2(fp4x2_to_half2(__ldg(blk + 1 + b_byte)));
         const float w0 = fv.x * sc;
         const float w1 = fv.y * sc;
-        const int col = b * 32 + b_byte * 2;
+        const int col0 = b * 32 + b_byte;
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
           if (m0 + r < M) {
-            const float* xm = x + static_cast<size_t>(m0 + r) * ldx + col;
+            const float* xm = x + static_cast<size_t>(m0 + r) * ldx + col0;
             acc[r] = __fmaf_rn(w0, xm[0], acc[r]);
-            acc[r] = __fmaf_rn(w1, xm[1], acc[r]);
+            acc[r] = __fmaf_rn(w1, xm[16], acc[r]);
           }
         }
       }
@@ -1212,6 +1254,105 @@ __global__ void __launch_bounds__(256, 4) k_mxfp8_gemv_sm120(
         }
       }
     }
+  }
+}
+
+// Wave 3B (Pillar 2): Zero-Spill NVFP4 DirectPush LL16 Epilogue (`world in {2, 3, 4}`).
+// Publishes payload words with `st.relaxed.sys.global.u32` then sequence with `st.release.sys.global.u32`.
+__device__ __forceinline__ void nvfp4_ll16_st_rel(uint4* p, uint4 v) {
+  uint32_t* u = reinterpret_cast<uint32_t*>(p);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  asm volatile("st.relaxed.sys.global.u32 [%0], %1;" ::"l"(u + 0), "r"(v.x) : "memory");
+  asm volatile("st.relaxed.sys.global.u32 [%0], %1;" ::"l"(u + 1), "r"(v.y) : "memory");
+  asm volatile("st.relaxed.sys.global.u32 [%0], %1;" ::"l"(u + 2), "r"(v.z) : "memory");
+  asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(u + 3), "r"(v.w) : "memory");
+#else
+  asm volatile("st.volatile.global.u32 [%0], %1;" ::"l"(u + 0), "r"(v.x) : "memory");
+  asm volatile("st.volatile.global.u32 [%0], %1;" ::"l"(u + 1), "r"(v.y) : "memory");
+  asm volatile("st.volatile.global.u32 [%0], %1;" ::"l"(u + 2), "r"(v.z) : "memory");
+  __threadfence_system();
+  asm volatile("st.volatile.global.u32 [%0], %1;" ::"l"(u + 3), "r"(v.w) : "memory");
+#endif
+}
+
+template <bool USE_F16, int N_PEERS>
+static __global__ void __launch_bounds__(128) k_nvfp4_direct_push_ll16_epilogue(
+    const float* __restrict__ d_proj,
+    int D, int C,
+    uint4* peer0, uint4* peer1, uint4* peer2,
+    const uint32_t* __restrict__ d_epoch_ptr,
+    int sync_id) {
+  constexpr int kPktsPerBlk = USE_F16 ? 22 : 43;
+  const int m = static_cast<int>(blockIdx.y);
+  const int cta_id = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int nb = D >> 7;
+  const int b0 = (cta_id * nb) / C;
+  const int b1 = ((cta_id + 1) * nb) / C;
+  const int n_blk = b1 - b0;
+  if (n_blk <= 0) return;
+
+  const int col0 = b0 << 7;
+  const uint32_t seq = (((*d_epoch_ptr) & 0x3FFFFFu) << 10) | static_cast<uint32_t>((sync_id + 1) & 0x3FF);
+  const size_t pkt_base = (static_cast<size_t>(m) * static_cast<size_t>(nb) + static_cast<size_t>(b0)) * kPktsPerBlk;
+  const float* src = d_proj + static_cast<size_t>(m) * D + col0;
+  uint4* peers[3] = {peer0, peer1, peer2};
+  const int n_pkts = n_blk * kPktsPerBlk;
+
+  if constexpr (USE_F16) {
+    for (int p = tid; p < n_pkts; p += 128) {
+      const int bl_loc = p / kPktsPerBlk;
+      const int p_blk = p - bl_loc * kPktsPerBlk;
+      const int loc = p_blk * 6;
+      const float* sb = src + (bl_loc << 7);
+      auto sat = [](float v) { return fminf(fmaxf(v, -65504.0f), 65504.0f); };
+      const __half2 h01 = __floats2half2_rn(sat(sb[loc]), sat((loc + 1 < 128) ? sb[loc + 1] : 0.0f));
+      const __half2 h23 = __floats2half2_rn(sat((loc + 2 < 128) ? sb[loc + 2] : 0.0f),
+                                            sat((loc + 3 < 128) ? sb[loc + 3] : 0.0f));
+      const __half2 h45 = __floats2half2_rn(sat((loc + 4 < 128) ? sb[loc + 4] : 0.0f),
+                                            sat((loc + 5 < 128) ? sb[loc + 5] : 0.0f));
+      const uint4 pkt = make_uint4(*reinterpret_cast<const uint32_t*>(&h01),
+                                   *reinterpret_cast<const uint32_t*>(&h23),
+                                   *reinterpret_cast<const uint32_t*>(&h45), seq);
+#pragma unroll
+      for (int k = 0; k < N_PEERS; ++k) {
+        nvfp4_ll16_st_rel(peers[k] + pkt_base + p, pkt);
+      }
+    }
+  } else {
+    for (int p = tid; p < n_pkts; p += 128) {
+      const int bl_loc = p / kPktsPerBlk;
+      const int p_blk = p - bl_loc * kPktsPerBlk;
+      const int loc = p_blk * 3;
+      const float* sb = src + (bl_loc << 7);
+      const uint4 pkt = make_uint4(__float_as_uint(sb[loc]),
+                                   __float_as_uint((loc + 1 < 128) ? sb[loc + 1] : 0.0f),
+                                   __float_as_uint((loc + 2 < 128) ? sb[loc + 2] : 0.0f), seq);
+#pragma unroll
+      for (int k = 0; k < N_PEERS; ++k) {
+        nvfp4_ll16_st_rel(peers[k] + pkt_base + p, pkt);
+      }
+    }
+  }
+}
+
+inline void launch_nvfp4_direct_push_ll16_epilogue(
+    cudaStream_t stream, bool use_f16, int world,
+    const float* d_proj, int M, int D, int cta_per_row,
+    uint4* peer0, uint4* peer1, uint4* peer2,
+    const uint32_t* d_epoch_ptr, int sync_id) {
+  if (M <= 0 || D <= 0 || world < 2 || world > 4) return;
+  const int C = (cta_per_row < 1) ? 1 : ((cta_per_row > 16) ? 16 : cta_per_row);
+  const dim3 grid(static_cast<unsigned>(C), static_cast<unsigned>(M));
+  if (world == 2) {
+    if (use_f16) k_nvfp4_direct_push_ll16_epilogue<true, 1><<<grid, 128, 0, stream>>>(d_proj, D, C, peer0, peer1, peer2, d_epoch_ptr, sync_id);
+    else k_nvfp4_direct_push_ll16_epilogue<false, 1><<<grid, 128, 0, stream>>>(d_proj, D, C, peer0, peer1, peer2, d_epoch_ptr, sync_id);
+  } else if (world == 3) {
+    if (use_f16) k_nvfp4_direct_push_ll16_epilogue<true, 2><<<grid, 128, 0, stream>>>(d_proj, D, C, peer0, peer1, peer2, d_epoch_ptr, sync_id);
+    else k_nvfp4_direct_push_ll16_epilogue<false, 2><<<grid, 128, 0, stream>>>(d_proj, D, C, peer0, peer1, peer2, d_epoch_ptr, sync_id);
+  } else {
+    if (use_f16) k_nvfp4_direct_push_ll16_epilogue<true, 3><<<grid, 128, 0, stream>>>(d_proj, D, C, peer0, peer1, peer2, d_epoch_ptr, sync_id);
+    else k_nvfp4_direct_push_ll16_epilogue<false, 3><<<grid, 128, 0, stream>>>(d_proj, D, C, peer0, peer1, peer2, d_epoch_ptr, sync_id);
   }
 }
 

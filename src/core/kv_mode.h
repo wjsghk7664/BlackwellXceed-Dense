@@ -1,29 +1,74 @@
 #pragma once
 // Runtime KV-cache element precision mode.
-// Supports FP16 (`f16`), K32V16 (`k32`), FP32 (`f32`), INT8 (`int8`),
-// raw 4-bit block-16 NVFP4 (`nvfp4`, 0.5625 B/elem), and FWHT-128 rotated 4-bit NVFP4 (`nvfp4_fwht`, 0.5625 B/elem).
-#include <cctype>
+// Default initial mode comes from the CMake build variant (VX_KV_MODE = f16 | k32 | f32 | i8),
+// while --kv f16|k32|f32|i8, VX_KV_DTYPE, or --mode exact can switch KV precision at runtime
+// within a single binary without recompiling.
 #include <cstdint>
 #include <cstdlib>
 #include <optional>
-#include <stdexcept>
-#include <string>
 #include <string_view>
 
 namespace vx {
 
 enum class KvMode : uint8_t {
-  F16 = 0,         // K fp16 (2 B) + V fp16 (2 B): 2.0000 B/elem
-  K32V16 = 1,      // K fp32 (4 B) + V fp16 (2 B): 3.0000 B/elem
-  F32 = 2,         // K fp32 (4 B) + V fp32 (4 B): 4.0000 B/elem
-  Int8 = 3,        // K int8 (1 B) + V int8 (1 B) + fp16 head scale: ~1.0156-1.03125 B/elem
-  NvFp4 = 4,       // Block-16 E2M1x2 (0.5 B) + UE4M3 scale (0.0625 B), no FWHT: 0.5625 B/elem
-  NvFp4Fwht = 5,   // Block-16 E2M1x2 + UE4M3 scale with orthogonal FWHT-128 rotation: 0.5625 B/elem
+  F16 = 0,     // K fp16 (2 B) + V fp16 (2 B): 26,112 B/tok (default)
+  K32V16 = 1,  // K fp32 (4 B) + V fp16 (2 B): 38,400 B/tok (opt-in kv_k32)
+  F32 = 2,     // K fp32 (4 B) + V fp32 (4 B): 50,688 B/tok (Exact mode)
+  Int8 = 3,    // K int8 (1 B) + V int8 (1 B) + fp16 scales per 64: opt-in kv_int8
+  Q4 = 4,      // K/V NVFP4 (0.5 B/elem) + E4M3 scale per 16 + 256-pt Hadamard (+ optional TurboQuant 1-bit QJL on K)
+  Fp4 = Q4,    // Compatibility alias for Xceed-Dense (`KvMode::Fp4`)
+  K16V8 = 5,   // Asymmetric: K fp16 (2 B, 0 K error) + V int8 (1 B + fp16 scale/64): 12.16 bpw (-24% VRAM vs F16, opt-in kv_k16v8)
+  K8V4 = 6,    // Asymmetric: K int8 (1 B + fp16 scale/64) + V NVFP4 (0.5 B + E4M3 scale/16): 6.38 bpw (-60% VRAM vs F16, opt-in kv_k8v4)
 };
 
+// Four-state host-RAM KV offloading / overflow policy (--kv-ram / VX_KV_RAM).
+// CLI --kv-ram=0 (ForceOff) overrides VX_KV_RAM=1; CLI --kv-ram / --kv-ram=1 (ForceOn) overrides VX_KV_RAM=0;
+// CLI --kv-ram=auto (Auto) overrides VX_KV_RAM=0/1 so engines do not re-read VX_KV_RAM.
+enum class KvRamPolicy : uint8_t {
+  Unset = 0,     // Neither CLI nor caller pinned policy; engine consults VX_KV_RAM (default Auto)
+  Auto = 1,      // Automatic spill/overflow when VRAM is tight (explicit --kv-ram=auto or default)
+  ForceOn = 2,   // Explicitly requested RAM KV placement / overflow
+  ForceOff = 3,  // Explicitly disabled RAM KV placement / overflow (strict VRAM-only)
+};
+
+inline std::optional<KvRamPolicy> try_parse_kv_ram_policy(std::string_view raw) {
+  size_t b = 0, e = raw.size();
+  while (b < e && (raw[b] == ' ' || raw[b] == '\t' || raw[b] == '\r' || raw[b] == '\n')) ++b;
+  while (e > b && (raw[e - 1] == ' ' || raw[e - 1] == '\t' || raw[e - 1] == '\r' || raw[e - 1] == '\n')) --e;
+  const std::string_view sv = raw.substr(b, e - b);
+  auto eq_ci = [](std::string_view a, std::string_view lit) {
+    if (a.size() != lit.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+      char c = a[i];
+      if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+      if (c != lit[i]) return false;
+    }
+    return true;
+  };
+  if (sv.empty() || eq_ci(sv, "auto")) return KvRamPolicy::Auto;
+  if (sv == "1" || sv == "2" || eq_ci(sv, "true") || eq_ci(sv, "on") || eq_ci(sv, "yes") || eq_ci(sv, "force")) {
+    return KvRamPolicy::ForceOn;
+  }
+  if (sv == "0" || eq_ci(sv, "false") || eq_ci(sv, "off") || eq_ci(sv, "no")) {
+    return KvRamPolicy::ForceOff;
+  }
+  return std::nullopt;
+}
+
+// Single-source runtime resolver used by Qwen, Mistral 5, and Gemma 4 engines (avoids std::atoi("auto") == 0 bugs
+// and ensures an explicit CLI --kv-ram=auto / 0 / 1 is never overridden by VX_KV_RAM).
+inline KvRamPolicy resolve_effective_kv_ram_policy(KvRamPolicy cfg_policy, bool legacy_kv_ram_flag = false) {
+  if (cfg_policy != KvRamPolicy::Unset) return cfg_policy;
+  if (legacy_kv_ram_flag) return KvRamPolicy::ForceOn;
+  const char* e = std::getenv("VX_KV_RAM");
+  if (!e || !*e) return KvRamPolicy::Auto;
+  if (const auto parsed = try_parse_kv_ram_policy(e)) return *parsed;
+  return KvRamPolicy::Auto;
+}
+
 inline constexpr KvMode kDefaultKvMode =
-#if defined(VX_KV_NVFP4_FWHT)
-    KvMode::NvFp4Fwht;
+#if defined(VX_KV_Q4)
+    KvMode::Q4;
 #elif defined(VX_KV_INT8)
     KvMode::Int8;
 #elif defined(VX_KV_FP32) || (defined(VX_K_FP32) && defined(VX_V_FP32))
@@ -40,47 +85,134 @@ inline constexpr KvMode kDefaultKvMode =
 #define VX_KV_HD
 #endif
 
-VX_KV_HD inline constexpr bool is_nvfp4_kv(KvMode m) noexcept {
-  return m == KvMode::NvFp4 || m == KvMode::NvFp4Fwht;
+// Storage bytes for `elems` elements of K or V (exact for sub-byte Q4 where elems is even).
+VX_KV_HD inline constexpr uint64_t kv_k_span_bytes(KvMode m, uint64_t elems) {
+  if (m == KvMode::F32 || m == KvMode::K32V16) return elems * 4ULL;
+  if (m == KvMode::Int8 || m == KvMode::K8V4) return elems;
+  if (m == KvMode::Q4) return (elems + 1ULL) >> 1;
+  return elems * 2ULL;  // F16, K16V8
 }
 
-VX_KV_HD inline constexpr bool is_fwht_kv(KvMode m) noexcept {
-  return m == KvMode::NvFp4Fwht;
+VX_KV_HD inline constexpr uint64_t kv_v_span_bytes(KvMode m, uint64_t elems) {
+  if (m == KvMode::F32) return elems * 4ULL;
+  if (m == KvMode::Int8 || m == KvMode::K16V8) return elems;
+  if (m == KvMode::Q4 || m == KvMode::K8V4) return (elems + 1ULL) >> 1;
+  return elems * 2ULL;  // F16, K32V16
 }
 
-VX_KV_HD inline constexpr double kv_elem_bytes(KvMode m) noexcept {
-  switch (m) {
-    case KvMode::F16: return 2.0;
-    case KvMode::K32V16: return 3.0;
-    case KvMode::F32: return 4.0;
-    case KvMode::Int8: return 1.03125;
-    case KvMode::NvFp4:
-    case KvMode::NvFp4Fwht: return 0.5625;  // 8 B E2M1x2 + 1 B UE4M3 per 16 elements
-  }
-  return 2.0;
+// Per-tensor scale buffer bytes for `elems` elements of K or V (Int8: 2B fp16 per 64; Q4: 1B E4M3 per 16).
+VX_KV_HD inline constexpr uint64_t kv_k_scale_span_bytes(KvMode m, uint64_t elems) {
+  if (m == KvMode::Int8 || m == KvMode::K8V4) return (elems >> 6) * 2ULL;
+  if (m == KvMode::Q4) return elems >> 4;
+  return 0ULL;
+}
+
+VX_KV_HD inline constexpr uint64_t kv_v_scale_span_bytes(KvMode m, uint64_t elems) {
+  if (m == KvMode::Int8 || m == KvMode::K16V8) return (elems >> 6) * 2ULL;
+  if (m == KvMode::Q4 || m == KvMode::K8V4) return elems >> 4;
+  return 0ULL;
+}
+
+// Legacy combined max scale span (kept for compatibility with symmetric callers).
+VX_KV_HD inline constexpr uint64_t kv_scale_span_bytes(KvMode m, uint64_t elems) {
+  const uint64_t ks = kv_k_scale_span_bytes(m, elems);
+  const uint64_t vs = kv_v_scale_span_bytes(m, elems);
+  return ks > vs ? ks : vs;
+}
+
+// TurboQuant 1-bit QJL K-cache sidecar: 9 uint32_t words (36 bytes = 256 sign bits + 1 FP32 scale) per 256-elem head.
+inline constexpr uint32_t kKvQjlWordsPerHead = 9u;
+inline constexpr uint64_t kKvQjlBytesPerHead = static_cast<uint64_t>(kKvQjlWordsPerHead) * sizeof(uint32_t);
+VX_KV_HD inline constexpr uint64_t kv_qjl_span_bytes(KvMode m, uint64_t elems) {
+  return (m == KvMode::Q4) ? ((elems >> 8) * kKvQjlBytesPerHead) : 0ULL;
+}
+
+// Host-side runtime query for TurboQuant 1-bit QJL K-cache sidecar (enabled by default for KvMode::Q4; VX_KV_QJL=0 disables).
+inline bool kv_qjl_env_enabled() {
+  const char* e = std::getenv("VX_KV_QJL");
+  return !e || !*e || std::atoi(e) != 0;
+}
+
+// Unified byte offsets and lengths for a KV slice [elem_off, elem_off + elems).
+// Sub-byte & asymmetric safe across all 7 KvModes.
+struct KvSliceBytes {
+  uint64_t k_off = 0;
+  uint64_t k_bytes = 0;
+  uint64_t v_off = 0;
+  uint64_t v_bytes = 0;
+  uint64_t k_scale_off = 0;
+  uint64_t k_scale_bytes = 0;
+  uint64_t v_scale_off = 0;
+  uint64_t v_scale_bytes = 0;
+  uint64_t scale_off = 0;    // max(k, v) legacy alias
+  uint64_t scale_bytes = 0;  // max(k, v) legacy alias
+};
+
+VX_KV_HD inline constexpr KvSliceBytes kv_slice_bytes(KvMode m, uint64_t elem_off, uint64_t elems) {
+  return KvSliceBytes{
+      kv_k_span_bytes(m, elem_off),
+      kv_k_span_bytes(m, elems),
+      kv_v_span_bytes(m, elem_off),
+      kv_v_span_bytes(m, elems),
+      kv_k_scale_span_bytes(m, elem_off),
+      kv_k_scale_span_bytes(m, elems),
+      kv_v_scale_span_bytes(m, elem_off),
+      kv_v_scale_span_bytes(m, elems),
+      kv_scale_span_bytes(m, elem_off),
+      kv_scale_span_bytes(m, elems),
+  };
+}
+
+// Total per-token bytes in a serialized/dumped slot layout (K + V + K scales + V scales + optional QJL sidecar).
+VX_KV_HD inline constexpr uint64_t kv_token_dump_bytes(KvMode m, uint64_t row_elems, bool has_qjl) {
+  const KvSliceBytes sl = kv_slice_bytes(m, 0ULL, row_elems);
+  return sl.k_bytes + sl.v_bytes + sl.k_scale_bytes + sl.v_scale_bytes +
+         (has_qjl ? kv_qjl_span_bytes(m, row_elems) : 0ULL);
 }
 
 VX_KV_HD inline constexpr int kv_k_bytes(KvMode m) {
-  return (m == KvMode::F32 || m == KvMode::K32V16) ? 4 : (m == KvMode::Int8 ? 1 : 2);
+  return (m == KvMode::F32 || m == KvMode::K32V16) ? 4
+         : ((m == KvMode::Int8 || m == KvMode::K8V4) ? 1 : (m == KvMode::Q4 ? 0 : 2));
 }
 
 VX_KV_HD inline constexpr int kv_v_bytes(KvMode m) {
-  return (m == KvMode::F32) ? 4 : (m == KvMode::Int8 ? 1 : 2);
+  return (m == KvMode::F32) ? 4
+         : ((m == KvMode::Int8 || m == KvMode::K16V8) ? 1 : ((m == KvMode::Q4 || m == KvMode::K8V4) ? 0 : 2));
 }
 
+// Integer numerator of bytes/elem scaled by 2 (F32=8, F16=4, Int8=2, Q4=1) for exact sub-byte math.
+VX_KV_HD inline constexpr int kv_k_bytes_x2(KvMode m) {
+  return (m == KvMode::F32 || m == KvMode::K32V16) ? 8
+         : ((m == KvMode::Int8 || m == KvMode::K8V4) ? 2 : (m == KvMode::Q4 ? 1 : 4));
+}
+
+VX_KV_HD inline constexpr int kv_v_bytes_x2(KvMode m) {
+  return (m == KvMode::F32) ? 8
+         : ((m == KvMode::Int8 || m == KvMode::K16V8) ? 2 : ((m == KvMode::Q4 || m == KvMode::K8V4) ? 1 : 4));
+}
+
+// Scale bytes per 64 elements (Int8: 2B fp16; Q4: 4 x 1B E4M3 = 4B per 64 elements).
+VX_KV_HD inline constexpr int kv_k_group_scale_bytes(KvMode m) {
+  return (m == KvMode::Int8 || m == KvMode::K8V4) ? 2 : (m == KvMode::Q4 ? 4 : 0);
+}
+VX_KV_HD inline constexpr int kv_v_group_scale_bytes(KvMode m) {
+  return (m == KvMode::Int8 || m == KvMode::K16V8) ? 2 : ((m == KvMode::Q4 || m == KvMode::K8V4) ? 4 : 0);
+}
 VX_KV_HD inline constexpr int kv_group_scale_bytes(KvMode m) {
-  return (m == KvMode::Int8) ? 2 : (is_nvfp4_kv(m) ? 1 : 0);
+  const int ks = kv_k_group_scale_bytes(m);
+  const int vs = kv_v_group_scale_bytes(m);
+  return ks > vs ? ks : vs;
 }
 
-// ggml type id: F32 = 0, F16 = 1, I8 = 24, GGML_NVFP4 = 40
+// ggml type id: F32 = 0, F16 = 1, I8 = 24, NVFP4 = 54
 VX_KV_HD inline constexpr uint32_t kv_k_type_id(KvMode m) {
-  if (is_nvfp4_kv(m)) return 40u;
-  return (m == KvMode::F32 || m == KvMode::K32V16) ? 0u : (m == KvMode::Int8 ? 24u : 1u);
+  return (m == KvMode::F32 || m == KvMode::K32V16) ? 0u
+         : ((m == KvMode::Int8 || m == KvMode::K8V4) ? 24u : (m == KvMode::Q4 ? 54u : 1u));
 }
 
 VX_KV_HD inline constexpr uint32_t kv_v_type_id(KvMode m) {
-  if (is_nvfp4_kv(m)) return 40u;
-  return (m == KvMode::F32) ? 0u : (m == KvMode::Int8 ? 24u : 1u);
+  return (m == KvMode::F32) ? 0u
+         : ((m == KvMode::Int8 || m == KvMode::K16V8) ? 24u : ((m == KvMode::Q4 || m == KvMode::K8V4) ? 54u : 1u));
 }
 
 #undef VX_KV_HD
@@ -90,47 +222,61 @@ inline constexpr const char* kv_mode_name(KvMode m) {
     case KvMode::F16: return "f16";
     case KvMode::K32V16: return "k32";
     case KvMode::F32: return "f32";
-    case KvMode::Int8: return "int8";
-    case KvMode::NvFp4: return "nvfp4";
-    case KvMode::NvFp4Fwht: return "nvfp4_fwht";
+    case KvMode::Int8: return "i8";
+    case KvMode::Q4: return "q4";
+    case KvMode::K16V8: return "k16v8";
+    case KvMode::K8V4: return "k8v4";
   }
   return "f16";
 }
 
+inline bool kv_mode_is_auto(std::string_view s) {
+  while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) s.remove_prefix(1);
+  while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) s.remove_suffix(1);
+  if (s.empty()) return true;
+  if (s.size() != 4) return false;
+  auto low = [](char c) -> char { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c; };
+  return low(s[0]) == 'a' && low(s[1]) == 'u' && low(s[2]) == 't' && low(s[3]) == 'o';
+}
+
 inline std::optional<KvMode> parse_kv_mode(std::string_view raw) {
-  std::string s;
-  s.reserve(raw.size());
-  for (char c : raw) {
-    if (!std::isspace(static_cast<unsigned char>(c))) {
-      s.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-    }
+  while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t' || raw.front() == '\r' || raw.front() == '\n')) raw.remove_prefix(1);
+  while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t' || raw.back() == '\r' || raw.back() == '\n')) raw.remove_suffix(1);
+  if (raw.empty() || raw.size() > 24) return std::nullopt;
+  char buf[24];
+  for (size_t i = 0; i < raw.size(); ++i) {
+    const char c = raw[i];
+    buf[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
   }
-  if (s.empty() || s == "auto") return std::nullopt;
+  const std::string_view s(buf, raw.size());
+  if (s == "auto") return std::nullopt;
   if (s == "f16" || s == "fp16" || s == "kv_fp16" || s == "kv-fp16") return KvMode::F16;
   if (s == "k32" || s == "k32v16" || s == "kv_k32" || s == "kv-k32") return KvMode::K32V16;
   if (s == "f32" || s == "fp32" || s == "exact") return KvMode::F32;
-  if (s == "i8" || s == "int8" || s == "q8" || s == "fp8" || s == "kv_int8" || s == "kv-int8") return KvMode::Int8;
-  if (s == "nvfp4" || s == "nvfp4_raw" || s == "nvfp4-raw" || s == "fp4_raw") return KvMode::NvFp4;
-  if (s == "nvfp4_fwht" || s == "nvfp4-fwht" || s == "fp4" || s == "fp4_fwht" || s == "kv_nvfp4" || s == "kv-nvfp4") {
-    return KvMode::NvFp4Fwht;
+  if (s == "i8" || s == "int8" || s == "q8" || s == "kv_int8" || s == "kv-int8") return KvMode::Int8;
+  if (s == "q4" || s == "nvfp4" || s == "fp4" || s == "i4" || s == "int4" || s == "kv_q4" || s == "kv-q4") {
+    return KvMode::Q4;
   }
+  if (s == "k16v8" || s == "f16i8" || s == "kv_k16v8" || s == "kv-k16v8") return KvMode::K16V8;
+  if (s == "k8v4" || s == "i8q4" || s == "q8q4" || s == "kv_k8v4" || s == "kv-k8v4") return KvMode::K8V4;
   return std::nullopt;
 }
 
-inline KvMode parse_kv_mode_str(std::string_view raw) {
-  if (auto parsed = parse_kv_mode(raw)) return *parsed;
-  throw std::runtime_error("Unknown KV cache mode '" + std::string(raw) +
-                           "' (expected f16, k32, f32, int8, nvfp4, or nvfp4_fwht)");
+inline constexpr bool kv_mode_supported_for_mistral5(KvMode m) {
+  return m == KvMode::F16 || m == KvMode::F32 || m == KvMode::Int8 || m == KvMode::Q4 ||
+         m == KvMode::K16V8 || m == KvMode::K8V4 || m == KvMode::K32V16;
 }
 
-inline KvMode resolve_bxd_env_kv_mode(KvMode fallback = KvMode::Int8) {
-  if (const char* ev = std::getenv("BXD_KV_MODE"); ev && *ev) {
-    if (auto parsed = parse_kv_mode(ev)) return *parsed;
-  }
-  if (const char* ev2 = std::getenv("VX_KV_DTYPE"); ev2 && *ev2) {
-    if (auto parsed = parse_kv_mode(ev2)) return *parsed;
-  }
-  return fallback;
+inline constexpr bool kv_mode_supported_for_ds41(KvMode m) {
+  return m == KvMode::F16;
+}
+
+// Single source of truth for DeepSeek-V4.1 --kv validation across CLI pre-validation,
+// /v1/models/swap, vx plan, vx-prefill, and Ds41Backend constructor.
+inline bool kv_option_allowed_for_ds41(std::string_view kv_raw) {
+  if (kv_mode_is_auto(kv_raw)) return true;
+  const std::optional<KvMode> parsed = parse_kv_mode(kv_raw);
+  return parsed.has_value() && kv_mode_supported_for_ds41(*parsed);
 }
 
 }  // namespace vx

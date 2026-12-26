@@ -5,6 +5,7 @@
 //   2. Byte-level BPE ("gpt2"): Llama 3/4, Qwen 2.5/3/3.5, Mistral, using GPT-2 byte->unicode mapping
 //      and rank-ordered merge table.
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -38,10 +39,14 @@ struct VocabConfig {
   int32_t unk_id = 3;
   bool add_bos = true;
   bool add_space_prefix = false;  // Gemma SPM does not prepend leading space by default; Llama 1/2 does
-  std::string chat_template;      // Optional GGUF `tokenizer.chat_template` Jinja string
 };
 
 VocabConfig load_vocab_from_gguf(const vx::gguf::ModelFiles& mf);
+VocabConfig load_vocab_from_hf_tokenizer_json(const std::filesystem::path& tokenizer_json_path,
+                                              int32_t bos_id = -1,
+                                              int32_t eos_id = -1,
+                                              int32_t pad_id = -1,
+                                              int32_t unk_id = -1);
 
 class Tokenizer {
  public:

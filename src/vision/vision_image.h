@@ -60,6 +60,9 @@ bool is_public_unicast_ip_literal(std::string_view ip_str);
 // Decode PNG / JPEG / BMP / GIF / TGA / PNM bytes into packed RGB uint8.
 RgbImage decode_image_bytes(std::span<const uint8_t> bytes);
 
+// Fetch raw image bytes over HTTP/HTTPS with zero-TOCTOU SSRF protection (IP pinning, no proxy, validated redirects).
+std::vector<uint8_t> fetch_remote_image_bytes(std::string_view url, size_t max_bytes = 64ull * 1024 * 1024);
+
 // Load an image from:
 //   - "data:image/...;base64,<payload>" data URI
 //   - "http://..." or "https://..." remote URL (only when `allow_remote_urls == true`; zero-TOCTOU SSRF-hardened)

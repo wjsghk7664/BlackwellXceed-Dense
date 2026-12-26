@@ -4,11 +4,16 @@
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <queue>
+#include <sstream>
 #include <unordered_map>
+
+#include <nlohmann/json.hpp>
 
 #include "core/error.h"
 #include "gguf/gguf.h"
+#include "platform/platform.h"
 
 namespace axd::tok {
 
@@ -259,8 +264,160 @@ VocabConfig load_vocab_from_gguf(const vx::gguf::ModelFiles& mf) {
     if (const auto* av = mf.kv("general.architecture")) arch = av->as_string();
     cfg.add_space_prefix = (cfg.model == "llama" && arch.find("gemma") == std::string::npos);
   }
-  if (const auto* v = mf.kv("tokenizer.chat_template"); v && v->type == vx::gguf::ValueType::STRING) {
-    cfg.chat_template = v->as_string();
+  return cfg;
+}
+
+VocabConfig load_vocab_from_hf_tokenizer_json(const std::filesystem::path& tokenizer_json_path,
+                                              int32_t bos_id,
+                                              int32_t eos_id,
+                                              int32_t pad_id,
+                                              int32_t unk_id) {
+  std::ifstream in(tokenizer_json_path, std::ios::binary);
+  if (!in) {
+    vx::fail("tokenizer: cannot open HuggingFace tokenizer.json '{}'", vx::platform::path_to_utf8(tokenizer_json_path));
+  }
+  nlohmann::json j;
+  try {
+    in >> j;
+  } catch (const std::exception& e) {
+    vx::fail("tokenizer: failed to parse '{}': {}", vx::platform::path_to_utf8(tokenizer_json_path), e.what());
+  }
+
+  VocabConfig cfg;
+  const auto& model = j.at("model");
+  const std::string mtype = model.value("type", "BPE");
+
+  bool is_byte_level = false;
+  if (j.contains("decoder") && j["decoder"].is_object()) {
+    const std::string dtype = j["decoder"].value("type", "");
+    if (dtype == "ByteLevel") is_byte_level = true;
+    else if (dtype == "Sequence" && j["decoder"].contains("decoders") && j["decoder"]["decoders"].is_array()) {
+      for (const auto& d : j["decoder"]["decoders"]) {
+        if (d.is_object() && d.value("type", "") == "ByteLevel") is_byte_level = true;
+      }
+    }
+  }
+  if (!is_byte_level && j.contains("pre_tokenizer") && j["pre_tokenizer"].is_object()) {
+    const std::string ptype = j["pre_tokenizer"].value("type", "");
+    if (ptype == "ByteLevel") is_byte_level = true;
+    else if (ptype == "Sequence" && j["pre_tokenizer"].contains("pretokenizers") &&
+             j["pre_tokenizer"]["pretokenizers"].is_array()) {
+      for (const auto& pt : j["pre_tokenizer"]["pretokenizers"]) {
+        if (pt.is_object() && pt.value("type", "") == "ByteLevel") is_byte_level = true;
+      }
+    }
+  }
+
+  cfg.model = (mtype == "BPE" && is_byte_level) ? "gpt2" : "llama";
+  cfg.add_space_prefix = false;
+  if (j.contains("pre_tokenizer") && j["pre_tokenizer"].is_object() &&
+      j["pre_tokenizer"].value("type", "") == "Metaspace") {
+    cfg.add_space_prefix = j["pre_tokenizer"].value("add_prefix_space", false);
+  }
+
+  size_t max_id = 0;
+  const bool vocab_is_obj = model.contains("vocab") && model["vocab"].is_object();
+  const bool vocab_is_arr = model.contains("vocab") && model["vocab"].is_array();
+  if (vocab_is_obj) {
+    for (auto it = model["vocab"].begin(); it != model["vocab"].end(); ++it) {
+      const int64_t id = it.value().get<int64_t>();
+      if (id >= 0 && static_cast<size_t>(id) >= max_id) max_id = static_cast<size_t>(id) + 1;
+    }
+  } else if (vocab_is_arr) {
+    max_id = model["vocab"].size();
+  } else {
+    vx::fail("tokenizer: missing model.vocab in '{}'", vx::platform::path_to_utf8(tokenizer_json_path));
+  }
+
+  if (j.contains("added_tokens") && j["added_tokens"].is_array()) {
+    for (const auto& at : j["added_tokens"]) {
+      if (!at.is_object() || !at.contains("id")) continue;
+      const int64_t id = at["id"].get<int64_t>();
+      if (id >= 0 && static_cast<size_t>(id) >= max_id) max_id = static_cast<size_t>(id) + 1;
+    }
+  }
+
+  cfg.tokens.resize(max_id);
+  cfg.scores.assign(max_id, 0.0f);
+  cfg.types.assign(max_id, kTokNormal);
+
+  if (vocab_is_obj) {
+    for (auto it = model["vocab"].begin(); it != model["vocab"].end(); ++it) {
+      const int64_t id = it.value().get<int64_t>();
+      if (id >= 0 && static_cast<size_t>(id) < max_id) {
+        cfg.tokens[static_cast<size_t>(id)] = it.key();
+      }
+    }
+  } else if (vocab_is_arr) {
+    const auto& arr = model["vocab"];
+    for (size_t i = 0; i < arr.size(); ++i) {
+      if (arr[i].is_array() && arr[i].size() >= 2) {
+        cfg.tokens[i] = arr[i][0].get<std::string>();
+        cfg.scores[i] = arr[i][1].get<float>();
+      }
+    }
+  }
+
+  if (j.contains("added_tokens") && j["added_tokens"].is_array()) {
+    for (const auto& at : j["added_tokens"]) {
+      if (!at.is_object() || !at.contains("id") || !at.contains("content")) continue;
+      const int64_t id = at["id"].get<int64_t>();
+      if (id < 0 || static_cast<size_t>(id) >= max_id) continue;
+      cfg.tokens[static_cast<size_t>(id)] = at["content"].get<std::string>();
+      const bool sp = at.value("special", false);
+      cfg.types[static_cast<size_t>(id)] = sp ? kTokControl : kTokUserDefined;
+    }
+  }
+
+  if (model.contains("merges") && model["merges"].is_array()) {
+    const auto& ma = model["merges"];
+    cfg.merges.reserve(ma.size());
+    for (const auto& item : ma) {
+      if (item.is_string()) {
+        cfg.merges.push_back(item.get<std::string>());
+      } else if (item.is_array() && item.size() == 2 && item[0].is_string() && item[1].is_string()) {
+        std::string pair = item[0].get<std::string>();
+        pair.push_back(' ');
+        pair += item[1].get<std::string>();
+        cfg.merges.push_back(std::move(pair));
+      }
+    }
+  }
+
+  // Detect BOS / add_bos from post_processor if available.
+  cfg.add_bos = false;
+  int32_t detected_bos = -1;
+  if (j.contains("post_processor") && j["post_processor"].is_object()) {
+    const auto& pp = j["post_processor"];
+    auto inspect_template = [&](const nlohmann::json& tp) {
+      if (!tp.is_object() || tp.value("type", "") != "TemplateProcessing") return;
+      if (tp.contains("single") && tp["single"].is_array() && !tp["single"].empty() &&
+          tp["single"][0].is_object() && tp["single"][0].contains("SpecialToken")) {
+        const std::string sp_key = tp["single"][0]["SpecialToken"].value("id", "");
+        cfg.add_bos = true;
+        if (tp.contains("special_tokens") && tp["special_tokens"].is_object() &&
+            tp["special_tokens"].contains(sp_key)) {
+          const auto& st = tp["special_tokens"][sp_key];
+          if (st.contains("ids") && st["ids"].is_array() && !st["ids"].empty()) {
+            detected_bos = st["ids"][0].get<int32_t>();
+          }
+        }
+      }
+    };
+    inspect_template(pp);
+    if (pp.value("type", "") == "Sequence" && pp.contains("processors") && pp["processors"].is_array()) {
+      for (const auto& sub : pp["processors"]) inspect_template(sub);
+    }
+  }
+
+  if (bos_id >= 0) cfg.bos_id = bos_id;
+  else if (detected_bos >= 0) cfg.bos_id = detected_bos;
+  if (eos_id >= 0) cfg.eos_id = eos_id;
+  if (pad_id >= 0) cfg.pad_id = pad_id;
+  if (unk_id >= 0) cfg.unk_id = unk_id;
+  if (cfg.bos_id >= 0 && !cfg.add_bos) {
+    // Muse-Glimmer / Llama / Gemma all expect BOS when bos_id is explicitly specified & TemplateProcessing absent.
+    if (!j.contains("post_processor") || j["post_processor"].is_null()) cfg.add_bos = true;
   }
   return cfg;
 }

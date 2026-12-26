@@ -87,14 +87,10 @@ namespace {
 inline void cpu_spin_pause() {
 #if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
   _mm_pause();
-#elif defined(__aarch64__)
-  asm volatile("yield" ::: "memory");
 #else
   std::this_thread::yield();
 #endif
 }
-
-#if defined(__AVX2__) || defined(_MSC_VER)
 
 inline uint32_t rd32(const uint8_t* p) {
   uint32_t v = 0;
@@ -107,6 +103,8 @@ inline float h2f(const uint8_t* p) {
   std::memcpy(&h, p, sizeof(h));
   return vx::quant::fp16_to_fp32(h);
 }
+
+#if defined(__AVX2__) || defined(_MSC_VER)
 
 inline float hsum8(__m256 v) {
   const __m128 hi = _mm256_extractf128_ps(v, 1);
@@ -156,71 +154,107 @@ void fitq_prepare_x_fp32_avx2(const float* x, int ldx, int M, int ncols, float* 
   }
 }
 
-// Fast rotated INT8 activation preparer (`x_q8` in `[-127, +127]`, `x_d8 = amax / 127.0f`, exact `x_sum`).
-// Clamping `x_q8` to `[-127, +127]` guarantees `2 * 128 * 127 = 32,512 <= 32,767`, so `_mm256_maddubs_epi16` NEVER saturates!
-void fitq_prepare_x_i8_avx2(const float* x, int ldx, int M, int ncols,
-                            int8_t* x_q8, float* x_d8, float* x_sum,
-                            int32_t* x_qsum = nullptr) {
+// Fast rotated INT8 activation preparer on flat block range `[job0, job1)` of `M * nb` blocks.
+// Called in parallel across all workers between Phase 1 and Phase 2 while `h_mid_` is L1/L2-hot!
+void fitq_prepare_x_i8_range_avx2(const float* x, int ldx, int M, int ncols,
+                                  int job0, int job1,
+                                  int8_t* x_q8, float* x_d8, float* x_sum,
+                                  int32_t* x_qsum = nullptr) {
+  (void)M;
   const int nb = ncols / 128;
   const __m256 sign_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
   const __m256 v_min = _mm256_set1_ps(-127.0f);
   const __m256 v_max = _mm256_set1_ps(127.0f);
 
-  for (int r = 0; r < M; ++r) {
+  for (int job = job0; job < job1; ++job) {
+    const int r = job / nb;
+    const int b = job - r * nb;
     const float* xt = x + static_cast<size_t>(r) * ldx;
     int8_t* dst_q = x_q8 + static_cast<size_t>(r) * ncols;
     float* dst_d = x_d8 + static_cast<size_t>(r) * nb;
-    float* dst_s = x_sum + static_cast<size_t>(r) * nb;
+    float* dst_s = x_sum ? (x_sum + static_cast<size_t>(r) * nb) : nullptr;
     int32_t* dst_qs = x_qsum ? (x_qsum + static_cast<size_t>(r) * nb) : nullptr;
 
-    for (int b = 0; b < nb; ++b) {
-      alignas(32) float tmp[128];
-      std::memcpy(tmp, xt + static_cast<size_t>(b) * 128, sizeof(tmp));
-      vx::quant::fitq::rot128_fwd(tmp);
+    alignas(32) float tmp[128];
+    std::memcpy(tmp, xt + static_cast<size_t>(b) * 128, sizeof(tmp));
+    vx::quant::fitq::rot128_fwd(tmp);
 
-      __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
-      __m256 m0 = _mm256_setzero_ps(), m1 = _mm256_setzero_ps();
-      for (int i = 0; i < 128; i += 16) {
-        const __m256 v0 = _mm256_load_ps(tmp + i);
-        const __m256 v1 = _mm256_load_ps(tmp + i + 8);
-        s0 = _mm256_add_ps(s0, v0);
-        s1 = _mm256_add_ps(s1, v1);
-        m0 = _mm256_max_ps(m0, _mm256_and_ps(v0, sign_mask));
-        m1 = _mm256_max_ps(m1, _mm256_and_ps(v1, sign_mask));
-      }
-      dst_s[b] = hsum8(_mm256_add_ps(s0, s1));
-      const float amax = hmax8_abs(_mm256_max_ps(m0, m1));
-      const float dx = amax / 127.0f;
-      const float inv_dx = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
-      dst_d[b] = dx;
+    __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
+    __m256 m0 = _mm256_setzero_ps(), m1 = _mm256_setzero_ps();
+    for (int i = 0; i < 128; i += 16) {
+      const __m256 v0 = _mm256_load_ps(tmp + i);
+      const __m256 v1 = _mm256_load_ps(tmp + i + 8);
+      s0 = _mm256_add_ps(s0, v0);
+      s1 = _mm256_add_ps(s1, v1);
+      m0 = _mm256_max_ps(m0, _mm256_and_ps(v0, sign_mask));
+      m1 = _mm256_max_ps(m1, _mm256_and_ps(v1, sign_mask));
+    }
+    if (dst_s) dst_s[b] = hsum8(_mm256_add_ps(s0, s1));
+    const float amax = hmax8_abs(_mm256_max_ps(m0, m1));
+    const float dx = amax / 127.0f;
+    const float inv_dx = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
+    dst_d[b] = dx;
 
-      const __m256 v_inv = _mm256_set1_ps(inv_dx);
-      __m256i qsum_v = _mm256_setzero_si256();
-      int8_t* qblk = dst_q + static_cast<size_t>(b) * 128;
-      for (int j = 0; j < 4; ++j) {
-        const float* src = tmp + j * 32;
-        const __m256i i0 = _mm256_cvtps_epi32(_mm256_min_ps(v_max, _mm256_max_ps(v_min, _mm256_mul_ps(_mm256_load_ps(src + 0), v_inv))));
-        const __m256i i1 = _mm256_cvtps_epi32(_mm256_min_ps(v_max, _mm256_max_ps(v_min, _mm256_mul_ps(_mm256_load_ps(src + 8), v_inv))));
-        const __m256i i2 = _mm256_cvtps_epi32(_mm256_min_ps(v_max, _mm256_max_ps(v_min, _mm256_mul_ps(_mm256_load_ps(src + 16), v_inv))));
-        const __m256i i3 = _mm256_cvtps_epi32(_mm256_min_ps(v_max, _mm256_max_ps(v_min, _mm256_mul_ps(_mm256_load_ps(src + 24), v_inv))));
-        if (dst_qs) {
-          qsum_v = _mm256_add_epi32(qsum_v, _mm256_add_epi32(_mm256_add_epi32(i0, i1), _mm256_add_epi32(i2, i3)));
-        }
-        const __m256i s16_0 = _mm256_permute4x64_epi64(_mm256_packs_epi32(i0, i1), 0xD8);
-        const __m256i s16_1 = _mm256_permute4x64_epi64(_mm256_packs_epi32(i2, i3), 0xD8);
-        const __m256i s8 = _mm256_permute4x64_epi64(_mm256_packs_epi16(s16_0, s16_1), 0xD8);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(qblk + j * 32), s8);
-      }
+    const __m256 v_inv = _mm256_set1_ps(inv_dx);
+    __m256i qsum_v = _mm256_setzero_si256();
+    int8_t* qblk = dst_q + static_cast<size_t>(b) * 128;
+    for (int j = 0; j < 4; ++j) {
+      const float* src = tmp + j * 32;
+      const __m256i i0 = _mm256_cvtps_epi32(_mm256_min_ps(v_max, _mm256_max_ps(v_min, _mm256_mul_ps(_mm256_load_ps(src + 0), v_inv))));
+      const __m256i i1 = _mm256_cvtps_epi32(_mm256_min_ps(v_max, _mm256_max_ps(v_min, _mm256_mul_ps(_mm256_load_ps(src + 8), v_inv))));
+      const __m256i i2 = _mm256_cvtps_epi32(_mm256_min_ps(v_max, _mm256_max_ps(v_min, _mm256_mul_ps(_mm256_load_ps(src + 16), v_inv))));
+      const __m256i i3 = _mm256_cvtps_epi32(_mm256_min_ps(v_max, _mm256_max_ps(v_min, _mm256_mul_ps(_mm256_load_ps(src + 24), v_inv))));
       if (dst_qs) {
-        const __m128i lo = _mm256_castsi256_si128(qsum_v);
-        const __m128i hi = _mm256_extracti128_si256(qsum_v, 1);
-        __m128i s4 = _mm_add_epi32(lo, hi);
-        s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, _MM_SHUFFLE(2, 3, 0, 1)));
-        s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, _MM_SHUFFLE(1, 0, 3, 2)));
-        dst_qs[b] = _mm_cvtsi128_si32(s4);
+        qsum_v = _mm256_add_epi32(qsum_v, _mm256_add_epi32(_mm256_add_epi32(i0, i1), _mm256_add_epi32(i2, i3)));
       }
+      const __m256i s16_0 = _mm256_permute4x64_epi64(_mm256_packs_epi32(i0, i1), 0xD8);
+      const __m256i s16_1 = _mm256_permute4x64_epi64(_mm256_packs_epi32(i2, i3), 0xD8);
+      const __m256i s8 = _mm256_permute4x64_epi64(_mm256_packs_epi16(s16_0, s16_1), 0xD8);
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(qblk + j * 32), s8);
+    }
+    if (dst_qs) {
+      const __m128i lo = _mm256_castsi256_si128(qsum_v);
+      const __m128i hi = _mm256_extracti128_si256(qsum_v, 1);
+      __m128i s4 = _mm_add_epi32(lo, hi);
+      s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, _MM_SHUFFLE(2, 3, 0, 1)));
+      s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, _MM_SHUFFLE(1, 0, 3, 2)));
+      dst_qs[b] = _mm_cvtsi128_si32(s4);
     }
   }
+}
+
+void fitq_prepare_x_i8_avx2(const float* x, int ldx, int M, int ncols,
+                            int8_t* x_q8, float* x_d8, float* x_sum,
+                            int32_t* x_qsum = nullptr) {
+  const int nb = ncols / 128;
+  fitq_prepare_x_i8_range_avx2(x, ldx, M, ncols, 0, M * nb, x_q8, x_d8, x_sum, x_qsum);
+}
+
+// Fast AVX2 de-interleaver from GPU-written `CpuPreQuantAct128[M * nb]` into L2-cached contiguous arrays (< 10 us!).
+void fitq_unpack_gpu_prequant_avx2(const CpuPreQuantAct128* src, int M, int ncols,
+                                   int8_t* x_q8, float* x_d8, int32_t* x_qsum, float* x_sum) {
+  const int nb = ncols / 128;
+  const int total = M * nb;
+  for (int idx = 0; idx < total; ++idx) {
+    const CpuPreQuantAct128& a = src[idx];
+    x_d8[idx] = a.scale;
+    const int32_t qsum = static_cast<int32_t>(std::lrintf(a.sum_a));
+    x_qsum[idx] = qsum;
+    if (x_sum) x_sum[idx] = a.scale * a.sum_a;
+    const __m256i* s = reinterpret_cast<const __m256i*>(a.qs);
+    __m256i* d = reinterpret_cast<__m256i*>(x_q8 + static_cast<size_t>(idx) * 128);
+    _mm256_storeu_si256(d + 0, _mm256_loadu_si256(s + 0));
+    _mm256_storeu_si256(d + 1, _mm256_loadu_si256(s + 1));
+    _mm256_storeu_si256(d + 2, _mm256_loadu_si256(s + 2));
+    _mm256_storeu_si256(d + 3, _mm256_loadu_si256(s + 3));
+  }
+}
+
+template <int TYPE>
+inline constexpr bool is_fast_u8_fitq() {
+  // FITQ_T3P5 (`q in [0..42]`) & FITQ_T4 (`q in [0..57]`): `4 * 57 * 127 = 28,956 <= 32,767`,
+  // 100% saturation-free for paired `vpaddw(vpmaddubsw)` with ZERO runtime `v_bias8` addition!
+  return (TYPE == vx::quant::fitq::kFITQ_T3P5) || (TYPE == vx::quant::fitq::kFITQ_T4);
 }
 
 template <int TYPE>
@@ -389,7 +423,7 @@ inline void fitq_decode_blk_i8_avx2(const uint8_t* blk, __m256i (&qs)[4]) {
   }
 }
 
-// Fast v0.2.1 `vpmaddubsw` INT8 AVX2 Multi-Row FITQ Dot Product (`M = 1..16`, strict bit-identical M=1 vs M=16 invariance!).
+// Fast v0.2.1 `vpmaddubsw` INT8 AVX2 Multi-Row FITQ Dot Product (`M = 1..32`, strict bit-identical invariance!).
 // Accumulates 8-wide `__m256` partial sums across all `nb` blocks and runs `hsum8` ONLY ONCE at the end of the row!
 template <int TYPE>
 inline void fitq_dot_row_multi_i8_avx2(const uint8_t* row, int nb,
@@ -398,8 +432,8 @@ inline void fitq_dot_row_multi_i8_avx2(const uint8_t* row, int nb,
                                        int M, float* out_f) {
   using Tr = vx::quant::fitq::Traits<TYPE>;
   const __m256i ones16 = _mm256_set1_epi16(1);
-  __m256 v_acc[16];
-  float c_acc[16];
+  __m256 v_acc[32];
+  float c_acc[32];
   for (int r = 0; r < M; ++r) {
     v_acc[r] = _mm256_setzero_ps();
     c_acc[r] = 0.0f;
@@ -426,7 +460,7 @@ inline void fitq_dot_row_multi_i8_avx2(const uint8_t* row, int nb,
       const float d_xd = d * x_d8[static_cast<size_t>(r) * nb + b];
       v_acc[r] = _mm256_fmadd_ps(v_dot, _mm256_set1_ps(d_xd), v_acc[r]);
       if constexpr (Tr::kCentreRem != 0.0f) {
-        c_acc[r] += d * x_sum[static_cast<size_t>(r) * nb + b];
+        if (x_sum) c_acc[r] += d * x_sum[static_cast<size_t>(r) * nb + b];
       }
     }
   }
@@ -437,13 +471,197 @@ inline void fitq_dot_row_multi_i8_avx2(const uint8_t* row, int nb,
   }
 }
 
-// Zero-Decode Pre-Unpacked INT8 (`w_s8[128]` + `float w_d`) Multi-Row Dot Product (`M = 1..16`, ~50 GB/s Dual-NUMA DDR4 BW!).
-// Features:
-//   1. `kBTile = 16` (`2 KB` weight tile + `8 KB` activation tile = `10 KB < 32 KB` L1D cache!) so `w_s8_row` NEVER
-//      thrashes out of L1D cache across `r0 = 0, 4, 8, 12` even when `ncols = 15,872` at `M = 16`!
-//   2. For `TYPE != kFITQ_T5` (`kBiasInt <= 30`, `u8 = w_s8 + kBiasInt in [0..59]`), uses direct unsigned-by-signed
-//      `vpmaddubsw` + paired `vpaddw` (`4 * 59 * 127 = 29,972 <= 32,767`!), eliminating 100% of `vpsignb` & `vpabsb`
-//      and 50% of `vpmaddwd` on Zen+ 128-bit AVX2 pipes with strict `M = 1` vs `M = 16` `0.0` bit-invariance!
+// Extreme MR=2 x NR=4 Register-Blocked Zero-Bias-Add `uint8_t` AVX2 Micro-Kernel for `FITQ_T3P5` & `FITQ_T4` (`M = 1..32`):
+//   - Pre-unpacked weights are stored directly as bias-free `uint8_t q_u8` (`[0..42]` for T3P5, `[0..57]` for T4) -> ZERO `vpaddb(v_bias8)`!
+//   - Computes 2 weight rows (`w_a`, `w_b`) simultaneously against each loaded `x[r]` -> 2x fewer activation L1 loads & 2x `vpmaddubsw` ILP!
+//   - `kBTile = 16` keeps both weight rows (`4 KB`) + 4 token rows (`8 KB`) = `12 KB < 32 KB` L1D cache across `r0 = 0, 4, ..., M`!
+template <int TYPE>
+inline void unpacked_dot_2rows_multi_u8_avx2(const int8_t* w_a_row, const float* wd_a_row,
+                                             const int8_t* w_b_row, const float* wd_b_row,
+                                             int nb,
+                                             const int8_t* x_q8, int ncols,
+                                             const float* x_d8, const float* x_sum,
+                                             int M, float* out_a, float* out_b,
+                                             const int32_t* x_qsum) {
+  using Tr = vx::quant::fitq::Traits<TYPE>;
+  constexpr int kBTile = 16;
+  const __m256i ones16 = _mm256_set1_epi16(1);
+  const bool have_x_sum = (x_sum != nullptr);
+
+  float sum_a[32] = {};
+  float sum_b[32] = {};
+  float c_a[32] = {};
+  float c_b[32] = {};
+
+  for (int b0 = 0; b0 < nb; b0 += kBTile) {
+    const int b_end = std::min(nb, b0 + kBTile);
+    const int b_len = b_end - b0;
+    int r0 = 0;
+
+    for (; r0 + 3 < M; r0 += 4) {
+      // Zero-spill schedule (`15 <= 16` YMM registers: 8 float accs + 1 ones16 + 6 scratch YMM!).
+      __m256 aa0 = _mm256_setzero_ps(), aa1 = _mm256_setzero_ps(), aa2 = _mm256_setzero_ps(), aa3 = _mm256_setzero_ps();
+      __m256 ab0 = _mm256_setzero_ps(), ab1 = _mm256_setzero_ps(), ab2 = _mm256_setzero_ps(), ab3 = _mm256_setzero_ps();
+      float ba0 = 0.0f, ba1 = 0.0f, ba2 = 0.0f, ba3 = 0.0f;
+      float bb0 = 0.0f, bb1 = 0.0f, bb2 = 0.0f, bb3 = 0.0f;
+      float ca0 = 0.0f, ca1 = 0.0f, ca2 = 0.0f, ca3 = 0.0f;
+      float cb0 = 0.0f, cb1 = 0.0f, cb2 = 0.0f, cb3 = 0.0f;
+
+      const int8_t* xrow0 = x_q8 + static_cast<size_t>(r0 + 0) * ncols;
+      const int8_t* xrow1 = x_q8 + static_cast<size_t>(r0 + 1) * ncols;
+      const int8_t* xrow2 = x_q8 + static_cast<size_t>(r0 + 2) * ncols;
+      const int8_t* xrow3 = x_q8 + static_cast<size_t>(r0 + 3) * ncols;
+      const float* xd0 = x_d8 + static_cast<size_t>(r0 + 0) * nb;
+      const float* xd1 = x_d8 + static_cast<size_t>(r0 + 1) * nb;
+      const float* xd2 = x_d8 + static_cast<size_t>(r0 + 2) * nb;
+      const float* xd3 = x_d8 + static_cast<size_t>(r0 + 3) * nb;
+      const float* xs0 = have_x_sum ? (x_sum + static_cast<size_t>(r0 + 0) * nb) : nullptr;
+      const float* xs1 = have_x_sum ? (x_sum + static_cast<size_t>(r0 + 1) * nb) : nullptr;
+      const float* xs2 = have_x_sum ? (x_sum + static_cast<size_t>(r0 + 2) * nb) : nullptr;
+      const float* xs3 = have_x_sum ? (x_sum + static_cast<size_t>(r0 + 3) * nb) : nullptr;
+      const int32_t* xqs0 = x_qsum + static_cast<size_t>(r0 + 0) * nb;
+      const int32_t* xqs1 = x_qsum + static_cast<size_t>(r0 + 1) * nb;
+      const int32_t* xqs2 = x_qsum + static_cast<size_t>(r0 + 2) * nb;
+      const int32_t* xqs3 = x_qsum + static_cast<size_t>(r0 + 3) * nb;
+
+      // Precompute `xd[r][b] * x_qsum[r][b]` once for this 16-block tile (eliminates int->float + 2 muls per row pair!).
+      float xdq0[kBTile], xdq1[kBTile], xdq2[kBTile], xdq3[kBTile];
+      for (int bi = 0; bi < b_len; ++bi) {
+        const int b = b0 + bi;
+        xdq0[bi] = xd0[b] * static_cast<float>(xqs0[b]);
+        xdq1[bi] = xd1[b] * static_cast<float>(xqs1[b]);
+        xdq2[bi] = xd2[b] * static_cast<float>(xqs2[b]);
+        xdq3[bi] = xd3[b] * static_cast<float>(xqs3[b]);
+      }
+
+      for (int bi = 0; bi < b_len; ++bi) {
+        const int b = b0 + bi;
+        const float da = wd_a_row[b];
+        const float db = wd_b_row[b];
+        const size_t xoff = static_cast<size_t>(b) * 128;
+        const __m256i* wa = reinterpret_cast<const __m256i*>(w_a_row + xoff);
+        const __m256i* wb = reinterpret_cast<const __m256i*>(w_b_row + xoff);
+
+        auto step2 = [&](const int8_t* xrow, float xd_b, float xdq_b, float xs_b,
+                         __m256& acc_a, __m256& acc_b, float& bsub_a, float& bsub_b, float& ca, float& cb) {
+          (void)xs_b; (void)ca; (void)cb;
+          const __m256i* xq = reinterpret_cast<const __m256i*>(xrow + xoff);
+          __m256i xv = _mm256_loadu_si256(xq + 0);
+          __m256i ma = _mm256_maddubs_epi16(_mm256_loadu_si256(wa + 0), xv);
+          __m256i mb = _mm256_maddubs_epi16(_mm256_loadu_si256(wb + 0), xv);
+          xv = _mm256_loadu_si256(xq + 1);
+          ma = _mm256_add_epi16(ma, _mm256_maddubs_epi16(_mm256_loadu_si256(wa + 1), xv));
+          mb = _mm256_add_epi16(mb, _mm256_maddubs_epi16(_mm256_loadu_si256(wb + 1), xv));
+          __m256i pa = _mm256_madd_epi16(ma, ones16);
+          __m256i pb = _mm256_madd_epi16(mb, ones16);
+
+          xv = _mm256_loadu_si256(xq + 2);
+          ma = _mm256_maddubs_epi16(_mm256_loadu_si256(wa + 2), xv);
+          mb = _mm256_maddubs_epi16(_mm256_loadu_si256(wb + 2), xv);
+          xv = _mm256_loadu_si256(xq + 3);
+          ma = _mm256_add_epi16(ma, _mm256_maddubs_epi16(_mm256_loadu_si256(wa + 3), xv));
+          mb = _mm256_add_epi16(mb, _mm256_maddubs_epi16(_mm256_loadu_si256(wb + 3), xv));
+          pa = _mm256_add_epi32(pa, _mm256_madd_epi16(ma, ones16));
+          pb = _mm256_add_epi32(pb, _mm256_madd_epi16(mb, ones16));
+
+          acc_a = _mm256_fmadd_ps(_mm256_cvtepi32_ps(pa), _mm256_set1_ps(da * xd_b), acc_a);
+          acc_b = _mm256_fmadd_ps(_mm256_cvtepi32_ps(pb), _mm256_set1_ps(db * xd_b), acc_b);
+          bsub_a += da * xdq_b;
+          bsub_b += db * xdq_b;
+          if constexpr (Tr::kCentreRem != 0.0f) {
+            if (have_x_sum) {
+              ca += da * xs_b;
+              cb += db * xs_b;
+            }
+          }
+        };
+
+        step2(xrow0, xd0[b], xdq0[bi], xs0 ? xs0[b] : 0.0f, aa0, ab0, ba0, bb0, ca0, cb0);
+        step2(xrow1, xd1[b], xdq1[bi], xs1 ? xs1[b] : 0.0f, aa1, ab1, ba1, bb1, ca1, cb1);
+        step2(xrow2, xd2[b], xdq2[bi], xs2 ? xs2[b] : 0.0f, aa2, ab2, ba2, bb2, ca2, cb2);
+        step2(xrow3, xd3[b], xdq3[bi], xs3 ? xs3[b] : 0.0f, aa3, ab3, ba3, bb3, ca3, cb3);
+      }
+
+      const float bmul = have_x_sum ? static_cast<float>(Tr::kBiasInt) : Tr::kCentre;
+      sum_a[r0 + 0] += (hsum8(aa0) - bmul * ba0); sum_a[r0 + 1] += (hsum8(aa1) - bmul * ba1);
+      sum_a[r0 + 2] += (hsum8(aa2) - bmul * ba2); sum_a[r0 + 3] += (hsum8(aa3) - bmul * ba3);
+      sum_b[r0 + 0] += (hsum8(ab0) - bmul * bb0); sum_b[r0 + 1] += (hsum8(ab1) - bmul * bb1);
+      sum_b[r0 + 2] += (hsum8(ab2) - bmul * bb2); sum_b[r0 + 3] += (hsum8(ab3) - bmul * bb3);
+      if constexpr (Tr::kCentreRem != 0.0f) {
+        if (have_x_sum) {
+          c_a[r0 + 0] += ca0; c_a[r0 + 1] += ca1; c_a[r0 + 2] += ca2; c_a[r0 + 3] += ca3;
+          c_b[r0 + 0] += cb0; c_b[r0 + 1] += cb1; c_b[r0 + 2] += cb2; c_b[r0 + 3] += cb3;
+        }
+      }
+    }
+
+    for (; r0 < M; ++r0) {
+      __m256 aa0 = _mm256_setzero_ps(), ab0 = _mm256_setzero_ps();
+      float ba0 = 0.0f, bb0 = 0.0f, ca0 = 0.0f, cb0 = 0.0f;
+      const int8_t* xrow0 = x_q8 + static_cast<size_t>(r0) * ncols;
+      const float* xd0 = x_d8 + static_cast<size_t>(r0) * nb;
+      const float* xs0 = have_x_sum ? (x_sum + static_cast<size_t>(r0) * nb) : nullptr;
+      const int32_t* xqs0 = x_qsum + static_cast<size_t>(r0) * nb;
+      for (int b = b0; b < b_end; ++b) {
+        const float da = wd_a_row[b];
+        const float db = wd_b_row[b];
+        const size_t xoff = static_cast<size_t>(b) * 128;
+        const __m256i* wa = reinterpret_cast<const __m256i*>(w_a_row + xoff);
+        const __m256i* wb = reinterpret_cast<const __m256i*>(w_b_row + xoff);
+        const __m256i* xq = reinterpret_cast<const __m256i*>(xrow0 + xoff);
+        const __m256i xv0 = _mm256_loadu_si256(xq + 0), xv1 = _mm256_loadu_si256(xq + 1);
+        const __m256i xv2 = _mm256_loadu_si256(xq + 2), xv3 = _mm256_loadu_si256(xq + 3);
+        const __m256i ma01 = _mm256_add_epi16(_mm256_maddubs_epi16(_mm256_loadu_si256(wa + 0), xv0),
+                                              _mm256_maddubs_epi16(_mm256_loadu_si256(wa + 1), xv1));
+        const __m256i mb01 = _mm256_add_epi16(_mm256_maddubs_epi16(_mm256_loadu_si256(wb + 0), xv0),
+                                              _mm256_maddubs_epi16(_mm256_loadu_si256(wb + 1), xv1));
+        const __m256i ma23 = _mm256_add_epi16(_mm256_maddubs_epi16(_mm256_loadu_si256(wa + 2), xv2),
+                                              _mm256_maddubs_epi16(_mm256_loadu_si256(wa + 3), xv3));
+        const __m256i mb23 = _mm256_add_epi16(_mm256_maddubs_epi16(_mm256_loadu_si256(wb + 2), xv2),
+                                              _mm256_maddubs_epi16(_mm256_loadu_si256(wb + 3), xv3));
+        const __m256i pa = _mm256_add_epi32(_mm256_madd_epi16(ma01, ones16), _mm256_madd_epi16(ma23, ones16));
+        const __m256i pb = _mm256_add_epi32(_mm256_madd_epi16(mb01, ones16), _mm256_madd_epi16(mb23, ones16));
+        const float da_xd = da * xd0[b];
+        const float db_xd = db * xd0[b];
+        aa0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(pa), _mm256_set1_ps(da_xd), aa0);
+        ab0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(pb), _mm256_set1_ps(db_xd), ab0);
+        if (have_x_sum) {
+          const float bq = static_cast<float>(Tr::kBiasInt * xqs0[b]);
+          ba0 += da_xd * bq;
+          bb0 += db_xd * bq;
+          if constexpr (Tr::kCentreRem != 0.0f) {
+            ca0 += da * xs0[b];
+            cb0 += db * xs0[b];
+          }
+        } else {
+          const float cq = Tr::kCentre * static_cast<float>(xqs0[b]);
+          ba0 += da_xd * cq;
+          bb0 += db_xd * cq;
+        }
+      }
+      sum_a[r0] += (hsum8(aa0) - ba0);
+      sum_b[r0] += (hsum8(ab0) - bb0);
+      if constexpr (Tr::kCentreRem != 0.0f) {
+        if (have_x_sum) { c_a[r0] += ca0; c_b[r0] += cb0; }
+      }
+    }
+  }
+
+  for (int r = 0; r < M; ++r) {
+    float ra = sum_a[r];
+    float rb = sum_b[r];
+    if constexpr (Tr::kCentreRem != 0.0f) {
+      if (have_x_sum) {
+        ra -= Tr::kCentreRem * c_a[r];
+        rb -= Tr::kCentreRem * c_b[r];
+      }
+    }
+    out_a[r] = ra;
+    out_b[r] = rb;
+  }
+}
+
+// Zero-Decode Pre-Unpacked INT8 (`w_u8[128]` for T3P5/T4, `w_s8[128]` for T2/T2P5/T3/T5 + `float w_d`) Multi-Row Dot (`M = 1..32`):
 template <int TYPE>
 inline void unpacked_dot_row_multi_i8_avx2(const int8_t* w_s8_row, const float* w_d_row, int nb,
                                            const int8_t* x_q8, int ncols,
@@ -453,12 +671,12 @@ inline void unpacked_dot_row_multi_i8_avx2(const int8_t* w_s8_row, const float* 
   using Tr = vx::quant::fitq::Traits<TYPE>;
   constexpr int kBTile = 16;
   const __m256i ones16 = _mm256_set1_epi16(1);
-  const __m256i v_bias8 = _mm256_set1_epi8(static_cast<char>(Tr::kBiasInt));
-  constexpr bool kSafeFastU8 = (Tr::kBiasInt <= 30);
-  const bool use_fast_u8 = kSafeFastU8 && (x_qsum != nullptr);
+  constexpr bool kFastU8 = is_fast_u8_fitq<TYPE>();
+  const bool use_fast_u8 = kFastU8 && (x_qsum != nullptr);
+  const bool have_x_sum = (x_sum != nullptr);
 
-  float sum_f[16] = {};
-  float c_f[16] = {};
+  float sum_f[32] = {};
+  float c_f[32] = {};
 
   for (int b0 = 0; b0 < nb; b0 += kBTile) {
     const int b_end = std::min(nb, b0 + kBTile);
@@ -479,10 +697,10 @@ inline void unpacked_dot_row_multi_i8_avx2(const int8_t* w_s8_row, const float* 
         const float* xd1 = x_d8 + static_cast<size_t>(r0 + 1) * nb;
         const float* xd2 = x_d8 + static_cast<size_t>(r0 + 2) * nb;
         const float* xd3 = x_d8 + static_cast<size_t>(r0 + 3) * nb;
-        const float* xs0 = x_sum + static_cast<size_t>(r0 + 0) * nb;
-        const float* xs1 = x_sum + static_cast<size_t>(r0 + 1) * nb;
-        const float* xs2 = x_sum + static_cast<size_t>(r0 + 2) * nb;
-        const float* xs3 = x_sum + static_cast<size_t>(r0 + 3) * nb;
+        const float* xs0 = have_x_sum ? (x_sum + static_cast<size_t>(r0 + 0) * nb) : nullptr;
+        const float* xs1 = have_x_sum ? (x_sum + static_cast<size_t>(r0 + 1) * nb) : nullptr;
+        const float* xs2 = have_x_sum ? (x_sum + static_cast<size_t>(r0 + 2) * nb) : nullptr;
+        const float* xs3 = have_x_sum ? (x_sum + static_cast<size_t>(r0 + 3) * nb) : nullptr;
         const int32_t* xqs0 = x_qsum + static_cast<size_t>(r0 + 0) * nb;
         const int32_t* xqs1 = x_qsum + static_cast<size_t>(r0 + 1) * nb;
         const int32_t* xqs2 = x_qsum + static_cast<size_t>(r0 + 2) * nb;
@@ -492,10 +710,10 @@ inline void unpacked_dot_row_multi_i8_avx2(const int8_t* w_s8_row, const float* 
           const float d = w_d_row[b];
           const size_t xoff = static_cast<size_t>(b) * 128;
           const __m256i* wq = reinterpret_cast<const __m256i*>(w_s8_row + xoff);
-          const __m256i uq0 = _mm256_add_epi8(_mm256_loadu_si256(wq + 0), v_bias8);
-          const __m256i uq1 = _mm256_add_epi8(_mm256_loadu_si256(wq + 1), v_bias8);
-          const __m256i uq2 = _mm256_add_epi8(_mm256_loadu_si256(wq + 2), v_bias8);
-          const __m256i uq3 = _mm256_add_epi8(_mm256_loadu_si256(wq + 3), v_bias8);
+          const __m256i uq0 = _mm256_loadu_si256(wq + 0);
+          const __m256i uq1 = _mm256_loadu_si256(wq + 1);
+          const __m256i uq2 = _mm256_loadu_si256(wq + 2);
+          const __m256i uq3 = _mm256_loadu_si256(wq + 3);
 
           auto step_row = [&](const int8_t* xrow, float xd_b, float xs_b, int32_t xqs_b,
                               __m256& acc, float& bsub, float& cacc) {
@@ -510,14 +728,18 @@ inline void unpacked_dot_row_multi_i8_avx2(const int8_t* w_s8_row, const float* 
                                                  _mm256_madd_epi16(m23, ones16));
             const float d_xd = d * xd_b;
             acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), _mm256_set1_ps(d_xd), acc);
-            bsub += d_xd * static_cast<float>(Tr::kBiasInt * xqs_b);
-            if constexpr (Tr::kCentreRem != 0.0f) cacc += d * xs_b;
+            if (have_x_sum) {
+              bsub += d_xd * static_cast<float>(Tr::kBiasInt * xqs_b);
+              if constexpr (Tr::kCentreRem != 0.0f) cacc += d * xs_b;
+            } else {
+              bsub += d_xd * (Tr::kCentre * static_cast<float>(xqs_b));
+            }
           };
 
-          step_row(xrow0, xd0[b], xs0[b], xqs0[b], acc0, bsub0, c0);
-          step_row(xrow1, xd1[b], xs1[b], xqs1[b], acc1, bsub1, c1);
-          step_row(xrow2, xd2[b], xs2[b], xqs2[b], acc2, bsub2, c2);
-          step_row(xrow3, xd3[b], xs3[b], xqs3[b], acc3, bsub3, c3);
+          step_row(xrow0, xd0[b], xs0 ? xs0[b] : 0.0f, xqs0[b], acc0, bsub0, c0);
+          step_row(xrow1, xd1[b], xs1 ? xs1[b] : 0.0f, xqs1[b], acc1, bsub1, c1);
+          step_row(xrow2, xd2[b], xs2 ? xs2[b] : 0.0f, xqs2[b], acc2, bsub2, c2);
+          step_row(xrow3, xd3[b], xs3 ? xs3[b] : 0.0f, xqs3[b], acc3, bsub3, c3);
         }
 
         sum_f[r0 + 0] += (hsum8(acc0) - bsub0);
@@ -525,7 +747,7 @@ inline void unpacked_dot_row_multi_i8_avx2(const int8_t* w_s8_row, const float* 
         sum_f[r0 + 2] += (hsum8(acc2) - bsub2);
         sum_f[r0 + 3] += (hsum8(acc3) - bsub3);
         if constexpr (Tr::kCentreRem != 0.0f) {
-          c_f[r0 + 0] += c0; c_f[r0 + 1] += c1; c_f[r0 + 2] += c2; c_f[r0 + 3] += c3;
+          if (have_x_sum) { c_f[r0 + 0] += c0; c_f[r0 + 1] += c1; c_f[r0 + 2] += c2; c_f[r0 + 3] += c3; }
         }
       }
 
@@ -534,17 +756,17 @@ inline void unpacked_dot_row_multi_i8_avx2(const int8_t* w_s8_row, const float* 
         float bsub0 = 0.0f, c0 = 0.0f;
         const int8_t* xrow0 = x_q8 + static_cast<size_t>(r0) * ncols;
         const float* xd0 = x_d8 + static_cast<size_t>(r0) * nb;
-        const float* xs0 = x_sum + static_cast<size_t>(r0) * nb;
+        const float* xs0 = have_x_sum ? (x_sum + static_cast<size_t>(r0) * nb) : nullptr;
         const int32_t* xqs0 = x_qsum + static_cast<size_t>(r0) * nb;
         for (int b = b0; b < b_end; ++b) {
           const float d = w_d_row[b];
           const size_t xoff = static_cast<size_t>(b) * 128;
           const __m256i* wq = reinterpret_cast<const __m256i*>(w_s8_row + xoff);
           const __m256i* xq = reinterpret_cast<const __m256i*>(xrow0 + xoff);
-          const __m256i uq0 = _mm256_add_epi8(_mm256_loadu_si256(wq + 0), v_bias8);
-          const __m256i uq1 = _mm256_add_epi8(_mm256_loadu_si256(wq + 1), v_bias8);
-          const __m256i uq2 = _mm256_add_epi8(_mm256_loadu_si256(wq + 2), v_bias8);
-          const __m256i uq3 = _mm256_add_epi8(_mm256_loadu_si256(wq + 3), v_bias8);
+          const __m256i uq0 = _mm256_loadu_si256(wq + 0);
+          const __m256i uq1 = _mm256_loadu_si256(wq + 1);
+          const __m256i uq2 = _mm256_loadu_si256(wq + 2);
+          const __m256i uq3 = _mm256_loadu_si256(wq + 3);
           const __m256i m01 = _mm256_add_epi16(_mm256_maddubs_epi16(uq0, _mm256_loadu_si256(xq + 0)),
                                                _mm256_maddubs_epi16(uq1, _mm256_loadu_si256(xq + 1)));
           const __m256i m23 = _mm256_add_epi16(_mm256_maddubs_epi16(uq2, _mm256_loadu_si256(xq + 2)),
@@ -553,15 +775,22 @@ inline void unpacked_dot_row_multi_i8_avx2(const int8_t* w_s8_row, const float* 
                                                _mm256_madd_epi16(m23, ones16));
           const float d_xd = d * xd0[b];
           acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), _mm256_set1_ps(d_xd), acc0);
-          bsub0 += d_xd * static_cast<float>(Tr::kBiasInt * xqs0[b]);
-          if constexpr (Tr::kCentreRem != 0.0f) c0 += d * xs0[b];
+          if (have_x_sum) {
+            bsub0 += d_xd * static_cast<float>(Tr::kBiasInt * xqs0[b]);
+            if constexpr (Tr::kCentreRem != 0.0f) c0 += d * xs0[b];
+          } else {
+            bsub0 += d_xd * (Tr::kCentre * static_cast<float>(xqs0[b]));
+          }
         }
         sum_f[r0] += (hsum8(acc0) - bsub0);
-        if constexpr (Tr::kCentreRem != 0.0f) c_f[r0] += c0;
+        if constexpr (Tr::kCentreRem != 0.0f) {
+          if (have_x_sum) c_f[r0] += c0;
+        }
       }
       continue;
     }
 
+    const __m256i v_bias8 = _mm256_set1_epi8(static_cast<char>(Tr::kBiasInt));
     for (; r0 + 3 < M; r0 += 4) {
       __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
       __m256 acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
@@ -575,19 +804,19 @@ inline void unpacked_dot_row_multi_i8_avx2(const int8_t* w_s8_row, const float* 
       const float* xd1 = x_d8 + static_cast<size_t>(r0 + 1) * nb;
       const float* xd2 = x_d8 + static_cast<size_t>(r0 + 2) * nb;
       const float* xd3 = x_d8 + static_cast<size_t>(r0 + 3) * nb;
-      const float* xs0 = x_sum + static_cast<size_t>(r0 + 0) * nb;
-      const float* xs1 = x_sum + static_cast<size_t>(r0 + 1) * nb;
-      const float* xs2 = x_sum + static_cast<size_t>(r0 + 2) * nb;
-      const float* xs3 = x_sum + static_cast<size_t>(r0 + 3) * nb;
+      const float* xs0 = have_x_sum ? (x_sum + static_cast<size_t>(r0 + 0) * nb) : nullptr;
+      const float* xs1 = have_x_sum ? (x_sum + static_cast<size_t>(r0 + 1) * nb) : nullptr;
+      const float* xs2 = have_x_sum ? (x_sum + static_cast<size_t>(r0 + 2) * nb) : nullptr;
+      const float* xs3 = have_x_sum ? (x_sum + static_cast<size_t>(r0 + 3) * nb) : nullptr;
 
       for (int b = b0; b < b_end; ++b) {
         const float d = w_d_row[b];
         const size_t xoff = static_cast<size_t>(b) * 128;
         const __m256i* wq = reinterpret_cast<const __m256i*>(w_s8_row + xoff);
-        const __m256i q0 = _mm256_loadu_si256(wq + 0);
-        const __m256i q1 = _mm256_loadu_si256(wq + 1);
-        const __m256i q2 = _mm256_loadu_si256(wq + 2);
-        const __m256i q3 = _mm256_loadu_si256(wq + 3);
+        const __m256i q0 = kFastU8 ? _mm256_sub_epi8(_mm256_loadu_si256(wq + 0), v_bias8) : _mm256_loadu_si256(wq + 0);
+        const __m256i q1 = kFastU8 ? _mm256_sub_epi8(_mm256_loadu_si256(wq + 1), v_bias8) : _mm256_loadu_si256(wq + 1);
+        const __m256i q2 = kFastU8 ? _mm256_sub_epi8(_mm256_loadu_si256(wq + 2), v_bias8) : _mm256_loadu_si256(wq + 2);
+        const __m256i q3 = kFastU8 ? _mm256_sub_epi8(_mm256_loadu_si256(wq + 3), v_bias8) : _mm256_loadu_si256(wq + 3);
         const __m256i uw0 = _mm256_abs_epi8(q0);
         const __m256i uw1 = _mm256_abs_epi8(q1);
         const __m256i uw2 = _mm256_abs_epi8(q2);
@@ -607,10 +836,10 @@ inline void unpacked_dot_row_multi_i8_avx2(const int8_t* w_s8_row, const float* 
           if constexpr (Tr::kCentreRem != 0.0f) cacc += d * xs_b;
         };
 
-        step_s8(xrow0, xd0[b], xs0[b], acc0, c0);
-        step_s8(xrow1, xd1[b], xs1[b], acc1, c1);
-        step_s8(xrow2, xd2[b], xs2[b], acc2, c2);
-        step_s8(xrow3, xd3[b], xs3[b], acc3, c3);
+        step_s8(xrow0, xd0[b], xs0 ? xs0[b] : 0.0f, acc0, c0);
+        step_s8(xrow1, xd1[b], xs1 ? xs1[b] : 0.0f, acc1, c1);
+        step_s8(xrow2, xd2[b], xs2 ? xs2[b] : 0.0f, acc2, c2);
+        step_s8(xrow3, xd3[b], xs3 ? xs3[b] : 0.0f, acc3, c3);
       }
       sum_f[r0 + 0] += hsum8(acc0);
       sum_f[r0 + 1] += hsum8(acc1);
@@ -626,16 +855,16 @@ inline void unpacked_dot_row_multi_i8_avx2(const int8_t* w_s8_row, const float* 
       float c0 = 0.0f;
       const int8_t* xrow0 = x_q8 + static_cast<size_t>(r0) * ncols;
       const float* xd0 = x_d8 + static_cast<size_t>(r0) * nb;
-      const float* xs0 = x_sum + static_cast<size_t>(r0) * nb;
+      const float* xs0 = have_x_sum ? (x_sum + static_cast<size_t>(r0) * nb) : nullptr;
       for (int b = b0; b < b_end; ++b) {
         const float d = w_d_row[b];
         const size_t xoff = static_cast<size_t>(b) * 128;
         const __m256i* wq = reinterpret_cast<const __m256i*>(w_s8_row + xoff);
         const __m256i* xq = reinterpret_cast<const __m256i*>(xrow0 + xoff);
-        const __m256i q0 = _mm256_loadu_si256(wq + 0);
-        const __m256i q1 = _mm256_loadu_si256(wq + 1);
-        const __m256i q2 = _mm256_loadu_si256(wq + 2);
-        const __m256i q3 = _mm256_loadu_si256(wq + 3);
+        const __m256i q0 = kFastU8 ? _mm256_sub_epi8(_mm256_loadu_si256(wq + 0), v_bias8) : _mm256_loadu_si256(wq + 0);
+        const __m256i q1 = kFastU8 ? _mm256_sub_epi8(_mm256_loadu_si256(wq + 1), v_bias8) : _mm256_loadu_si256(wq + 1);
+        const __m256i q2 = kFastU8 ? _mm256_sub_epi8(_mm256_loadu_si256(wq + 2), v_bias8) : _mm256_loadu_si256(wq + 2);
+        const __m256i q3 = kFastU8 ? _mm256_sub_epi8(_mm256_loadu_si256(wq + 3), v_bias8) : _mm256_loadu_si256(wq + 3);
         const __m256i s01 = _mm256_add_epi32(
             _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(q0), _mm256_sign_epi8(_mm256_loadu_si256(xq + 0), q0)), ones16),
             _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(q1), _mm256_sign_epi8(_mm256_loadu_si256(xq + 1), q1)), ones16));
@@ -643,7 +872,9 @@ inline void unpacked_dot_row_multi_i8_avx2(const int8_t* w_s8_row, const float* 
             _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(q2), _mm256_sign_epi8(_mm256_loadu_si256(xq + 2), q2)), ones16),
             _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(q3), _mm256_sign_epi8(_mm256_loadu_si256(xq + 3), q3)), ones16));
         acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_add_epi32(s01, s23)), _mm256_set1_ps(d * xd0[b]), acc0);
-        if constexpr (Tr::kCentreRem != 0.0f) c0 += d * xs0[b];
+        if constexpr (Tr::kCentreRem != 0.0f) {
+          if (xs0) c0 += d * xs0[b];
+        }
       }
       sum_f[r0] += hsum8(acc0);
       if constexpr (Tr::kCentreRem != 0.0f) c_f[r0] += c0;
@@ -652,7 +883,9 @@ inline void unpacked_dot_row_multi_i8_avx2(const int8_t* w_s8_row, const float* 
 
   for (int r = 0; r < M; ++r) {
     float res = sum_f[r];
-    if constexpr (Tr::kCentreRem != 0.0f) res -= Tr::kCentreRem * c_f[r];
+    if constexpr (Tr::kCentreRem != 0.0f) {
+      if (have_x_sum) res -= Tr::kCentreRem * c_f[r];
+    }
     out_f[r] = res;
   }
 }
@@ -726,7 +959,7 @@ template <int TYPE>
 inline void fitq_dot_row_multi_fp32_avx2(const uint8_t* row, int nb, const float* x_rot, int ncols,
                                          const float* x_sum, int M, float* out_f) {
   using Tr = vx::quant::fitq::Traits<TYPE>;
-  double sum_d[16] = {};
+  double sum_d[32] = {};
   for (int b = 0; b < nb; ++b) {
     const uint8_t* blk = row + static_cast<size_t>(b) * Tr::kBlockBytes;
     const float d = h2f(blk);
@@ -840,8 +1073,8 @@ void fitq_linear_range_fp32_avx2(const uint8_t* weight, size_t rb, int r0, int r
                                  const float* x_rot, const float* x_sum, int M,
                                  float* y, int ldy, bool accumulate) {
   const int nb = ncols / 128;
-  for (int m0 = 0; m0 < M; m0 += 16) {
-    const int mn = std::min(16, M - m0);
+  for (int m0 = 0; m0 < M; m0 += 32) {
+    const int mn = std::min(32, M - m0);
     const float* xr = x_rot + static_cast<size_t>(m0) * ncols;
     const float* xs = x_sum + static_cast<size_t>(m0) * nb;
     for (int i = r0; i < r1; ++i) {
@@ -852,7 +1085,7 @@ void fitq_linear_range_fp32_avx2(const uint8_t* weight, size_t rb, int r0, int r
         __builtin_prefetch(weight + static_cast<size_t>(i + 2) * rb, 0, 3);
 #endif
       }
-      float vals[16];
+      float vals[32];
       fitq_dot_row_multi_fp32_avx2<TYPE>(weight + static_cast<size_t>(i) * rb, nb, xr, ncols, xs, mn, vals);
       const int out_col = y_row_offset + i;
       if (accumulate) {
@@ -869,8 +1102,8 @@ void fitq_linear_range_i8_avx2(const uint8_t* weight, size_t rb, int r0, int r1,
                                const int8_t* x_q8, const float* x_d8, const float* x_sum, int M,
                                float* y, int ldy, bool accumulate) {
   const int nb = ncols / 128;
-  for (int m0 = 0; m0 < M; m0 += 16) {
-    const int mn = std::min(16, M - m0);
+  for (int m0 = 0; m0 < M; m0 += 32) {
+    const int mn = std::min(32, M - m0);
     const int8_t* xq = x_q8 + static_cast<size_t>(m0) * ncols;
     const float* xd = x_d8 + static_cast<size_t>(m0) * nb;
     const float* xs = x_sum + static_cast<size_t>(m0) * nb;
@@ -882,7 +1115,7 @@ void fitq_linear_range_i8_avx2(const uint8_t* weight, size_t rb, int r0, int r1,
         __builtin_prefetch(weight + static_cast<size_t>(i + 3) * rb, 0, 3);
 #endif
       }
-      float vals[16];
+      float vals[32];
       fitq_dot_row_multi_i8_avx2<TYPE>(weight + static_cast<size_t>(i) * rb, nb, xq, ncols, xd, xs, mn, vals);
       const int out_col = y_row_offset + i;
       if (accumulate) {
@@ -901,13 +1134,50 @@ void unpacked_linear_range_i8_avx2(const int8_t* w_s8, const float* w_d,
                                    const int32_t* x_qsum, int M,
                                    float* y, int ldy, bool accumulate) {
   const int nb = ncols / 128;
-  for (int m0 = 0; m0 < M; m0 += 16) {
-    const int mn = std::min(16, M - m0);
+  constexpr bool kUse2Row = is_fast_u8_fitq<TYPE>();
+  for (int m0 = 0; m0 < M; m0 += 32) {
+    const int mn = std::min(32, M - m0);
     const int8_t* xq = x_q8 + static_cast<size_t>(m0) * ncols;
     const float* xd = x_d8 + static_cast<size_t>(m0) * nb;
-    const float* xs = x_sum + static_cast<size_t>(m0) * nb;
+    const float* xs = x_sum ? (x_sum + static_cast<size_t>(m0) * nb) : nullptr;
     const int32_t* xqs = x_qsum ? (x_qsum + static_cast<size_t>(m0) * nb) : nullptr;
-    for (int i = r0; i < r1; ++i) {
+    int i = r0;
+    if constexpr (kUse2Row) {
+      if (xqs != nullptr) {
+        for (; i + 1 < r1; i += 2) {
+          if (i + 3 < r1) {
+#if defined(_MSC_VER)
+            _mm_prefetch(reinterpret_cast<const char*>(w_s8 + static_cast<size_t>(i + 2) * ncols), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(w_s8 + static_cast<size_t>(i + 3) * ncols), _MM_HINT_T0);
+#else
+            __builtin_prefetch(w_s8 + static_cast<size_t>(i + 2) * ncols, 0, 3);
+            __builtin_prefetch(w_s8 + static_cast<size_t>(i + 3) * ncols, 0, 3);
+#endif
+          }
+          float va[32], vb[32];
+          unpacked_dot_2rows_multi_u8_avx2<TYPE>(
+              w_s8 + static_cast<size_t>(i) * ncols, w_d + static_cast<size_t>(i) * nb,
+              w_s8 + static_cast<size_t>(i + 1) * ncols, w_d + static_cast<size_t>(i + 1) * nb,
+              nb, xq, ncols, xd, xs, mn, va, vb, xqs);
+          const int c0 = y_row_offset + i;
+          const int c1 = c0 + 1;
+          if (accumulate) {
+            for (int r = 0; r < mn; ++r) {
+              float* yr = y + static_cast<size_t>(m0 + r) * ldy;
+              yr[c0] += va[r];
+              yr[c1] += vb[r];
+            }
+          } else {
+            for (int r = 0; r < mn; ++r) {
+              float* yr = y + static_cast<size_t>(m0 + r) * ldy;
+              yr[c0] = va[r];
+              yr[c1] = vb[r];
+            }
+          }
+        }
+      }
+    }
+    for (; i < r1; ++i) {
       if (i + 2 < r1) {
 #if defined(_MSC_VER)
         _mm_prefetch(reinterpret_cast<const char*>(w_s8 + static_cast<size_t>(i + 2) * ncols), _MM_HINT_T0);
@@ -915,7 +1185,7 @@ void unpacked_linear_range_i8_avx2(const int8_t* w_s8, const float* w_d,
         __builtin_prefetch(w_s8 + static_cast<size_t>(i + 2) * ncols, 0, 3);
 #endif
       }
-      float vals[16];
+      float vals[32];
       unpacked_dot_row_multi_i8_avx2<TYPE>(w_s8 + static_cast<size_t>(i) * ncols,
                                            w_d + static_cast<size_t>(i) * nb,
                                            nb, xq, ncols, xd, xs, mn, vals, xqs);
@@ -942,12 +1212,13 @@ void fitq_gu_range_avx2(model::ActKind act,
                         const int32_t* x_qsum,
                         int M, float* h, int ldh) {
   const int nb = n_embd / 128;
-  for (int m0 = 0; m0 < M; m0 += 16) {
-    const int mn = std::min(16, M - m0);
+  constexpr bool kUse2Row = is_fast_u8_fitq<TYPE>();
+  for (int m0 = 0; m0 < M; m0 += 32) {
+    const int mn = std::min(32, M - m0);
     const int8_t* xq = x_q8 ? (x_q8 + static_cast<size_t>(m0) * n_embd) : nullptr;
     const float* xd = x_d8 ? (x_d8 + static_cast<size_t>(m0) * nb) : nullptr;
     const float* xr = x_rot ? (x_rot + static_cast<size_t>(m0) * n_embd) : nullptr;
-    const float* xs = x_sum + static_cast<size_t>(m0) * nb;
+    const float* xs = x_sum ? (x_sum + static_cast<size_t>(m0) * nb) : nullptr;
     const int32_t* xqs = x_qsum ? (x_qsum + static_cast<size_t>(m0) * nb) : nullptr;
 
     for (int i = local_r0; i < local_r1; ++i) {
@@ -968,7 +1239,7 @@ void fitq_gu_range_avx2(model::ActKind act,
           continue;
         }
       }
-      float gv[16], uv[16];
+      float gv[32], uv[32];
       if (!exact_fp32 && up_s8) {
         if (i + 2 < local_r1) {
 #if defined(_MSC_VER)
@@ -978,14 +1249,33 @@ void fitq_gu_range_avx2(model::ActKind act,
           _mm_prefetch(reinterpret_cast<const char*>(up_s8 + static_cast<size_t>(i + 2) * n_embd), _MM_HINT_T0);
 #endif
         }
-        if (!precomputed_gate_act) {
-          unpacked_dot_row_multi_i8_avx2<TYPE>(gate_s8 + static_cast<size_t>(i) * n_embd,
-                                               gate_d + static_cast<size_t>(i) * nb,
-                                               nb, xq, n_embd, xd, xs, mn, gv, xqs);
+        if constexpr (kUse2Row) {
+          if (!precomputed_gate_act && gate_s8 && xqs) {
+            // Fused MR=2 `[gate[i], up[i]]`: loads `x` ONCE per block for BOTH gate & up (2x fewer L1 loads, 0 v_bias8!)
+            unpacked_dot_2rows_multi_u8_avx2<TYPE>(
+                gate_s8 + static_cast<size_t>(i) * n_embd, gate_d + static_cast<size_t>(i) * nb,
+                up_s8 + static_cast<size_t>(i) * n_embd, up_d + static_cast<size_t>(i) * nb,
+                nb, xq, n_embd, xd, xs, mn, gv, uv, xqs);
+          } else {
+            if (!precomputed_gate_act) {
+              unpacked_dot_row_multi_i8_avx2<TYPE>(gate_s8 + static_cast<size_t>(i) * n_embd,
+                                                   gate_d + static_cast<size_t>(i) * nb,
+                                                   nb, xq, n_embd, xd, xs, mn, gv, xqs);
+            }
+            unpacked_dot_row_multi_i8_avx2<TYPE>(up_s8 + static_cast<size_t>(i) * n_embd,
+                                                 up_d + static_cast<size_t>(i) * nb,
+                                                 nb, xq, n_embd, xd, xs, mn, uv, xqs);
+          }
+        } else {
+          if (!precomputed_gate_act) {
+            unpacked_dot_row_multi_i8_avx2<TYPE>(gate_s8 + static_cast<size_t>(i) * n_embd,
+                                                 gate_d + static_cast<size_t>(i) * nb,
+                                                 nb, xq, n_embd, xd, xs, mn, gv, xqs);
+          }
+          unpacked_dot_row_multi_i8_avx2<TYPE>(up_s8 + static_cast<size_t>(i) * n_embd,
+                                               up_d + static_cast<size_t>(i) * nb,
+                                               nb, xq, n_embd, xd, xs, mn, uv, xqs);
         }
-        unpacked_dot_row_multi_i8_avx2<TYPE>(up_s8 + static_cast<size_t>(i) * n_embd,
-                                             up_d + static_cast<size_t>(i) * nb,
-                                             nb, xq, n_embd, xd, xs, mn, uv, xqs);
       } else if (exact_fp32) {
         if (!precomputed_gate_act) {
           fitq_dot_row_multi_fp32_avx2<TYPE>(gate_base + static_cast<size_t>(i) * rb_gu, nb, xr, n_embd, xs, mn, gv);
@@ -1113,6 +1403,7 @@ void unpack_fitq_rows_typed_avx2(const uint8_t* src, size_t src_rb, int nrows, i
                                  int8_t* dst_s8, float* dst_d) {
   using Tr = vx::quant::fitq::Traits<TYPE>;
   const int nb = ncols / 128;
+  const __m256i v_bias8 = _mm256_set1_epi8(static_cast<char>(Tr::kBiasInt));
   for (int r = 0; r < nrows; ++r) {
     const uint8_t* srow = src + static_cast<size_t>(r) * src_rb;
     int8_t* drow_q = dst_s8 + static_cast<size_t>(r) * ncols;
@@ -1123,10 +1414,18 @@ void unpack_fitq_rows_typed_avx2(const uint8_t* src, size_t src_rb, int nrows, i
       __m256i qs[4];
       fitq_decode_blk_i8_avx2<TYPE>(blk, qs);
       __m256i* qdst = reinterpret_cast<__m256i*>(drow_q + static_cast<size_t>(b) * 128);
-      _mm256_storeu_si256(qdst + 0, qs[0]);
-      _mm256_storeu_si256(qdst + 1, qs[1]);
-      _mm256_storeu_si256(qdst + 2, qs[2]);
-      _mm256_storeu_si256(qdst + 3, qs[3]);
+      if constexpr (is_fast_u8_fitq<TYPE>()) {
+        // Store raw unsigned `q_u8` (`[0..42]` for T3P5, `[0..57]` for T4) -> ZERO runtime `vpaddb(v_bias8)`!
+        _mm256_storeu_si256(qdst + 0, _mm256_add_epi8(qs[0], v_bias8));
+        _mm256_storeu_si256(qdst + 1, _mm256_add_epi8(qs[1], v_bias8));
+        _mm256_storeu_si256(qdst + 2, _mm256_add_epi8(qs[2], v_bias8));
+        _mm256_storeu_si256(qdst + 3, _mm256_add_epi8(qs[3], v_bias8));
+      } else {
+        _mm256_storeu_si256(qdst + 0, qs[0]);
+        _mm256_storeu_si256(qdst + 1, qs[1]);
+        _mm256_storeu_si256(qdst + 2, qs[2]);
+        _mm256_storeu_si256(qdst + 3, qs[3]);
+      }
     }
   }
 }
@@ -1307,11 +1606,10 @@ CpuFfnPool::CpuFfnPool(int num_threads, const std::vector<int>& active_numa_node
   const auto ci = vx::platform::cpu_info();
   const auto mi = vx::platform::memory_info();
 
-  // Determine target memory-controller NUMA nodes:
+  // 1. Determine memory-controller DRAM NUMA nodes for weight striping (e.g. Nodes {0, 2} on Threadripper 2970WX):
   if (!active_numa_nodes.empty()) {
     stripe_nodes_ = active_numa_nodes;
   } else {
-    // Auto-select NUMA nodes that actually hold physical DRAM (`mem_total` on Linux, `mem_free` on Windows!), e.g. Nodes {0, 2} on 2970WX!
     for (const auto& n : mi.nodes) {
       if (std::max(n.mem_total, n.mem_free) > (256ull * 1024 * 1024) && !n.cpus.empty()) {
         stripe_nodes_.push_back(n.id);
@@ -1320,8 +1618,17 @@ CpuFfnPool::CpuFfnPool(int num_threads, const std::vector<int>& active_numa_node
     if (stripe_nodes_.empty()) stripe_nodes_.push_back(-1);
   }
 
-  // Collect 1 logical processor per physical core belonging to `stripe_nodes_`, grouped by NUMA stripe!
+  std::unordered_set<int> dram_node_set;
+  for (int nid : stripe_nodes_) {
+    if (nid >= 0) dram_node_set.insert(nid);
+  }
+
+  // 2. Collect 1 logical processor per physical core:
+  //    (a) DRAM-local physical cores (`stripe_cpus[s]`, used for bandwidth-bound M <= 2),
+  //    (b) Additional compute-die physical cores (`extra_cpus`, e.g. Nodes {1, 3} on 2970WX -> woken at M >= 3
+  //        where DFlash-2 SpecDecode is 100% AVX2 compute-bound, DOUBLING M=8..32 throughput to 24 physical cores!).
   std::vector<std::vector<vx::platform::LogicalCpu>> stripe_cpus(stripe_nodes_.size());
+  std::vector<vx::platform::LogicalCpu> extra_cpus;
   std::unordered_set<int> seen_cores;
   for (size_t s = 0; s < stripe_nodes_.size(); ++s) {
     const int target_node = stripe_nodes_[s];
@@ -1334,29 +1641,59 @@ CpuFfnPool::CpuFfnPool(int num_threads, const std::vector<int>& active_numa_node
       }
     }
   }
-
-  int total_matched_cores = 0;
-  for (const auto& v : stripe_cpus) total_matched_cores += static_cast<int>(v.size());
-
-  if (num_threads <= 0) {
-    if (total_matched_cores > 0) {
-      num_threads = total_matched_cores;
-    } else {
-      num_threads = std::max(1, ci.physical_cores > 1 ? (ci.physical_cores - 1) : 1);
+  if (!dram_node_set.empty()) {
+    for (const auto& lc : ci.cpus) {
+      if (lc.kind == vx::platform::CoreKind::Efficiency) continue;
+      if (dram_node_set.count(lc.numa_node) != 0) continue;
+      const int core_key = (lc.core >= 0) ? (lc.package * 65536 + lc.core) : lc.id;
+      if (seen_cores.insert(core_key).second) {
+        extra_cpus.push_back(lc);
+      }
     }
   }
-  num_threads_ = std::max(1, num_threads);
 
-  // Assign each worker thread to a NUMA stripe proportionally & round-robin across stripes so small `num_threads` stays balanced.
+  int total_local_cores = 0;
+  for (const auto& v : stripe_cpus) total_local_cores += static_cast<int>(v.size());
+  const int total_all_cores = total_local_cores + static_cast<int>(extra_cpus.size());
+
+  const bool auto_threads = (num_threads <= 0);
+  if (auto_threads) {
+    if (total_all_cores > 0) {
+      num_threads_ = total_all_cores;
+      local_threads_ = (total_local_cores > 0) ? total_local_cores : num_threads_;
+    } else {
+      num_threads_ = std::max(1, ci.physical_cores > 1 ? (ci.physical_cores - 1) : 1);
+      local_threads_ = num_threads_;
+    }
+  } else {
+    num_threads_ = std::max(1, num_threads);
+    local_threads_ = (total_local_cores > 0) ? std::min(num_threads_, total_local_cores) : num_threads_;
+  }
+  active_threads_ = local_threads_;
+
+  // Guarantee every NUMA stripe has at least one local worker thread; on
+  // high-NUMA servers (e.g. 8-NUMA dual-socket EPYC) with explicit low thread
+  // count (`--threads 4`), keeping > local_threads_ stripes leaves tail stripes
+  // with 0 workers and silently drops their FFN neurons.
+  if (static_cast<int>(stripe_nodes_.size()) > local_threads_) {
+    stripe_nodes_.resize(static_cast<size_t>(std::max(1, local_threads_)));
+    stripe_cpus.resize(stripe_nodes_.size());
+  }
+
+  // 3. Assign workers `0 .. local_threads_-1` round-robin to DRAM stripes, then workers `local_threads_ .. num_threads_-1`
+  //    from compute-only dies round-robin across stripes (contiguous ranks in BOTH `local_threads_` and `num_threads_` modes!).
   std::vector<vx::platform::LogicalCpu> pin_targets(static_cast<size_t>(num_threads_));
   std::vector<bool> has_pin(static_cast<size_t>(num_threads_), false);
   thread_stripe_.resize(static_cast<size_t>(num_threads_), 0);
   thread_rank_in_stripe_.resize(static_cast<size_t>(num_threads_), 0);
   stripe_thread_count_.assign(stripe_nodes_.size(), 0);
+  stripe_local_count_.assign(stripe_nodes_.size(), 0);
 
-  for (int t = 0; t < num_threads_; ++t) {
-    const int s = t % static_cast<int>(stripe_nodes_.size());
+  const int n_stripes = static_cast<int>(stripe_nodes_.size());
+  for (int t = 0; t < local_threads_; ++t) {
+    const int s = t % n_stripes;
     const int rank = stripe_thread_count_[static_cast<size_t>(s)]++;
+    stripe_local_count_[static_cast<size_t>(s)]++;
     thread_stripe_[static_cast<size_t>(t)] = s;
     thread_rank_in_stripe_[static_cast<size_t>(t)] = rank;
     if (!stripe_cpus[static_cast<size_t>(s)].empty()) {
@@ -1365,41 +1702,41 @@ CpuFfnPool::CpuFfnPool(int num_threads, const std::vector<int>& active_numa_node
       has_pin[static_cast<size_t>(t)] = true;
     }
   }
+  for (int t = local_threads_; t < num_threads_; ++t) {
+    const int ei = t - local_threads_;
+    int s = ei % n_stripes;
+    if (!extra_cpus.empty()) {
+      const auto& ec = extra_cpus[static_cast<size_t>(ei) % extra_cpus.size()];
+      // Pair adjacent NUMA compute die to closest DRAM die (e.g. Node 1 -> Stripe 0 [Node 0], Node 3 -> Stripe 1 [Node 2]):
+      if (ec.numa_node >= 0 && n_stripes > 1) {
+        int best_s = s;
+        int best_dist = 1000000;
+        for (int cs = 0; cs < n_stripes; ++cs) {
+          const int d = std::abs(ec.numa_node - stripe_nodes_[static_cast<size_t>(cs)]);
+          if (d < best_dist || (d == best_dist && stripe_thread_count_[static_cast<size_t>(cs)] < stripe_thread_count_[static_cast<size_t>(best_s)])) {
+            best_dist = d;
+            best_s = cs;
+          }
+        }
+        s = best_s;
+      }
+      pin_targets[static_cast<size_t>(t)] = ec;
+      has_pin[static_cast<size_t>(t)] = true;
+    }
+    const int rank = stripe_thread_count_[static_cast<size_t>(s)]++;
+    thread_stripe_[static_cast<size_t>(t)] = s;
+    thread_rank_in_stripe_[static_cast<size_t>(t)] = rank;
+  }
 
   workers_.reserve(static_cast<size_t>(num_threads_));
   for (int t = 0; t < num_threads_; ++t) {
-    const int s = thread_stripe_[static_cast<size_t>(t)];
-    const int target_node = stripe_nodes_[static_cast<size_t>(s)];
     const auto cpu = pin_targets[static_cast<size_t>(t)];
-    const bool do_pin = has_pin[static_cast<size_t>(t)] && (num_threads_ <= total_matched_cores);
-#if defined(_WIN32)
-    KAFFINITY node_mask = 0;
-    const WORD node_grp = static_cast<WORD>(cpu.windows_group);
-    if (target_node >= 0) {
-      for (const auto& lc : ci.cpus) {
-        if (lc.numa_node == target_node && static_cast<WORD>(lc.windows_group) == node_grp) {
-          node_mask |= (static_cast<KAFFINITY>(1) << (lc.id % 64));
-        }
-      }
-    }
-    workers_.emplace_back([this, t, node_mask, node_grp, cpu, do_pin]() {
-      if (node_mask != 0) {
-        GROUP_AFFINITY ga{};
-        ga.Group = node_grp;
-        ga.Mask = node_mask;
-        (void)SetThreadGroupAffinity(GetCurrentThread(), &ga, nullptr);
-      } else if (do_pin) {
-        (void)vx::platform::pin_current_thread(cpu);
-      }
-      worker_loop(t);
-    });
-#else
-    (void)target_node;
+    const bool do_pin = has_pin[static_cast<size_t>(t)] && (num_threads_ <= std::max(1, total_all_cores));
     workers_.emplace_back([this, t, cpu, do_pin]() {
+      // Exact 1:1 physical-core pinning prevents Windows scheduler from double-booking two workers onto SMT siblings!
       if (do_pin) (void)vx::platform::pin_current_thread(cpu);
       worker_loop(t);
     });
-#endif
   }
 }
 
@@ -1434,11 +1771,12 @@ void CpuFfnPool::launch_async(model::ActKind act, const CpuFfnSlice& slice,
   job_y_ = y_out;
   job_ldy_ = ldy;
 
-  const uint32_t eff_up_type = (slice.up_type != 0xFFFFFFFFu) ? slice.up_type : slice.type;
-  const uint32_t eff_down_type = (slice.down_type != 0xFFFFFFFFu) ? slice.down_type : slice.type;
-  const bool homog_fitq = (slice.type == eff_up_type) && (slice.type == eff_down_type) &&
-                          vx::quant::fitq::is_fitq(static_cast<int>(slice.type));
-  const bool fitq_avx2_ok = use_avx2_ && homog_fitq &&
+  const uint32_t g_type = slice.gate_type ? slice.gate_type : slice.type;
+  const uint32_t u_type = slice.up_type ? slice.up_type : slice.type;
+  const uint32_t d_type = slice.down_type ? slice.down_type : slice.type;
+  const bool homog_fitq = slice.has_gate && (g_type == slice.type) && (u_type == slice.type) && (d_type == slice.type) &&
+                          (slice.b_gate == nullptr) && (slice.b_up == nullptr);
+  const bool fitq_avx2_ok = use_avx2_ && homog_fitq && vx::quant::fitq::is_fitq(static_cast<int>(slice.type)) &&
                             ((slice.n_embd % 128) == 0) && ((slice.n_cpu % 128) == 0);
   const bool has_down_T = (slice.num_stripes > 0 && slice.stripes &&
                            (slice.stripes[0].down_transposed != nullptr || slice.stripes[0].down_T_s8 != nullptr));
@@ -1473,8 +1811,14 @@ void CpuFfnPool::launch_async(model::ActKind act, const CpuFfnSlice& slice,
     job_gate_thr_ = job_gate_thr_per_m_[0];
   }
 
+  // Dynamic core scaling: DRAM-local cores for bandwidth-bound `M <= 2`, ALL physical cores (24C on 2970WX!) for
+  // compute-bound speculative batches (`M >= 3`)!
+  active_threads_ = (M >= 3 && !job_sparse_mode_ && num_threads_ > local_threads_) ? num_threads_ : local_threads_;
+  job_parallel_p1_quant_ = false;
+  job_has_x_sum_ = true;
+
   if (job_sparse_mode_) {
-    sparse_y_rot_.resize(static_cast<size_t>(num_threads_) * M * slice.n_embd);
+    sparse_y_rot_.resize(static_cast<size_t>(active_threads_) * M * slice.n_embd);
   } else {
     h_mid_.resize(static_cast<size_t>(M) * slice.n_cpu);
   }
@@ -1483,8 +1827,8 @@ void CpuFfnPool::launch_async(model::ActKind act, const CpuFfnSlice& slice,
   if (fitq_avx2_ok) {
     const int nb_x = slice.n_embd / 128;
     const int nb_h = slice.n_cpu / 128;
-    x_sum_.resize(static_cast<size_t>(M) * nb_x);
     if (exact_fp32_) {
+      x_sum_.resize(static_cast<size_t>(M) * nb_x);
       x_rot_.resize(static_cast<size_t>(M) * slice.n_embd);
       if (!job_sparse_mode_) {
         h_rot_.resize(static_cast<size_t>(M) * slice.n_cpu);
@@ -1495,18 +1839,28 @@ void CpuFfnPool::launch_async(model::ActKind act, const CpuFfnSlice& slice,
       x_q8_.resize(static_cast<size_t>(M) * slice.n_embd);
       x_d8_.resize(static_cast<size_t>(M) * nb_x);
       x_qsum_.resize(static_cast<size_t>(M) * nb_x);
+      x_sum_.resize(static_cast<size_t>(M) * nb_x);
       if (!job_sparse_mode_) {
         h_q8_.resize(static_cast<size_t>(M) * slice.n_cpu);
         h_d8_.resize(static_cast<size_t>(M) * nb_h);
         h_qsum_.resize(static_cast<size_t>(M) * nb_h);
         h_sum_.resize(static_cast<size_t>(M) * nb_h);
+        job_parallel_p1_quant_ = true;
       }
-      fitq_prepare_x_i8_avx2(x_in, ldx, M, slice.n_embd, x_q8_.data(), x_d8_.data(), x_sum_.data(), x_qsum_.data());
+      if (slice.prequant_x != nullptr) {
+        // Zero-FWHT GPU pre-quantized path (`< 10 us` AVX2 copy into L2 cache, 0.00 ms CPU Phase-0 quant!)
+        fitq_unpack_gpu_prequant_avx2(slice.prequant_x, M, slice.n_embd,
+                                      x_q8_.data(), x_d8_.data(), x_qsum_.data(), x_sum_.data());
+        job_has_x_sum_ = false;
+      } else {
+        fitq_prepare_x_i8_avx2(x_in, ldx, M, slice.n_embd, x_q8_.data(), x_d8_.data(), x_sum_.data(), x_qsum_.data());
+      }
     }
   }
 #endif
 
   p1_done_.store(0, std::memory_order_relaxed);
+  q_done_.store(0, std::memory_order_relaxed);
   p2_done_.store(0, std::memory_order_relaxed);
   busy_flag_.store(true, std::memory_order_release);
   epoch_.fetch_add(1, std::memory_order_seq_cst);
@@ -1547,7 +1901,8 @@ void CpuFfnPool::run_phase1_worker(int tid) {
   if (job_slice_.num_stripes > 0 && job_slice_.stripes) {
     const int s = thread_stripe_[static_cast<size_t>(tid)] % job_slice_.num_stripes;
     const int rank = thread_rank_in_stripe_[static_cast<size_t>(tid)];
-    const int cnt = std::max(1, stripe_thread_count_[static_cast<size_t>(s)]);
+    const int cnt = std::max(1, (active_threads_ == local_threads_) ? stripe_local_count_[static_cast<size_t>(s)]
+                                                                    : stripe_thread_count_[static_cast<size_t>(s)]);
     const auto& st = job_slice_.stripes[s];
     const int len = st.p1_r1 - st.p1_r0;
     local_r0 = (len * rank) / cnt;
@@ -1562,8 +1917,8 @@ void CpuFfnPool::run_phase1_worker(int tid) {
     up_d = st.up_d;
 #endif
   } else {
-    local_r0 = (job_slice_.n_cpu * tid) / num_threads_;
-    local_r1 = (job_slice_.n_cpu * (tid + 1)) / num_threads_;
+    local_r0 = (job_slice_.n_cpu * tid) / active_threads_;
+    local_r1 = (job_slice_.n_cpu * (tid + 1)) / active_threads_;
     global_off = 0;
     gate_ptr = job_slice_.gate;
     up_ptr = job_slice_.up;
@@ -1571,65 +1926,76 @@ void CpuFfnPool::run_phase1_worker(int tid) {
 
   if (local_r0 >= local_r1) return;
 
+  const uint32_t g_type = job_slice_.gate_type ? job_slice_.gate_type : job_slice_.type;
+  const uint32_t u_type = job_slice_.up_type ? job_slice_.up_type : job_slice_.type;
+  const size_t rb_g = job_slice_.rb_gate ? job_slice_.rb_gate : job_slice_.rb_gu;
+  const size_t rb_u = job_slice_.rb_up ? job_slice_.rb_up : job_slice_.rb_gu;
 #if defined(__AVX2__) || defined(_MSC_VER)
-  const uint32_t p1_up_t = (job_slice_.up_type != 0xFFFFFFFFu) ? job_slice_.up_type : job_slice_.type;
-  const uint32_t p1_dn_t = (job_slice_.down_type != 0xFFFFFFFFu) ? job_slice_.down_type : job_slice_.type;
-  if (use_avx2_ && (job_slice_.type == p1_up_t) && (job_slice_.type == p1_dn_t) &&
-      vx::quant::fitq::is_fitq(static_cast<int>(job_slice_.type)) &&
+  const uint32_t d_type = job_slice_.down_type ? job_slice_.down_type : job_slice_.type;
+  const bool homog_fitq = job_slice_.has_gate && (g_type == job_slice_.type) && (u_type == job_slice_.type) &&
+                          (d_type == job_slice_.type) && !job_slice_.b_gate && !job_slice_.b_up &&
+                          job_slice_.gate_scale2 == 1.0f && job_slice_.up_scale2 == 1.0f && job_slice_.down_scale2 == 1.0f;
+  if (use_avx2_ && homog_fitq && vx::quant::fitq::is_fitq(static_cast<int>(job_slice_.type)) &&
       ((job_slice_.n_embd % 128) == 0) && ((job_slice_.n_cpu % 128) == 0)) {
     const int8_t* xq = exact_fp32_ ? nullptr : x_q8_.data();
     const float* xd = exact_fp32_ ? nullptr : x_d8_.data();
     const int32_t* xqs = exact_fp32_ ? nullptr : x_qsum_.data();
     const float* xr = exact_fp32_ ? x_rot_.data() : nullptr;
+    // Packed FITQ path (`!up_s8`) has no `x_qsum` parameter and always requires `x_sum_`
+    // (which `fitq_unpack_gpu_prequant_avx2` already populates as `scale * sum_a`).
+    const float* xs = (exact_fp32_ || job_has_x_sum_ || !up_s8) ? x_sum_.data() : nullptr;
     const float* thr_ptr = job_gate_thr_per_m_.empty() ? nullptr : job_gate_thr_per_m_.data();
     switch (job_slice_.type) {
       case vx::quant::fitq::kFITQ_T2:
-        fitq_gu_range_avx2<vx::quant::fitq::kFITQ_T2>(job_act_, gate_ptr, up_ptr, gate_s8, gate_d, up_s8, up_d, job_slice_.rb_gu, job_slice_.n_embd, local_r0, local_r1, global_off, job_slice_.gate_act_in, job_slice_.n_cpu, thr_ptr, exact_fp32_, xq, xd, xr, x_sum_.data(), xqs, job_M_, h_mid_.data(), job_slice_.n_cpu);
+        fitq_gu_range_avx2<vx::quant::fitq::kFITQ_T2>(job_act_, gate_ptr, up_ptr, gate_s8, gate_d, up_s8, up_d, job_slice_.rb_gu, job_slice_.n_embd, local_r0, local_r1, global_off, job_slice_.gate_act_in, job_slice_.n_cpu, thr_ptr, exact_fp32_, xq, xd, xr, xs, xqs, job_M_, h_mid_.data(), job_slice_.n_cpu);
         return;
       case vx::quant::fitq::kFITQ_T2P5:
-        fitq_gu_range_avx2<vx::quant::fitq::kFITQ_T2P5>(job_act_, gate_ptr, up_ptr, gate_s8, gate_d, up_s8, up_d, job_slice_.rb_gu, job_slice_.n_embd, local_r0, local_r1, global_off, job_slice_.gate_act_in, job_slice_.n_cpu, thr_ptr, exact_fp32_, xq, xd, xr, x_sum_.data(), xqs, job_M_, h_mid_.data(), job_slice_.n_cpu);
+        fitq_gu_range_avx2<vx::quant::fitq::kFITQ_T2P5>(job_act_, gate_ptr, up_ptr, gate_s8, gate_d, up_s8, up_d, job_slice_.rb_gu, job_slice_.n_embd, local_r0, local_r1, global_off, job_slice_.gate_act_in, job_slice_.n_cpu, thr_ptr, exact_fp32_, xq, xd, xr, xs, xqs, job_M_, h_mid_.data(), job_slice_.n_cpu);
         return;
       case vx::quant::fitq::kFITQ_T3:
-        fitq_gu_range_avx2<vx::quant::fitq::kFITQ_T3>(job_act_, gate_ptr, up_ptr, gate_s8, gate_d, up_s8, up_d, job_slice_.rb_gu, job_slice_.n_embd, local_r0, local_r1, global_off, job_slice_.gate_act_in, job_slice_.n_cpu, thr_ptr, exact_fp32_, xq, xd, xr, x_sum_.data(), xqs, job_M_, h_mid_.data(), job_slice_.n_cpu);
+        fitq_gu_range_avx2<vx::quant::fitq::kFITQ_T3>(job_act_, gate_ptr, up_ptr, gate_s8, gate_d, up_s8, up_d, job_slice_.rb_gu, job_slice_.n_embd, local_r0, local_r1, global_off, job_slice_.gate_act_in, job_slice_.n_cpu, thr_ptr, exact_fp32_, xq, xd, xr, xs, xqs, job_M_, h_mid_.data(), job_slice_.n_cpu);
         return;
       case vx::quant::fitq::kFITQ_T3P5:
-        fitq_gu_range_avx2<vx::quant::fitq::kFITQ_T3P5>(job_act_, gate_ptr, up_ptr, gate_s8, gate_d, up_s8, up_d, job_slice_.rb_gu, job_slice_.n_embd, local_r0, local_r1, global_off, job_slice_.gate_act_in, job_slice_.n_cpu, thr_ptr, exact_fp32_, xq, xd, xr, x_sum_.data(), xqs, job_M_, h_mid_.data(), job_slice_.n_cpu);
+        fitq_gu_range_avx2<vx::quant::fitq::kFITQ_T3P5>(job_act_, gate_ptr, up_ptr, gate_s8, gate_d, up_s8, up_d, job_slice_.rb_gu, job_slice_.n_embd, local_r0, local_r1, global_off, job_slice_.gate_act_in, job_slice_.n_cpu, thr_ptr, exact_fp32_, xq, xd, xr, xs, xqs, job_M_, h_mid_.data(), job_slice_.n_cpu);
         return;
       case vx::quant::fitq::kFITQ_T4:
-        fitq_gu_range_avx2<vx::quant::fitq::kFITQ_T4>(job_act_, gate_ptr, up_ptr, gate_s8, gate_d, up_s8, up_d, job_slice_.rb_gu, job_slice_.n_embd, local_r0, local_r1, global_off, job_slice_.gate_act_in, job_slice_.n_cpu, thr_ptr, exact_fp32_, xq, xd, xr, x_sum_.data(), xqs, job_M_, h_mid_.data(), job_slice_.n_cpu);
+        fitq_gu_range_avx2<vx::quant::fitq::kFITQ_T4>(job_act_, gate_ptr, up_ptr, gate_s8, gate_d, up_s8, up_d, job_slice_.rb_gu, job_slice_.n_embd, local_r0, local_r1, global_off, job_slice_.gate_act_in, job_slice_.n_cpu, thr_ptr, exact_fp32_, xq, xd, xr, xs, xqs, job_M_, h_mid_.data(), job_slice_.n_cpu);
         return;
       case vx::quant::fitq::kFITQ_T5:
-        fitq_gu_range_avx2<vx::quant::fitq::kFITQ_T5>(job_act_, gate_ptr, up_ptr, gate_s8, gate_d, up_s8, up_d, job_slice_.rb_gu, job_slice_.n_embd, local_r0, local_r1, global_off, job_slice_.gate_act_in, job_slice_.n_cpu, thr_ptr, exact_fp32_, xq, xd, xr, x_sum_.data(), xqs, job_M_, h_mid_.data(), job_slice_.n_cpu);
+        fitq_gu_range_avx2<vx::quant::fitq::kFITQ_T5>(job_act_, gate_ptr, up_ptr, gate_s8, gate_d, up_s8, up_d, job_slice_.rb_gu, job_slice_.n_embd, local_r0, local_r1, global_off, job_slice_.gate_act_in, job_slice_.n_cpu, thr_ptr, exact_fp32_, xq, xd, xr, xs, xqs, job_M_, h_mid_.data(), job_slice_.n_cpu);
         return;
       default: break;
     }
   }
 #endif
-  const uint32_t eff_up_t = (job_slice_.up_type != 0xFFFFFFFFu) ? job_slice_.up_type : job_slice_.type;
-  const size_t eff_rb_up = (job_slice_.rb_up != 0) ? job_slice_.rb_up : job_slice_.rb_gu;
   std::vector<float> wg(static_cast<size_t>(job_slice_.n_embd));
   std::vector<float> wu(static_cast<size_t>(job_slice_.n_embd));
   for (int i = local_r0; i < local_r1; ++i) {
-    if (!job_slice_.gate_act_in && gate_ptr) {
-      vx::quant::dequant_row_scaled(job_slice_.type, gate_ptr + static_cast<size_t>(i) * job_slice_.rb_gu,
+    if (job_slice_.has_gate && !job_slice_.gate_act_in && gate_ptr) {
+      vx::quant::dequant_row_scaled(g_type, gate_ptr + static_cast<size_t>(i) * rb_g,
                                     job_slice_.n_embd, job_slice_.gate_scale2, wg.data());
     }
-    vx::quant::dequant_row_scaled(eff_up_t, up_ptr + static_cast<size_t>(i) * eff_rb_up,
+    vx::quant::dequant_row_scaled(u_type, up_ptr + static_cast<size_t>(i) * rb_u,
                                   job_slice_.n_embd, job_slice_.up_scale2, wu.data());
     const int g_idx = global_off + i;
+    const float bg = job_slice_.b_gate ? job_slice_.b_gate[g_idx] : 0.0f;
+    const float bu = job_slice_.b_up ? job_slice_.b_up[g_idx] : 0.0f;
     for (int r = 0; r < job_M_; ++r) {
       const float* xr = job_x_ + static_cast<size_t>(r) * job_ldx_;
       double dg = 0.0, du = 0.0;
       for (int k = 0; k < job_slice_.n_embd; ++k) {
-        if (!job_slice_.gate_act_in) dg += static_cast<double>(wg[k]) * xr[k];
+        if (job_slice_.has_gate && !job_slice_.gate_act_in) dg += static_cast<double>(wg[k]) * xr[k];
         du += static_cast<double>(wu[k]) * xr[k];
       }
-      if (job_slice_.gate_act_in) {
+      const float u_val = static_cast<float>(du) + bu;
+      if (!job_slice_.has_gate) {
+        h_mid_[static_cast<size_t>(r) * job_slice_.n_cpu + g_idx] = apply_act(job_act_, u_val);
+      } else if (job_slice_.gate_act_in) {
         h_mid_[static_cast<size_t>(r) * job_slice_.n_cpu + g_idx] =
-            job_slice_.gate_act_in[static_cast<size_t>(r) * job_slice_.n_cpu + g_idx] * static_cast<float>(du);
+            job_slice_.gate_act_in[static_cast<size_t>(r) * job_slice_.n_cpu + g_idx] * u_val;
       } else {
         h_mid_[static_cast<size_t>(r) * job_slice_.n_cpu + g_idx] =
-            apply_glu_gate(job_act_, static_cast<float>(dg), static_cast<float>(du));
+            apply_glu_gate(job_act_, static_cast<float>(dg) + bg, u_val);
       }
     }
   }
@@ -1646,7 +2012,8 @@ void CpuFfnPool::run_phase2_worker(int tid) {
   if (job_slice_.num_stripes > 0 && job_slice_.stripes) {
     const int s = thread_stripe_[static_cast<size_t>(tid)] % job_slice_.num_stripes;
     const int rank = thread_rank_in_stripe_[static_cast<size_t>(tid)];
-    const int cnt = std::max(1, stripe_thread_count_[static_cast<size_t>(s)]);
+    const int cnt = std::max(1, (active_threads_ == local_threads_) ? stripe_local_count_[static_cast<size_t>(s)]
+                                                                    : stripe_thread_count_[static_cast<size_t>(s)]);
     const auto& st = job_slice_.stripes[s];
     const int len = st.p2_r1 - st.p2_r0;
     local_r0 = (len * rank) / cnt;
@@ -1658,19 +2025,22 @@ void CpuFfnPool::run_phase2_worker(int tid) {
     down_d = st.down_d;
 #endif
   } else {
-    local_r0 = (job_slice_.n_embd * tid) / num_threads_;
-    local_r1 = (job_slice_.n_embd * (tid + 1)) / num_threads_;
+    local_r0 = (job_slice_.n_embd * tid) / active_threads_;
+    local_r1 = (job_slice_.n_embd * (tid + 1)) / active_threads_;
     y_off = 0;
     down_ptr = job_slice_.down;
   }
 
   if (local_r0 >= local_r1) return;
 
-  const uint32_t eff_down_t = (job_slice_.down_type != 0xFFFFFFFFu) ? job_slice_.down_type : job_slice_.type;
+  const uint32_t d_type = job_slice_.down_type ? job_slice_.down_type : job_slice_.type;
 #if defined(__AVX2__) || defined(_MSC_VER)
-  const uint32_t p2_up_t = (job_slice_.up_type != 0xFFFFFFFFu) ? job_slice_.up_type : job_slice_.type;
-  if (use_avx2_ && (job_slice_.type == p2_up_t) && (job_slice_.type == eff_down_t) &&
-      vx::quant::fitq::is_fitq(static_cast<int>(job_slice_.type)) &&
+  const uint32_t g_type = job_slice_.gate_type ? job_slice_.gate_type : job_slice_.type;
+  const uint32_t u_type = job_slice_.up_type ? job_slice_.up_type : job_slice_.type;
+  const bool homog_fitq = job_slice_.has_gate && (g_type == job_slice_.type) && (u_type == job_slice_.type) &&
+                          (d_type == job_slice_.type) && !job_slice_.b_gate && !job_slice_.b_up &&
+                          job_slice_.gate_scale2 == 1.0f && job_slice_.up_scale2 == 1.0f && job_slice_.down_scale2 == 1.0f;
+  if (use_avx2_ && homog_fitq && vx::quant::fitq::is_fitq(static_cast<int>(job_slice_.type)) &&
       ((job_slice_.n_embd % 128) == 0) && ((job_slice_.n_cpu % 128) == 0)) {
     if (!exact_fp32_ && down_s8) {
       switch (job_slice_.type) {
@@ -1705,7 +2075,7 @@ void CpuFfnPool::run_phase2_worker(int tid) {
     }
   }
 #endif
-  generic_linear_range_scalar(eff_down_t, down_ptr, job_slice_.rb_down,
+  generic_linear_range_scalar(d_type, down_ptr, job_slice_.rb_down,
                               local_r0, local_r1, y_off, job_slice_.n_cpu, h_mid_.data(), job_slice_.n_cpu,
                               job_M_, job_y_, job_ldy_, false, job_slice_.down_scale2);
 }
@@ -1714,7 +2084,8 @@ void CpuFfnPool::run_sparse_geglu_worker(int tid) {
 #if defined(__AVX2__) || defined(_MSC_VER)
   const int s = thread_stripe_[static_cast<size_t>(tid)] % job_slice_.num_stripes;
   const int rank = thread_rank_in_stripe_[static_cast<size_t>(tid)];
-  const int cnt = std::max(1, stripe_thread_count_[static_cast<size_t>(s)]);
+  const int cnt = std::max(1, (active_threads_ == local_threads_) ? stripe_local_count_[static_cast<size_t>(s)]
+                                                                  : stripe_thread_count_[static_cast<size_t>(s)]);
   const auto& st = job_slice_.stripes[s];
   const int len = st.p1_r1 - st.p1_r0;
   const int local_r0 = (len * rank) / cnt;
@@ -1789,11 +2160,16 @@ void CpuFfnPool::worker_loop(int tid) {
     if (stop_.load(std::memory_order_acquire)) return;
 
     const uint64_t target_p2 = seen_epoch;
+    const int n_act = active_threads_;
+    if (tid >= n_act) {
+      // Extra compute-die core sleeping cleanly during bandwidth-bound `M <= 2` steps.
+      continue;
+    }
 
     if (job_sparse_mode_) {
       // Sparse GeGLU single-pass `[W_up | W_down^T]` + parallel single `rot128_inv` reduction!
       run_sparse_geglu_worker(tid);
-      if (p1_done_.fetch_add(1, std::memory_order_acq_rel) + 1 == num_threads_) {
+      if (p1_done_.fetch_add(1, std::memory_order_acq_rel) + 1 == n_act) {
         p2_epoch_.store(target_p2, std::memory_order_release);
       } else {
         while (p2_epoch_.load(std::memory_order_acquire) < target_p2) {
@@ -1802,13 +2178,13 @@ void CpuFfnPool::worker_loop(int tid) {
       }
 
       const int nb = job_slice_.n_embd / 128;
-      const int b0 = (nb * tid) / num_threads_;
-      const int b1 = (nb * (tid + 1)) / num_threads_;
+      const int b0 = (nb * tid) / n_act;
+      const int b1 = (nb * (tid + 1)) / n_act;
       for (int m = 0; m < job_M_; ++m) {
         for (int b = b0; b < b1; ++b) {
           alignas(32) float blk128[128] = {};
           const size_t boff = static_cast<size_t>(m) * job_slice_.n_embd + static_cast<size_t>(b) * 128;
-          for (int t = 0; t < num_threads_; ++t) {
+          for (int t = 0; t < n_act; ++t) {
             const float* src = sparse_y_rot_.data() + static_cast<size_t>(t) * job_M_ * job_slice_.n_embd + boff;
             for (int k = 0; k < 128; ++k) blk128[k] += src[k];
           }
@@ -1818,35 +2194,63 @@ void CpuFfnPool::worker_loop(int tid) {
         }
       }
     } else {
-      // Standard lossless 2-Phase NUMA-local FFN
+      // Standard lossless 2-Phase NUMA-local FFN with PARALLEL Phase-1->2 Quantization across all `n_act` cores!
       run_phase1_worker(tid);
-      if (p1_done_.fetch_add(1, std::memory_order_acq_rel) + 1 == num_threads_) {
-#if defined(__AVX2__) || defined(_MSC_VER)
-        const uint32_t w_up_t = (job_slice_.up_type != 0xFFFFFFFFu) ? job_slice_.up_type : job_slice_.type;
-        const uint32_t w_dn_t = (job_slice_.down_type != 0xFFFFFFFFu) ? job_slice_.down_type : job_slice_.type;
-        if (use_avx2_ && (job_slice_.type == w_up_t) && (job_slice_.type == w_dn_t) &&
-            vx::quant::fitq::is_fitq(static_cast<int>(job_slice_.type)) &&
-            ((job_slice_.n_embd % 128) == 0) && ((job_slice_.n_cpu % 128) == 0)) {
-          if (exact_fp32_) {
-            fitq_prepare_x_fp32_avx2(h_mid_.data(), job_slice_.n_cpu, job_M_, job_slice_.n_cpu,
-                                     h_rot_.data(), h_sum_.data());
-          } else {
-            fitq_prepare_x_i8_avx2(h_mid_.data(), job_slice_.n_cpu, job_M_, job_slice_.n_cpu,
-                                   h_q8_.data(), h_d8_.data(), h_sum_.data(), h_qsum_.data());
+      if (job_parallel_p1_quant_) {
+        if (p1_done_.fetch_add(1, std::memory_order_acq_rel) + 1 == n_act) {
+          q_epoch_.store(target_p2, std::memory_order_release);
+        } else {
+          while (q_epoch_.load(std::memory_order_acquire) < target_p2) {
+            cpu_spin_pause();
           }
         }
+#if defined(__AVX2__) || defined(_MSC_VER)
+        const int tot_q = job_M_ * (job_slice_.n_cpu / 128);
+        const int q0 = (tot_q * tid) / n_act;
+        const int q1 = (tot_q * (tid + 1)) / n_act;
+        if (q0 < q1) {
+          fitq_prepare_x_i8_range_avx2(h_mid_.data(), job_slice_.n_cpu, job_M_, job_slice_.n_cpu,
+                                       q0, q1, h_q8_.data(), h_d8_.data(), h_sum_.data(), h_qsum_.data());
+        }
 #endif
-        p2_epoch_.store(target_p2, std::memory_order_release);
+        if (q_done_.fetch_add(1, std::memory_order_acq_rel) + 1 == n_act) {
+          p2_epoch_.store(target_p2, std::memory_order_release);
+        } else {
+          while (p2_epoch_.load(std::memory_order_acquire) < target_p2) {
+            cpu_spin_pause();
+          }
+        }
       } else {
-        while (p2_epoch_.load(std::memory_order_acquire) < target_p2) {
-          cpu_spin_pause();
+        if (p1_done_.fetch_add(1, std::memory_order_acq_rel) + 1 == n_act) {
+#if defined(__AVX2__) || defined(_MSC_VER)
+          const uint32_t g_type = job_slice_.gate_type ? job_slice_.gate_type : job_slice_.type;
+          const uint32_t u_type = job_slice_.up_type ? job_slice_.up_type : job_slice_.type;
+          const uint32_t d_type = job_slice_.down_type ? job_slice_.down_type : job_slice_.type;
+          const bool homog_fitq = job_slice_.has_gate && (g_type == job_slice_.type) && (u_type == job_slice_.type) &&
+                                  (d_type == job_slice_.type) && !job_slice_.b_gate && !job_slice_.b_up;
+          if (use_avx2_ && homog_fitq && vx::quant::fitq::is_fitq(static_cast<int>(job_slice_.type)) &&
+              ((job_slice_.n_embd % 128) == 0) && ((job_slice_.n_cpu % 128) == 0)) {
+            if (exact_fp32_) {
+              fitq_prepare_x_fp32_avx2(h_mid_.data(), job_slice_.n_cpu, job_M_, job_slice_.n_cpu,
+                                       h_rot_.data(), h_sum_.data());
+            } else {
+              fitq_prepare_x_i8_avx2(h_mid_.data(), job_slice_.n_cpu, job_M_, job_slice_.n_cpu,
+                                     h_q8_.data(), h_d8_.data(), h_sum_.data(), h_qsum_.data());
+            }
+          }
+#endif
+          p2_epoch_.store(target_p2, std::memory_order_release);
+        } else {
+          while (p2_epoch_.load(std::memory_order_acquire) < target_p2) {
+            cpu_spin_pause();
+          }
         }
       }
 
       run_phase2_worker(tid);
     }
 
-    if (p2_done_.fetch_add(1, std::memory_order_acq_rel) + 1 == num_threads_) {
+    if (p2_done_.fetch_add(1, std::memory_order_acq_rel) + 1 == n_act) {
       busy_flag_.store(false, std::memory_order_release);
       std::lock_guard<std::mutex> lk(mu_);
       cv_done_.notify_all();

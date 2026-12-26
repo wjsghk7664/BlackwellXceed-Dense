@@ -5,9 +5,7 @@
 #include <string>
 #include <vector>
 
-#include "core/kv_mode.h"
 #include "model/dense_model.h"
-#include "model/lora.h"
 
 namespace axd::ref {
 
@@ -26,29 +24,35 @@ struct RawTensor {
 
 struct RawLayerWeights {
   std::vector<float> attn_norm;
+  std::vector<float> attn_norm_bias;
   RawTensor wq, wk, wv, wgate, wo;
-  std::vector<float> bq, bk, bv;
+  std::vector<float> bq, bk, bv, bo;
   std::vector<float> q_norm, k_norm;
   std::vector<float> post_attn_norm;
   std::vector<float> ffn_norm;
+  std::vector<float> ffn_norm_bias;
   RawTensor ffn_gate, ffn_up, ffn_down;
+  std::vector<float> b_ffn_gate, b_ffn_up, b_ffn_down;
   std::vector<float> post_ffn_norm;
-  RawTensor ple_inp_gate;               // Gemma 4 PLE `[ple_dim, n_embd]`
-  RawTensor ple_proj;                   // Gemma 4 PLE `[n_embd, ple_dim]`
-  std::vector<float> ple_post_norm;     // Gemma 4 PLE `[n_embd]`
   float layer_scalar = 1.0f;
   bool has_layer_scalar = false;
+  // Gemma 4 E2B / E4B Per-Layer Embeddings (PLE) layer weights:
+  RawTensor ple_gate;              // [ple_dim, n_embd]
+  RawTensor ple_proj;              // [n_embd, ple_dim]
+  std::vector<float> ple_post_norm; // [n_embd]
 };
 
 struct RawDenseWeights {
   model::DenseModelSpec spec;
   RawTensor token_embd;
   std::vector<float> output_norm;
+  std::vector<float> output_norm_bias;
   RawTensor output_head;
-  RawTensor ple_table;                  // Gemma 4 PLE `per_layer_token_embd.weight` (`[ple_vocab, n_layer * ple_dim]`)
-  RawTensor ple_model_proj;             // Gemma 4 PLE `per_layer_model_proj.weight` (`[n_layer * ple_dim, n_embd]`)
-  std::vector<float> ple_proj_norm;     // Gemma 4 PLE `per_layer_proj_norm.weight` (`[ple_dim]`)
-  std::vector<float> rope_freqs;  // Optional per-frequency-pair divisors from standard GGUF `rope_freqs.weight`
+  // Gemma 4 E2B / E4B Per-Layer Embeddings (PLE) global weights:
+  RawTensor ple_table;             // [n_vocab, n_layer * ple_dim]
+  RawTensor ple_model_proj;        // [n_layer * ple_dim, n_embd]
+  std::vector<float> ple_proj_norm; // [ple_dim]
+  std::vector<float> rope_freqs;    // Optional per-frequency-pair divisors from standard GGUF `rope_freqs.weight`
   std::vector<RawLayerWeights> layers;
 };
 
@@ -57,53 +61,26 @@ RawDenseWeights load_raw_weights_from_gguf(const vx::gguf::ModelFiles& mf, const
 RawDenseWeights make_synthetic_gemma4_fitq(int n_layer, int n_embd, int n_ff, int n_vocab,
                                            uint32_t fitq_type, int swa_window = 8, bool use_gpu_encoder = true);
 
-// Synthetic Gemma 4 Edge (E2B / E4B) model exercising Per-Layer Embeddings (`PLE`, `ple_dim > 0`)
-// AND upper KV-shared decoder layers (`kv_shared_from_layer >= 0`) for exact CPU vs GPU parity tests.
-RawDenseWeights make_synthetic_gemma4_ple_fitq(int n_layer, int n_embd, int n_ff, int n_vocab,
-                                               int ple_dim, uint32_t fitq_type,
-                                               int swa_window = 8, int num_kv_shared_layers = 2,
-                                               bool use_gpu_encoder = true);
-
 RawDenseWeights make_synthetic_muse_glimmer_fitq(int n_layer, int n_embd, int n_ff, int n_vocab,
-                                                 uint32_t fitq_type, int swa_window = 8, bool use_gpu_encoder = true,
-                                                 uint32_t ffn_type_override = model::LayerSpec::kTypeInherit);
-
-// Synthetic heterogeneous standard-GGUF Dense model (mixed Q4_K / Q6_K / Q8_0 / BF16 / F16 per-tensor quants,
-// configurable head_dim, n_ff, and RoPE scaling mode) for universal Dense parity verification.
-RawDenseWeights make_synthetic_heterogeneous_dense(
-    int n_layer, int n_embd, int n_ff, int n_vocab, int head_dim = 128,
-    model::RopeScalingType rope_scaling = model::RopeScalingType::None);
+                                                 uint32_t fitq_type, int swa_window = 8, bool use_gpu_encoder = true);
 
 // Golden single-token FP32 CPU reference runner with exact KV cache (supports Muse Glimmer & Gemma 4).
 class GoldenCpuReference {
  public:
-  explicit GoldenCpuReference(const RawDenseWeights& weights,
-                              int max_seq = 512,
-                              bool kv_int8 = false,
-                              vx::KvMode explicit_kv_mode = vx::KvMode::F16,
-                              bool use_explicit_kv_mode = false);
+  explicit GoldenCpuReference(const RawDenseWeights& weights, int max_seq = 512, bool kv_int8 = false);
 
-  GoldenCpuReference(const RawDenseWeights& weights,
-                     int max_seq,
-                     vx::KvMode kv_mode,
-                     const model::BoundLoraSet* lora = nullptr);
-
-  void set_lora(const model::BoundLoraSet* lora) noexcept { lora_ = lora; }
   void reset();
   int seq_len() const { return seq_len_; }
-  const std::vector<float>& last_normed_hidden() const { return last_normed_hidden_; }
 
-  void forward_token(int32_t token_id, float* logits_out, const float* custom_input_embed = nullptr);
+  void forward_token(int32_t token_id, float* logits_out);
 
  private:
   const RawDenseWeights& w_;
   int max_seq_ = 512;
   int seq_len_ = 0;
-  vx::KvMode kv_mode_ = vx::KvMode::F16;
-  const model::BoundLoraSet* lora_ = nullptr;
+  bool kv_int8_ = false;
   std::vector<std::vector<float>> k_hist_;
   std::vector<std::vector<float>> v_hist_;
-  std::vector<float> last_normed_hidden_;
 };
 
 }  // namespace axd::ref

@@ -529,16 +529,25 @@ void probe_gpus_driver_fallback(Result& r, const Options& o) {
 
   // Optional NVML for PCIe gen/width, power limit, driver model
 #if defined(_WIN32)
-  HMODULE nvml_mod = LoadLibraryW(L"nvml.dll");
-  if (!nvml_mod) {
-    wchar_t pf[MAX_PATH] = {};
-    const DWORD n = GetEnvironmentVariableW(L"ProgramFiles", pf, MAX_PATH);
-    if (n > 0 && n < MAX_PATH - 40) {
-      std::wstring nvsmi = std::wstring(pf) + L"\\NVIDIA Corporation\\NVSMI\\nvml.dll";
-      nvml_mod = LoadLibraryExW(nvsmi.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+  auto load_nvml_w = []() -> HMODULE {
+    if (HMODULE h = LoadLibraryW(L"nvml.dll")) return h;
+    wchar_t sys_dir[MAX_PATH] = {};
+    if (GetSystemDirectoryW(sys_dir, MAX_PATH) > 0) {
+      if (HMODULE h = LoadLibraryW((std::wstring(sys_dir) + L"\\nvml.dll").c_str())) return h;
     }
-  }
-  LibGuard nvml_guard{nvml_mod};
+    for (const wchar_t* env_k : {L"ProgramW6432", L"ProgramFiles"}) {
+      DWORD need = GetEnvironmentVariableW(env_k, nullptr, 0);
+      if (need == 0) continue;
+      std::wstring base(static_cast<size_t>(need), L'\0');
+      const DWORD got = GetEnvironmentVariableW(env_k, base.data(), need);
+      if (got > 0 && got < need) {
+        base.resize(static_cast<size_t>(got));
+        if (HMODULE h = LoadLibraryW((base + L"\\NVIDIA Corporation\\NVSMI\\nvml.dll").c_str())) return h;
+      }
+    }
+    return nullptr;
+  };
+  LibGuard nvml_guard{load_nvml_w()};
   HMODULE nvml = nvml_guard.h;
 #else
   LibGuard nvml_guard{dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL)};

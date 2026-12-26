@@ -75,7 +75,7 @@ struct DynamicCublas {
 #else
     static constexpr const wchar_t* kDlls[] = {L"cublas64_12.dll", L"cublas64_13.dll"};
 #endif
-    for (const wchar_t* ek : {L"BXD_CUBLAS_LIB", L"VXD_CUBLAS_LIB", L"VX_CUBLAS_LIB"}) {
+    for (const wchar_t* ek : {L"BXD_CUBLAS_LIB", L"ADX_CUBLAS_LIB", L"AXD_CUBLAS_LIB", L"VXD_CUBLAS_LIB", L"VX_CUBLAS_LIB"}) {
       if (auto v = get_env_w(ek); !v.empty()) {
         if (void* h = try_open_w(v, true)) return h;
       }
@@ -111,9 +111,9 @@ struct DynamicCublas {
     auto try_open = [](const char* p) -> void* {
       return (p && *p) ? dlopen(p, RTLD_LAZY | RTLD_LOCAL) : nullptr;
     };
-    if (void* h = try_open(std::getenv("BXD_CUBLAS_LIB"))) return h;
-    if (void* h = try_open(std::getenv("VXD_CUBLAS_LIB"))) return h;
-    if (void* h = try_open(std::getenv("VX_CUBLAS_LIB"))) return h;
+    for (const char* ek : {"BXD_CUBLAS_LIB", "ADX_CUBLAS_LIB", "AXD_CUBLAS_LIB", "VXD_CUBLAS_LIB", "VX_CUBLAS_LIB"}) {
+      if (void* h = try_open(std::getenv(ek))) return h;
+    }
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 13000)
     static constexpr const char* kSonames[] = {"libcublas.so.13", "libcublas.so.12", "libcublas.so"};
 #else
@@ -129,6 +129,9 @@ struct DynamicCublas {
       }
       return nullptr;
     };
+#if defined(VXD_CUDATOOLKIT_LIBDIR)
+    if (void* h = try_dir(VXD_CUDATOOLKIT_LIBDIR)) return h;
+#endif
     for (const char* env_k : {"CUDA_HOME", "CUDA_PATH", "CUDAToolkit_ROOT"}) {
       const char* base = std::getenv(env_k);
       if (!base || !*base) continue;
@@ -186,11 +189,10 @@ struct DynamicCublas {
   bool ensure_loaded_locked() {
     if (init_tried) return ok;
     init_tried = true;
-    if (const char* dis = std::getenv("BXD_DISABLE_CUBLAS"); dis && dis[0] == '1') {
-      return false;
-    }
-    if (const char* dis = std::getenv("VXD_DISABLE_CUBLAS"); dis && dis[0] == '1') {
-      return false;
+    for (const char* dk : {"BXD_DISABLE_CUBLAS", "ADX_DISABLE_CUBLAS", "AXD_DISABLE_CUBLAS", "VXD_DISABLE_CUBLAS", "VX_DISABLE_CUBLAS"}) {
+      if (const char* dis = std::getenv(dk); dis && dis[0] == '1') {
+        return false;
+      }
     }
     lib = open_library();
     if (!lib) return false;
@@ -214,6 +216,11 @@ struct DynamicCublas {
     return handles[dev];
   }
 
+  bool available() {
+    std::lock_guard<std::mutex> lk(mu);
+    return ensure_loaded_locked();
+  }
+
   bool warmup(int dev = -1) {
     std::lock_guard<std::mutex> lk(mu);
     if (!ensure_loaded_locked()) return false;
@@ -229,7 +236,7 @@ struct DynamicCublas {
                        const __half* d_x_f16, int ldx,
                        float beta,
                        float* d_y, int ldy) {
-    if (N <= 0 || M <= 0 || K <= 0 || (K & 7) != 0 || (ldw & 7) != 0 || (ldx & 7) != 0) return false;
+    if (N <= 0 || M <= 0 || K <= 0 || (N & 7) != 0 || (K & 7) != 0 || (ldw & 7) != 0 || (ldx & 7) != 0) return false;
     std::lock_guard<std::mutex> lk(mu);
     if (!ensure_loaded_locked()) return false;
     int dev = 0;

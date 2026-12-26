@@ -1,103 +1,89 @@
 #pragma once
-// Internal bridge declaration for HybridDenseEngine's Multi-GPU Pipeline-Parallel (`PP=2..8`) backend (`pp_engine.cu`).
-#include <cstdint>
+// Multi-GPU Pipeline Parallelism (`PP`) backend declarations and stage partitioning (`src/dense/engine/pp_engine.cu`).
 #include <memory>
-#include <span>
+#include <utility>
 #include <vector>
 
-#include "engine/hybrid_engine.h"
+#include "engine/engine_backend.h"
 
 namespace axd::engine {
 
-struct HybridDenseEngine::PpImpl {
-  struct State;
-  std::unique_ptr<State> st;
+// Partition `n_layer` contiguous transformer layers across `cfg.devices`, honoring explicit
+// heterogeneous `split_plan.per_device_budgets` when valid, then `split_plan.layer_device`,
+// else balanced fallback. Works for both physical multi-GPU and virtual multi-rank configs.
+inline std::vector<std::pair<int, StageSlice>> compute_pipeline_stages(
+    int n_layer, const plan::SplitPlan& split_plan, const EngineConfig& cfg) {
+  std::vector<std::pair<int, StageSlice>> out;
+  const int n_dev = static_cast<int>(cfg.devices.size());
+  if (n_dev <= 1 || n_layer <= 0) return out;
 
-  PpImpl(const ref::RawDenseWeights& weights,
-         const plan::SplitPlan& split_plan,
-         const EngineConfig& cfg);
-  ~PpImpl();
+  if (static_cast<int>(split_plan.per_device_budgets.size()) == n_dev) {
+    bool budgets_ok = true;
+    int expected_l = 0;
+    for (int i = 0; i < n_dev; ++i) {
+      const auto& b = split_plan.per_device_budgets[static_cast<size_t>(i)];
+      if (b.device != cfg.devices[static_cast<size_t>(i)] ||
+          b.layer_begin != expected_l || b.layer_end <= b.layer_begin || b.layer_end > n_layer) {
+        budgets_ok = false;
+        break;
+      }
+      expected_l = b.layer_end;
+    }
+    if (budgets_ok && expected_l == n_layer) {
+      for (int i = 0; i < n_dev; ++i) {
+        const auto& b = split_plan.per_device_budgets[static_cast<size_t>(i)];
+        StageSlice sl;
+        sl.l_begin = b.layer_begin;
+        sl.l_end = b.layer_end;
+        sl.is_first = (i == 0);
+        sl.is_last = (i + 1 == n_dev);
+        out.emplace_back(b.device, sl);
+      }
+      return out;
+    }
+  }
 
-  void reset_kv();
-  void truncate_kv(int new_seq_len);
-  bool can_reuse_kv_prefix(int prefix_len) const;
-  int seq_len() const;
-  int device() const;
-  int num_stages() const;
-  bool uses_int8_kv() const;
-  vx::KvMode kv_mode() const;
-  int max_slots() const;
-  bool uses_paged_kv() const;
-  const KvPagePool* kv_pool() const;
-  KvPoolStats kv_pool_stats() const;
-  const model::DenseModelSpec& spec() const;
-  const plan::SplitPlan& split_plan() const;
-  const EngineStats& stats() const;
+  std::vector<int> counts(static_cast<size_t>(n_dev), 0);
+  bool plan_ok = (static_cast<int>(split_plan.layer_device.size()) == n_layer);
+  if (plan_ok) {
+    int cur_idx = 0;
+    for (int l = 0; l < n_layer; ++l) {
+      const int dev = split_plan.layer_device[static_cast<size_t>(l)];
+      while (cur_idx + 1 < n_dev && cfg.devices[static_cast<size_t>(cur_idx)] != dev) ++cur_idx;
+      if (cfg.devices[static_cast<size_t>(cur_idx)] != dev) {
+        plan_ok = false;
+        break;
+      }
+      ++counts[static_cast<size_t>(cur_idx)];
+    }
+    for (int c : counts) {
+      if (c <= 0) plan_ok = false;
+    }
+  }
+  if (!plan_ok) {
+    counts.assign(static_cast<size_t>(n_dev), 0);
+    for (int l = 0; l < n_layer; ++l) ++counts[static_cast<size_t>((l * n_dev) / n_layer)];
+  }
+  int cursor = 0;
+  for (int i = 0; i < n_dev; ++i) {
+    if (counts[static_cast<size_t>(i)] <= 0) continue;
+    StageSlice sl;
+    sl.l_begin = cursor;
+    sl.l_end = cursor + counts[static_cast<size_t>(i)];
+    cursor = sl.l_end;
+    out.emplace_back(cfg.devices[static_cast<size_t>(i)], sl);
+  }
+  if (!out.empty()) {
+    for (size_t i = 0; i < out.size(); ++i) {
+      out[i].second.is_first = (i == 0);
+      out[i].second.is_last = (i + 1 == out.size());
+    }
+  }
+  return out;
+}
 
-  int32_t prefill(std::span<const int32_t> prompt_tokens,
-                  float* last_logits_out,
-                  std::span<const MultimodalEmbedSpan> mm_spans,
-                  Top20Row* last_top20_out,
-                  bool want_lse);
-
-  void release_slot(int slot_id);
-  void truncate_slot(int slot_id, int new_seq_len);
-  int slot_seq_len(int slot_id) const;
-  bool fork_slot(int src_slot, int dst_slot);
-  void cache_slot_swa_snapshot(int slot_id);
-  KvPrefixMatch match_and_bind_slot_prefix(int slot_id,
-                                           std::span<const int32_t> prompt_tokens,
-                                           std::span<const uint64_t> pos_mm_hashes,
-                                           int max_match_cap);
-
-  int32_t prefill_slot_chunk(int slot_id,
-                             std::span<const int32_t> chunk_tokens,
-                             bool compute_last_logits,
-                             float* last_logits_out,
-                             Top20Row* last_top20_out,
-                             bool want_lse,
-                             std::span<const MultimodalEmbedSpan> chunk_mm_spans,
-                             std::span<const uint64_t> chunk_mm_hashes);
-
-  int32_t prefill_slot(int slot_id,
-                       std::span<const int32_t> prompt_tokens,
-                       float* last_logits_out,
-                       std::span<const MultimodalEmbedSpan> mm_spans,
-                       Top20Row* last_top20_out,
-                       bool want_lse);
-
-  int32_t decode_one(int32_t token_id, float* logits_out);
-
-  void evaluate_tree(const TreeWindow& tree,
-                     int32_t* argmax_per_node,
-                     float* logits_out,
-                     Top20Row* top20_out,
-                     bool want_lse);
-
-  void commit_tree_path(std::span<const int32_t> accepted_nodes);
-
-  void evaluate_batched_trees(std::span<const BatchedSlotTree> slot_trees,
-                              int32_t* argmax_out,
-                              float* logits_out,
-                              Top20Row* top20_out,
-                              bool want_lse);
-
-  bool commit_batched_trees(std::span<const BatchedSlotCommit> commits);
-
-  std::vector<float> extract_embeddings(std::span<const int32_t> tokens,
-                                        EmbeddingPoolMode pool_mode,
-                                        bool l2_normalize,
-                                        int slot_id);
-
-  void configure_target_taps(std::span<const int32_t> layer_ids,
-                             PrefillTapCallback on_prefill_chunk,
-                             int min_prefill_tap_pos);
-
-  const uint16_t* tap_buffer_bf16() const;
-  int tap_concat_dim() const;
-  SharedHeadView shared_output_head() const;
-  SharedHeadView shared_token_embedding() const;
-  void dequant_token_embedding(int32_t token_id, float* out_f32, float scale) const;
-};
+std::unique_ptr<EngineBackend> make_pipeline_engine_backend(
+    std::vector<std::unique_ptr<EngineBackend>> stages,
+    const plan::SplitPlan& full_plan);
 
 }  // namespace axd::engine

@@ -12,6 +12,7 @@
 //      - 5 Local SWA + 1 Global Unified `K == V` (`p-RoPE p=0.25`), `v_norm`, 4-Norm, `layer_scalar`, GeGLU.
 //   3. Qwen 2.5 / 3 / 3.5 Dense, Llama 3 / 4 Dense, Mistral Dense.
 #include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -31,18 +32,45 @@ enum class Family : uint8_t {
   GenericDense = 6,
   MuseGlimmer = 7,
   Phi = 8,
+  DeepSeek = 9,
 };
 
 enum class ActKind : uint8_t {
   GeGLU = 0,   // GELU_tanh(gate) * up  (Gemma 2 / 3 / 4)
-  SwiGLU = 1,  // SiLU(gate) * up       (Muse Glimmer / Llama / Qwen / Mistral / Phi)
+  SwiGLU = 1,  // SiLU(gate) * up       (Muse Glimmer / Llama / Qwen / Mistral / Phi-3/4)
+  GELU = 2,    // GELU_tanh(up)         (Non-gated 2-layer MLP: GPT-2 / Falcon / Phi-2)
+  SiLU = 3,    // SiLU(up)              (Non-gated SiLU MLP)
+  ReLU = 4,    // ReLU(up)              (Non-gated ReLU MLP: OPT)
 };
 
-enum class RopeScalingType : uint8_t {
+inline constexpr bool is_gated_act(ActKind a) {
+  return a == ActKind::GeGLU || a == ActKind::SwiGLU;
+}
+
+enum class NormKind : uint8_t {
+  RMSNorm = 0,    // Standard / Centered RMSNorm
+  LayerNorm = 1,  // Mean-centered LayerNorm with optional affine bias (GPT-2 / Falcon / Phi-2 / OPT)
+};
+
+enum class RopeScalingKind : uint8_t {
   None = 0,
   Linear = 1,
   Llama3 = 2,
-  Yarn = 3,
+  YaRN = 3,
+  LongRoPE = 4,
+};
+
+enum class ChatTemplateKind : uint8_t {
+  Auto = 0,
+  MuseGlimmer = 1,
+  Gemma4 = 2,
+  Gemma23 = 3,
+  Llama3 = 4,
+  ChatML = 5,
+  MistralInst = 6,
+  Phi3 = 7,
+  DeepSeek = 8,
+  Exaone = 9,
 };
 
 struct LayerSpec {
@@ -57,82 +85,108 @@ struct LayerSpec {
   bool rope_proportional = false;
   float rope_base = 10000.0f;
   float rope_freq_scale = 1.0f;
-  RopeScalingType rope_scaling_type = RopeScalingType::None;
-  float rope_llama3_factor = 1.0f;     // Scaling factor (> 1.0 for Linear / Llama3 / Yarn)
-  float rope_llama3_low_freq = 1.0f;   // Llama3 low_freq_factor (default 1.0)
-  float rope_llama3_high_freq = 4.0f;  // Llama3 high_freq_factor (default 4.0)
-  int rope_llama3_orig_ctx = 8192;     // original_max_position_embeddings (Llama3 / Yarn)
-  float rope_yarn_beta_fast = 32.0f;   // YaRN beta_fast (default 32.0)
-  float rope_yarn_beta_slow = 1.0f;    // YaRN beta_slow (default 1.0)
-  float rope_yarn_mscale = 1.0f;       // YaRN cos/sin amplitude multiplier (1.0 when inactive)
+  RopeScalingKind rope_scaling_kind = RopeScalingKind::None;
+  float rope_llama3_factor = 1.0f;     // > 1.0 enables Linear/Llama3/YaRN scaling factor
+  float rope_llama3_low_freq = 1.0f;   // low_freq_factor (default 1.0)
+  float rope_llama3_high_freq = 4.0f;  // high_freq_factor (default 4.0)
+  int rope_llama3_orig_ctx = 8192;     // original_max_position_embeddings (default 8192)
+  float rope_yarn_beta_fast = 32.0f;
+  float rope_yarn_beta_slow = 1.0f;
+  float rope_yarn_mscale = 1.0f;
+  float rope_yarn_mscale_all_dim = 0.0f;
+  float rope_attn_factor = 0.0f;       // > 0 overrides YaRN/LongRoPE mscale directly
+  std::vector<float> rope_short_factor;
+  std::vector<float> rope_long_factor;
+  bool uses_rope_freqs = false;
   float attn_scale = 0.0f;
   float attn_softcap = 0.0f;
   float qk_scale_factor = 1.0f;  // 3.87f on Muse Glimmer weightless Q-Norm
   int n_ff = 0;
+  int ffn_slice_align_blocks128 = 1;  // 1 for GGUF FITQ-128; lcm(rot_out, rot_in)/128 (e.g. 4 for 512) on FITQ 1.0 (.fitq)
   uint32_t layer_attn_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T4);
   uint32_t layer_ffn_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T3P5);
-  // Optional per-tensor quantization types (kTypeInherit falls back to layer_attn_type / layer_ffn_type),
-  // enabling drop-in heterogeneous community GGUFs (Q4_K_M, Q5_K_M, Q3_K_M, IQ4_XS, dynamic mixed quants).
-  static constexpr uint32_t kTypeInherit = 0xFFFFFFFFu;
-  uint32_t wq_type = kTypeInherit;
-  uint32_t wk_type = kTypeInherit;
-  uint32_t wv_type = kTypeInherit;
-  uint32_t wgate_type = kTypeInherit;
-  uint32_t wo_type = kTypeInherit;
-  uint32_t ffn_gate_type = kTypeInherit;
-  uint32_t ffn_up_type = kTypeInherit;
-  uint32_t ffn_down_type = kTypeInherit;
+  // Per-tensor quant types (populated on GGUF; equals layer_attn_type/layer_ffn_type when homogeneous).
+  uint32_t wq_type = 0;
+  uint32_t wk_type = 0;
+  uint32_t wv_type = 0;
+  uint32_t wgate_type = 0;
+  uint32_t wo_type = 0;
+  uint32_t ffn_gate_type = 0;
+  uint32_t ffn_up_type = 0;
+  uint32_t ffn_down_type = 0;
+  bool has_ffn_gate = true;   // false for non-gated 2-layer MLPs (GPT-2 / Falcon / Phi-2 / OPT)
   bool has_qkv_bias = false;
+  bool has_o_bias = false;
+  bool has_ffn_bias = false;
+  bool has_norm_bias = false;
   bool has_attn_gate = false; // true on Muse Glimmer (`attn_out *= sigmoid(gate_proj(x_norm))` before `o_proj`)
   bool has_qk_norm = false;
   bool has_v_norm = false;
   bool has_post_attn_norm = false;
   bool has_post_ffn_norm = false;
   bool has_layer_scalar = false;
-  int kv_shared_from_layer = -1;  // >= 0 on Gemma 4 E2B/E4B KV-shared layers reusing donor layer's KV cache
-  bool has_ple = false;           // true when layer has Gemma 4 PLE (`inp_gate` + `proj` + `post_norm`)
-  uint32_t ple_gate_type = kTypeInherit;
-  uint32_t ple_proj_type = kTypeInherit;
 
   int q_dim() const { return n_head * head_dim; }
   int kv_dim() const { return n_head_kv * head_dim; }
-  uint32_t eff_wq_type() const { return (wq_type != kTypeInherit) ? wq_type : layer_attn_type; }
-  uint32_t eff_wk_type() const { return (wk_type != kTypeInherit) ? wk_type : layer_attn_type; }
-  uint32_t eff_wv_type() const { return (wv_type != kTypeInherit) ? wv_type : layer_attn_type; }
-  uint32_t eff_wgate_type() const { return (wgate_type != kTypeInherit) ? wgate_type : layer_attn_type; }
-  uint32_t eff_wo_type() const { return (wo_type != kTypeInherit) ? wo_type : layer_attn_type; }
-  uint32_t eff_ffn_gate_type() const { return (ffn_gate_type != kTypeInherit) ? ffn_gate_type : layer_ffn_type; }
-  uint32_t eff_ffn_up_type() const { return (ffn_up_type != kTypeInherit) ? ffn_up_type : layer_ffn_type; }
-  uint32_t eff_ffn_down_type() const { return (ffn_down_type != kTypeInherit) ? ffn_down_type : layer_ffn_type; }
-  uint32_t eff_ple_gate_type() const { return (ple_gate_type != kTypeInherit) ? ple_gate_type : layer_attn_type; }
-  uint32_t eff_ple_proj_type() const { return (ple_proj_type != kTypeInherit) ? ple_proj_type : layer_attn_type; }
+  uint32_t eff_wq_type() const { return wq_type ? wq_type : layer_attn_type; }
+  uint32_t eff_wk_type() const { return wk_type ? wk_type : layer_attn_type; }
+  uint32_t eff_wv_type() const { return wv_type ? wv_type : layer_attn_type; }
+  uint32_t eff_wgate_type() const { return wgate_type ? wgate_type : layer_attn_type; }
+  uint32_t eff_wo_type() const { return wo_type ? wo_type : layer_attn_type; }
+  uint32_t eff_ffn_gate_type() const { return ffn_gate_type ? ffn_gate_type : layer_ffn_type; }
+  uint32_t eff_ffn_up_type() const { return ffn_up_type ? ffn_up_type : layer_ffn_type; }
+  uint32_t eff_ffn_down_type() const { return ffn_down_type ? ffn_down_type : layer_ffn_type; }
+  bool attn_homogeneous() const {
+    const uint32_t t = eff_wq_type();
+    return eff_wk_type() == t && (k_eq_v || eff_wv_type() == t) &&
+           (!has_attn_gate || eff_wgate_type() == t) && eff_wo_type() == t;
+  }
+  bool ffn_homogeneous() const {
+    const uint32_t t = eff_ffn_up_type();
+    return (!has_ffn_gate || eff_ffn_gate_type() == t) && eff_ffn_down_type() == t;
+  }
+  bool needs_custom_rope_table() const {
+    return rope_dim > 0 && rope_base > 0.0f &&
+           (uses_rope_freqs ||
+            rope_scaling_kind == RopeScalingKind::Linear ||
+            rope_scaling_kind == RopeScalingKind::YaRN ||
+            rope_scaling_kind == RopeScalingKind::LongRoPE ||
+            (rope_freq_scale > 0.0f && rope_freq_scale != 1.0f));
+  }
 };
 
 struct LayerTensors {
   const vx::gguf::TensorInfo* attn_norm = nullptr;
+  const vx::gguf::TensorInfo* attn_norm_bias = nullptr;
   const vx::gguf::TensorInfo* wq = nullptr;
   const vx::gguf::TensorInfo* wk = nullptr;
   const vx::gguf::TensorInfo* wv = nullptr;
-  const vx::gguf::TensorInfo* wqkv = nullptr;   // Fused QKV weight (Phi-3 / Phi-4 `blk.L.attn_qkv.weight`)
+  const vx::gguf::TensorInfo* wqkv = nullptr;   // Fused `blk.L.attn_qkv.weight` (Phi-3/4, GPT-NeoX, Falcon)
   const vx::gguf::TensorInfo* wgate = nullptr;  // Muse Glimmer `blk.L.attn_gate.weight` (`[n_embd, q_dim]`)
   const vx::gguf::TensorInfo* wo = nullptr;
   const vx::gguf::TensorInfo* bq = nullptr;
   const vx::gguf::TensorInfo* bk = nullptr;
   const vx::gguf::TensorInfo* bv = nullptr;
-  const vx::gguf::TensorInfo* bqkv = nullptr;   // Fused QKV bias (`blk.L.attn_qkv.bias`)
+  const vx::gguf::TensorInfo* bqkv = nullptr;
+  const vx::gguf::TensorInfo* bo = nullptr;
   const vx::gguf::TensorInfo* q_norm = nullptr;
   const vx::gguf::TensorInfo* k_norm = nullptr;
   const vx::gguf::TensorInfo* post_attn_norm = nullptr;
   const vx::gguf::TensorInfo* ffn_norm = nullptr;
+  const vx::gguf::TensorInfo* ffn_norm_bias = nullptr;
   const vx::gguf::TensorInfo* ffn_gate = nullptr;
   const vx::gguf::TensorInfo* ffn_up = nullptr;
+  const vx::gguf::TensorInfo* ffn_gate_up = nullptr;  // Fused `blk.L.ffn_gate_up.weight` (Phi-3/4)
   const vx::gguf::TensorInfo* ffn_down = nullptr;
-  bool fused_ffn_gate_up = false;               // True when `ffn_up.weight` holds fused `[gate; up]` (`2 * n_ff` rows)
+  const vx::gguf::TensorInfo* b_ffn_gate = nullptr;
+  const vx::gguf::TensorInfo* b_ffn_up = nullptr;
+  const vx::gguf::TensorInfo* b_ffn_gate_up = nullptr;
+  const vx::gguf::TensorInfo* b_ffn_down = nullptr;
   const vx::gguf::TensorInfo* post_ffn_norm = nullptr;
   const vx::gguf::TensorInfo* layer_scalar = nullptr;
-  const vx::gguf::TensorInfo* ple_inp_gate = nullptr;   // Gemma 4 `blk.L.inp_gate.weight` (`[n_embd, ple_dim]`)
-  const vx::gguf::TensorInfo* ple_proj = nullptr;       // Gemma 4 `blk.L.proj.weight` (`[ple_dim, n_embd]`)
-  const vx::gguf::TensorInfo* ple_post_norm = nullptr;  // Gemma 4 `blk.L.post_norm.weight` (`[n_embd]`)
+  const vx::gguf::TensorInfo* ple_gate = nullptr;       // Gemma 4 E2B/E4B `inp_gate.weight` [ple_dim, n_embd]
+  const vx::gguf::TensorInfo* ple_proj = nullptr;       // Gemma 4 E2B/E4B `proj.weight` [n_embd, ple_dim]
+  const vx::gguf::TensorInfo* ple_post_norm = nullptr;  // Gemma 4 E2B/E4B `post_norm.weight` [n_embd]
 };
 
 struct DenseModelSpec {
@@ -140,6 +194,10 @@ struct DenseModelSpec {
   std::string arch_str;
   Family family = Family::MuseGlimmer;
   ActKind act = ActKind::SwiGLU;
+  NormKind norm_kind = NormKind::RMSNorm;
+  ChatTemplateKind chat_template_hint = ChatTemplateKind::Auto;
+  std::string extra_eos_token_str;
+  std::vector<int32_t> extra_eos_token_ids;
 
   int n_layer = 0;
   int n_embd = 0;
@@ -155,17 +213,16 @@ struct DenseModelSpec {
   float final_logit_softcap = 0.0f;
   bool tied_lm_head = false;
   bool has_rope_freqs = false;     // True when standard GGUF supplies `rope_freqs.weight` frequency divisors
-  int ple_dim = 0;                 // Gemma 4 Edge (`E2B`/`E4B`) `hidden_size_per_layer_input`
-  int ple_vocab_size = 0;          // `vocab_size_per_layer_input` (defaults to `n_vocab` when PLE active)
-  int ple_pad_id = 0;              // Padding token ID used for multimodal soft-token PLE lookup
+  bool is_fitq1_container = false; // true when loaded from a Morrowmake FITQ 1.0 (`.fitq`) container
+  bool fitq1_force_a16 = false;    // true when `meta.activation_route == "a16"` (FORMAT.md §9.2)
+  std::string fitq1_recipe_summary; // e.g. "Attn=t3p5/t4/t5 | FFN=t2p5/t3/t3p5 | Head=plain8"
+  int ple_dim = 0;
 
   uint32_t embd_type = static_cast<uint32_t>(vx::GgmlType::F16);
   uint32_t head_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T4);
   uint32_t attn_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T4);
   uint32_t ffn_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T3P5);
   uint32_t global_ffn_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T3P5);
-  uint32_t ple_embd_type = static_cast<uint32_t>(vx::GgmlType::Q4_0);
-  uint32_t ple_model_proj_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T4);
 
   std::vector<LayerSpec> layers;
 
@@ -173,7 +230,6 @@ struct DenseModelSpec {
   uint64_t bytes_head = 0;
   uint64_t bytes_norms = 0;
   uint64_t bytes_ple_ram = 0;
-  uint64_t bytes_ple_vram = 0;
   uint64_t bytes_attn_total = 0;
   uint64_t bytes_ffn_total = 0;
   std::vector<uint64_t> layer_attn_bytes;
@@ -182,19 +238,11 @@ struct DenseModelSpec {
   float effective_post_rms_eps() const { return (post_rms_eps > 0.0f) ? post_rms_eps : rms_eps; }
   uint64_t total_params() const;
   uint64_t total_model_bytes() const {
-    return bytes_embd + bytes_head + bytes_norms + bytes_ple_ram + bytes_ple_vram + bytes_attn_total + bytes_ffn_total;
+    return bytes_embd + bytes_head + bytes_norms + bytes_ple_ram + bytes_attn_total + bytes_ffn_total;
   }
   double effective_bpw() const {
     const uint64_t p = total_params();
     return p > 0 ? (static_cast<double>(total_model_bytes()) * 8.0 / static_cast<double>(p)) : 0.0;
-  }
-  bool has_ple() const noexcept { return ple_dim > 0; }
-  int count_kv_shared_layers() const noexcept {
-    int n = 0;
-    for (const auto& l : layers) {
-      if (l.kv_shared_from_layer >= 0) ++n;
-    }
-    return n;
   }
   int count_sliding_layers() const;
   int count_global_layers() const;
@@ -210,9 +258,7 @@ inline bool layer_uses_rope_freqs(const DenseModelSpec& spec, const LayerSpec& l
 }
 
 // Exact Gemma 4 Local-SWA / Vision Blockwise Attention Mask (`AND(sliding_window, OR(causal, blockwise))`,
-// matching Google DeepMind `gemma4/_modules.py:_create_sliding_mask` & HF `modeling_gemma4.py:create_masks_for_vision_model`):
-//   - Past bound:   `t > pq - sliding_window` (`t >= mp`, where `mp = is_sliding ? max(0, pq - sliding_window + 1) : 0`)
-//   - Future bound: `t <= pq` (causal) OR (`vb >= 0 && tb == vb && (!is_sliding || (t - pq < sliding_window))`)
+// matching Google DeepMind `gemma4/_modules.py:_create_sliding_mask` & HF `modeling_gemma4.py`):
 #if defined(__CUDACC__)
 __host__ __device__
 #endif
@@ -227,17 +273,28 @@ struct BoundDenseModel {
   DenseModelSpec spec;
   const vx::gguf::TensorInfo* token_embd = nullptr;
   const vx::gguf::TensorInfo* output_norm = nullptr;
+  const vx::gguf::TensorInfo* output_norm_bias = nullptr;
   const vx::gguf::TensorInfo* output_head = nullptr;
-  const vx::gguf::TensorInfo* ple_table = nullptr;       // `per_layer_token_embd.weight`
-  const vx::gguf::TensorInfo* ple_model_proj = nullptr;  // `per_layer_model_proj.weight`
-  const vx::gguf::TensorInfo* ple_proj_norm = nullptr;   // `per_layer_proj_norm.weight`
-  const vx::gguf::TensorInfo* rope_freqs = nullptr;  // Optional standard GGUF `rope_freqs.weight` (Llama 3.1/3.2/3.3)
+  const vx::gguf::TensorInfo* ple_table = nullptr;
+  const vx::gguf::TensorInfo* ple_model_proj = nullptr;
+  const vx::gguf::TensorInfo* ple_proj_norm = nullptr;
+  const vx::gguf::TensorInfo* rope_freqs = nullptr;  // Optional standard GGUF `rope_freqs.weight` (Llama 3.x / Gemma 3/4)
   std::vector<LayerTensors> layers;
   std::vector<std::string> notes;
 };
 
 const char* family_name(Family f);
 const char* act_name(ActKind a);
+const char* norm_name(NormKind n);
+ChatTemplateKind detect_chat_template_from_jinja(std::string_view tpl);
+
+// Computes exact FP64->FP32 per-pair inverse RoPE frequencies `out_inv_freq[rope_dim / 2]` and cosine/sine
+// magnitude multiplier `out_mscale` (exact HF parity for None, Linear, Llama3, YaRN, and LongRoPE).
+void compute_rope_inv_freq(const LayerSpec& ls,
+                           int effective_max_ctx,
+                           std::vector<float>& out_inv_freq,
+                           float& out_mscale,
+                           std::span<const float> rope_freqs = {});
 
 BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf);
 
@@ -245,6 +302,6 @@ DenseModelSpec make_preset_spec(std::string_view preset_name,
                                 uint32_t attn_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T4),
                                 uint32_t local_ffn_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T3P5),
                                 uint32_t head_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T4),
-                                uint32_t global_ffn_type = LayerSpec::kTypeInherit);
+                                uint32_t global_ffn_type = 0);
 
 }  // namespace axd::model

@@ -43,6 +43,7 @@
 #include <unistd.h>
 #endif
 
+#define STB_IMAGE_STATIC
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_NO_HDR
 #define STBI_NO_LINEAR
@@ -302,6 +303,18 @@ uint32_t read_u32_be(const uint8_t* p) {
          static_cast<uint32_t>(p[3]);
 }
 
+bool vis_starts_with_ci(std::string_view s, std::string_view prefix) {
+  if (s.size() < prefix.size()) return false;
+  for (size_t i = 0; i < prefix.size(); ++i) {
+    unsigned char a = static_cast<unsigned char>(s[i]);
+    unsigned char b = static_cast<unsigned char>(prefix[i]);
+    if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+    if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b - 'A' + 'a');
+    if (a != b) return false;
+  }
+  return true;
+}
+
 bool is_public_ipv4_host_order(uint32_t ip) {
   if ((ip >> 24) == 0u) return false;                    // 0.0.0.0/8 ("this" network / unspecified)
   if ((ip >> 24) == 10u) return false;                   // 10.0.0.0/8 (RFC 1918 private)
@@ -395,13 +408,21 @@ struct ParsedHttpUrl {
 };
 
 ParsedHttpUrl parse_http_url(std::string_view url) {
+  if (url.size() > 8192) {
+    vx::fail("vision: remote image URL exceeds 8192 byte limit");
+  }
+  for (unsigned char ch : url) {
+    if (ch <= 0x20u || ch == 0x7Fu || ch == '\\') {
+      vx::fail("vision: remote image URL contains invalid control, whitespace, or backslash character");
+    }
+  }
   ParsedHttpUrl u;
   std::string_view rest;
-  if (url.starts_with("http://")) {
+  if (vis_starts_with_ci(url, "http://")) {
     u.https = false;
     u.port = 80;
     rest = url.substr(7);
-  } else if (url.starts_with("https://")) {
+  } else if (vis_starts_with_ci(url, "https://")) {
     u.https = true;
     u.port = 443;
     rest = url.substr(8);
@@ -477,7 +498,7 @@ std::string resolve_redirect_url(const ParsedHttpUrl& base, std::string_view loc
     loc.remove_suffix(1);
   }
   if (loc.empty()) vx::fail("vision: empty HTTP redirect Location header");
-  if (loc.starts_with("http://") || loc.starts_with("https://")) return std::string(loc);
+  if (vis_starts_with_ci(loc, "http://") || vis_starts_with_ci(loc, "https://")) return std::string(loc);
   if (loc.starts_with("//")) {
     return (base.https ? "https:" : "http:") + std::string(loc);
   }
@@ -1008,7 +1029,7 @@ std::vector<uint8_t> fetch_remote_image_ssrf_safe(std::string_view initial_url, 
       }
     }
 
-    // Zero-TOCTOU connect directly to the validated `sockaddr` (never re-resolving hostname!).
+    // Zero-TOCTOU connect directly to the validated `sockaddr` (never re-resolving hostname or using proxy!).
     VisSock sock = kVisInvalidSock;
     for (const addrinfo* ai = ai_head; ai != nullptr; ai = ai->ai_next) {
       sock = connect_validated_sockaddr(ai->ai_addr, static_cast<VisSockLen>(ai->ai_addrlen), kTimeoutMs);
@@ -1026,7 +1047,7 @@ std::vector<uint8_t> fetch_remote_image_ssrf_safe(std::string_view initial_url, 
     req.reserve(256 + u.target.size() + u.host_hdr.size());
     req += "GET " + u.target + " HTTP/1.1\r\n";
     req += "Host: " + u.host_hdr + "\r\n";
-    req += "User-Agent: BlackwellXceed-Dense/0.4\r\n";
+    req += "User-Agent: CUDAXceed/1.0\r\n";
     req += "Accept: image/*,*/*;q=0.8\r\n";
     req += "Accept-Encoding: identity\r\n";
     req += "Connection: close\r\n\r\n";
@@ -1153,23 +1174,22 @@ RgbImage decode_image_bytes(std::span<const uint8_t> bytes) {
   return img;
 }
 
+std::vector<uint8_t> fetch_remote_image_bytes(std::string_view url, size_t max_bytes) {
+  return fetch_remote_image_ssrf_safe(url, max_bytes);
+}
+
 RgbImage load_image_from_source(std::string_view src,
                                 bool allow_local_files,
                                 bool allow_remote_urls) {
-  while (!src.empty() && (src.front() == ' ' || src.front() == '\t' || src.front() == '\r' || src.front() == '\n')) {
-    src.remove_prefix(1);
-  }
-  while (!src.empty() && (src.back() == ' ' || src.back() == '\t' || src.back() == '\r' || src.back() == '\n')) {
-    src.remove_suffix(1);
-  }
+  src = vis_trim(src);
   if (src.empty()) vx::fail("vision: empty image source");
 
   constexpr size_t kMaxImageFileBytes = 64ull * 1024 * 1024;
-  if (src.starts_with("data:")) {
+  if (vis_starts_with_ci(src, "data:")) {
     const size_t comma = src.find(',');
     if (comma == std::string_view::npos) vx::fail("vision: malformed data URI (missing comma)");
     const std::string_view meta = src.substr(0, comma);
-    if (meta.find(";base64") == std::string_view::npos) {
+    if (vis_ascii_lower(meta).find(";base64") == std::string::npos) {
       vx::fail("vision: data URI must be base64-encoded (got '{}')", meta);
     }
     const std::string_view payload = src.substr(comma + 1);
@@ -1179,7 +1199,7 @@ RgbImage load_image_from_source(std::string_view src,
     const auto raw = base64_decode(payload);
     return decode_image_bytes(raw);
   }
-  if (src.starts_with("http://") || src.starts_with("https://")) {
+  if (vis_starts_with_ci(src, "http://") || vis_starts_with_ci(src, "https://")) {
     if (!allow_remote_urls) {
       vx::fail("vision: remote HTTP(S) image URLs are disabled by server policy; pass a data:image/...;base64 URI (or start server with --allow-remote-images)");
     }
@@ -1191,7 +1211,7 @@ RgbImage load_image_from_source(std::string_view src,
   }
 
   std::string path_str(src);
-  if (src.starts_with("file://")) {
+  if (vis_starts_with_ci(src, "file://")) {
     path_str = std::string(src.substr(7));
 #if defined(_WIN32)
     if (path_str.size() >= 3 && path_str[0] == '/' && path_str[2] == ':') path_str.erase(0, 1);
@@ -1546,8 +1566,6 @@ PreprocessedImage preprocess_gemma4_image(const RgbImage& img,
   out.patch_dim = patch_dim;
   out.pixel_values.resize(static_cast<size_t>(num_patches) * static_cast<size_t>(patch_dim));
 
-  // Gemma 4: rescale(1/255) -> Gemma4VisionPatchEmbedder scales 2*(x - 0.5) => x * (2/255) - 1.
-  // Patch layout matches `convert_image_to_patches`: permute(1, 3, 2, 4, 0) => (gh, gw, py, px, c).
   constexpr float kScale = 2.0f / 255.0f;
   for (int gh = 0; gh < grid_h; ++gh) {
     for (int gw = 0; gw < grid_w; ++gw) {
@@ -1591,8 +1609,8 @@ Gemma4VisionGeometry build_gemma4_vision_geometry(int grid_h,
   geo.pos_y.resize(static_cast<size_t>(N));
   geo.cu_full_seqlens = {0, N};
 
-  const int spatial_dim = head_dim / 2;  // 36 for head_dim=72
-  const int n_freq = spatial_dim / 2;    // 18 for head_dim=72
+  const int spatial_dim = head_dim / 2;
+  const int n_freq = spatial_dim / 2;
   std::vector<double> inv_freq(static_cast<size_t>(n_freq));
   for (int k = 0; k < n_freq; ++k) {
     inv_freq[static_cast<size_t>(k)] =
@@ -1608,8 +1626,6 @@ Gemma4VisionGeometry build_gemma4_vision_geometry(int grid_h,
       geo.pos_y[p] = y;
       float* c_row = geo.rope_cos.data() + p * static_cast<size_t>(head_dim);
       float* s_row = geo.rope_sin.data() + p * static_cast<size_t>(head_dim);
-      // Matches `Gemma4VisionRotaryEmbedding.recomposition_frequencies`: [freq_x, freq_x, freq_y, freq_y]
-      // where `position_ids` holds `(x, y)` from `meshgrid(arange(W), arange(H), indexing="xy")`.
       for (int k = 0; k < n_freq; ++k) {
         const double ax = static_cast<double>(x) * inv_freq[static_cast<size_t>(k)];
         const double ay = static_cast<double>(y) * inv_freq[static_cast<size_t>(k)];

@@ -1,7 +1,9 @@
 #include "model/lora.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <unordered_map>
@@ -29,7 +31,13 @@ std::vector<float> dequant_2d_to_f32(const vx::gguf::ModelFiles& mf, const vx::g
   float scale2 = 1.0f;
   if (ti.type == static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4)) {
     if (const auto* s2 = mf.tensor(ti.name + ".scale2"); s2 && s2->nbytes >= 4) {
-      std::memcpy(&scale2, mf.tensor_data(*s2), sizeof(float));
+      if (s2->type == static_cast<uint32_t>(vx::GgmlType::F32)) {
+        std::memcpy(&scale2, mf.tensor_data(*s2), sizeof(float));
+      } else if (s2->n_elems >= 1 && vx::quant::can_dequant_type(s2->type)) {
+        std::vector<float> tmp(static_cast<size_t>(s2->n_elems));
+        vx::quant::dequant_row(s2->type, mf.tensor_data(*s2), static_cast<int>(s2->n_elems), tmp.data());
+        scale2 = tmp[0];
+      }
     }
   }
   std::vector<float> out(static_cast<size_t>(nrows) * static_cast<size_t>(ncols));
@@ -52,11 +60,7 @@ std::vector<float> transpose_f32(const std::vector<float>& m, int rows, int cols
 }
 
 // Normalizes `a_ti` and `b_ti` into `LoraLinearAdapter` (`a_f32` = `[rank, in_dim]`, `b_f32` = `[out_dim, rank]`).
-// Standard `llama.cpp` `convert_lora_to_gguf.py` stores:
-//   - Linear `lora_a`: GGUF `ne[0] = in_dim, ne[1] = rank` -> C row-major `[rank, in_dim]`
-//   - Linear `lora_b`: GGUF `ne[0] = rank, ne[1] = out_dim` -> C row-major `[out_dim, rank]`
-//   - `token_embd.weight.lora_a`: `convert_lora_to_gguf.py` transposes `lora_embedding_A` so GGUF has
-//     `ne[0] = rank, ne[1] = n_vocab` (C `[n_vocab, rank]`) OR untransposed `[rank, n_vocab]`. Both are handled!
+// Handles both standard `llama.cpp` layout and transposed `token_embd` / PEFT tensors.
 LoraLinearAdapter build_lora_pair(const vx::gguf::ModelFiles& mf,
                                   const vx::gguf::TensorInfo& a_ti,
                                   const vx::gguf::TensorInfo& b_ti,
@@ -122,6 +126,19 @@ LoraLinearAdapter slice_lora_output_rows(const LoraLinearAdapter& src, int row_o
   return sub;
 }
 
+LoraPair to_lora_pair(int layer, LoraTarget tgt, LoraLinearAdapter ad) {
+  LoraPair p;
+  p.layer = layer;
+  p.target = tgt;
+  p.rank = ad.rank;
+  p.in_dim = ad.in_dim;
+  p.out_dim = ad.out_dim;
+  p.scale = ad.scale;
+  p.a_f32 = std::move(ad.a_f32);
+  p.b_f32 = std::move(ad.b_f32);
+  return p;
+}
+
 }  // namespace
 
 std::pair<std::string, float> parse_lora_cli_spec(std::string_view arg, float default_scale) {
@@ -143,6 +160,14 @@ std::pair<std::string, float> parse_lora_cli_spec(std::string_view arg, float de
     }
   }
   return {std::string(arg), default_scale};
+}
+
+LoraSpecArg parse_lora_cli_arg(std::string_view arg) {
+  auto [p, s] = parse_lora_cli_spec(arg, 1.0f);
+  LoraSpecArg out;
+  out.path = std::move(p);
+  out.scale = s;
+  return out;
 }
 
 void append_lora_gguf(BoundLoraSet& dst,
@@ -226,10 +251,6 @@ void append_lora_gguf(BoundLoraSet& dst,
     if (base == "token_embd") {
       auto ad = build_lora_pair(mf, *pr.a, *pr.b, s.n_vocab, s.n_embd, alpha_val, has_alpha, user_scale);
       if (s.tied_lm_head && pairs.find("output") == pairs.end()) {
-        // When `output.weight` is tied to `token_embd.weight` and no separate `output.lora_*` exists,
-        // `(W + s * B @ A) x` on the tied LM head is `(W_emb + s * (B @ A)^T)` where `W_emb` is `[n_vocab, n_embd]`:
-        // note `token_embd` row `v` receives `s * (B @ A[:, v])`, i.e. `Delta_W[v, d] = s * sum_r A[r, v] * B[d, r]`,
-        // so `Delta_W @ x = s * A^T @ (B^T @ x)` (`a_head = B^T [rank, n_embd]`, `b_head = A^T [n_vocab, rank]`)!
         LoraLinearAdapter head_ad;
         head_ad.rank = ad.rank;
         head_ad.in_dim = s.n_embd;
@@ -315,6 +336,50 @@ void append_lora_gguf(BoundLoraSet& dst,
   dst.total_pairs += loaded_here;
 }
 
+LoraAdapter load_lora_gguf(const std::filesystem::path& path,
+                           const DenseModelSpec& spec,
+                           float user_scale) {
+  const auto mf = vx::gguf::ModelFiles::open(path);
+  LoraAdapter adapter;
+  adapter.path = path;
+  adapter.user_scale = user_scale;
+  adapter.name = vx::platform::path_to_utf8(path.filename());
+  if (const auto* nm = mf.kv("general.name")) adapter.name = nm->s;
+  if (const auto* av = mf.kv("adapter.lora.alpha")) {
+    adapter.alpha = static_cast<float>(av->as_float());
+  }
+
+  BoundLoraSet bound;
+  append_lora_gguf(bound, spec, path, user_scale);
+
+  for (auto& ad : bound.token_embd) adapter.pairs.push_back(to_lora_pair(-1, LoraTarget::TokenEmbd, std::move(ad)));
+  for (auto& ad : bound.output_head) adapter.pairs.push_back(to_lora_pair(-1, LoraTarget::OutputHead, std::move(ad)));
+  for (auto& ad : bound.ple_model_proj) adapter.pairs.push_back(to_lora_pair(-1, LoraTarget::PleModelProj, std::move(ad)));
+  for (int l = 0; l < static_cast<int>(bound.layers.size()); ++l) {
+    auto& bl = bound.layers[static_cast<size_t>(l)];
+    for (auto& ad : bl.wq) adapter.pairs.push_back(to_lora_pair(l, LoraTarget::AttnQ, std::move(ad)));
+    for (auto& ad : bl.wk) adapter.pairs.push_back(to_lora_pair(l, LoraTarget::AttnK, std::move(ad)));
+    for (auto& ad : bl.wv) adapter.pairs.push_back(to_lora_pair(l, LoraTarget::AttnV, std::move(ad)));
+    for (auto& ad : bl.wo) adapter.pairs.push_back(to_lora_pair(l, LoraTarget::AttnO, std::move(ad)));
+    for (auto& ad : bl.ffn_gate) adapter.pairs.push_back(to_lora_pair(l, LoraTarget::FfnGate, std::move(ad)));
+    for (auto& ad : bl.ffn_up) adapter.pairs.push_back(to_lora_pair(l, LoraTarget::FfnUp, std::move(ad)));
+    for (auto& ad : bl.ffn_down) adapter.pairs.push_back(to_lora_pair(l, LoraTarget::FfnDown, std::move(ad)));
+    for (auto& ad : bl.wgate) adapter.pairs.push_back(to_lora_pair(l, LoraTarget::AttnGate, std::move(ad)));
+    for (auto& ad : bl.ple_inp_gate) adapter.pairs.push_back(to_lora_pair(l, LoraTarget::PleInpGate, std::move(ad)));
+    for (auto& ad : bl.ple_proj) adapter.pairs.push_back(to_lora_pair(l, LoraTarget::PleProj, std::move(ad)));
+  }
+
+  std::sort(adapter.pairs.begin(), adapter.pairs.end(), [](const LoraPair& x, const LoraPair& y) {
+    if (x.layer != y.layer) return x.layer < y.layer;
+    return static_cast<int>(x.target) < static_cast<int>(y.target);
+  });
+
+  if (adapter.pairs.empty() && std::fabs(user_scale) >= 1e-12f) {
+    vx::fail("load_lora_gguf({}): no matching LoRA weight pairs found for this model", adapter.name);
+  }
+  return adapter;
+}
+
 void apply_lora_linear_cpu(std::span<const LoraLinearAdapter> adapters,
                            const float* x, int ldx,
                            int M,
@@ -398,12 +463,10 @@ void write_synthetic_lora_gguf(const std::filesystem::path& out_path,
     const auto& ls = s.layers[static_cast<size_t>(l)];
     const std::string pfx = "blk." + std::to_string(l) + ".";
     add_pair(pfx + "attn_q.weight", s.n_embd, ls.q_dim());
-    if (ls.kv_shared_from_layer < 0) {
-      add_pair(pfx + "attn_k.weight", s.n_embd, ls.kv_dim());
-      if (!ls.k_eq_v) add_pair(pfx + "attn_v.weight", s.n_embd, ls.kv_dim());
-    }
+    add_pair(pfx + "attn_k.weight", s.n_embd, ls.kv_dim());
+    if (!ls.k_eq_v) add_pair(pfx + "attn_v.weight", s.n_embd, ls.kv_dim());
     add_pair(pfx + "attn_output.weight", ls.q_dim(), s.n_embd);
-    add_pair(pfx + "ffn_gate.weight", s.n_embd, ls.n_ff);
+    if (ls.has_ffn_gate) add_pair(pfx + "ffn_gate.weight", s.n_embd, ls.n_ff);
     add_pair(pfx + "ffn_up.weight", s.n_embd, ls.n_ff);
     add_pair(pfx + "ffn_down.weight", ls.n_ff, s.n_embd);
   }

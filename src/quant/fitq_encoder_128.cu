@@ -31,22 +31,37 @@ namespace {
 
 constexpr float kInvSqrt128 = 0.08838834764831844f;
 __host__ __device__ __forceinline__ uint32_t sign128_word(int w) {
-  // Branchless ternary avoids both CUDA 12.8 sm_120a cicc local-array miscompiles and MSVC 19.44 switch-in-loop ICE.
-  return (w & 2) ? ((w & 1) ? 0x8F4359B2u : 0x2B95C6E4u)
-                 : ((w & 1) ? 0x71E8A34Du : 0xD4B26E19u);
+  switch (w & 3) {
+    case 0: return 0xD4B26E19u;
+    case 1: return 0x71E8A34Du;
+    case 2: return 0x2B95C6E4u;
+    default: return 0x8F4359B2u;
+  }
 }
 
 __host__ __device__ __forceinline__ uint32_t k_syav(int p) {
-  return (p & 2) ? ((p & 1) ? 0xEF93FDEDu : 0x1CBE79B1u)
-                 : ((p & 1) ? 0x1721C301u : 0x229C08B7u);
+  switch (p & 3) {
+    case 0: return 0x229C08B7u;
+    case 1: return 0x1721C301u;
+    case 2: return 0x1CBE79B1u;
+    default: return 0xEF93FDEDu;
+  }
 }
 __host__ __device__ __forceinline__ uint32_t k_fitq0(int p) {
-  return (p & 2) ? ((p & 1) ? 0xED744423u : 0x67BC822Du)
-                 : ((p & 1) ? 0x56A38BFBu : 0xA4B0A0D3u);
+  switch (p & 3) {
+    case 0: return 0xA4B0A0D3u;
+    case 1: return 0x56A38BFBu;
+    case 2: return 0x67BC822Du;
+    default: return 0xED744423u;
+  }
 }
 __host__ __device__ __forceinline__ uint32_t k_fitq1(int p) {
-  return (p & 2) ? ((p & 1) ? 0x6764AA37u : 0x30541CA5u)
-                 : ((p & 1) ? 0xE0A3BAE7u : 0xCA260199u);
+  switch (p & 3) {
+    case 0: return 0xCA260199u;
+    case 1: return 0xE0A3BAE7u;
+    case 2: return 0x30541CA5u;
+    default: return 0x6764AA37u;
+  }
 }
 
 __host__ __device__ __forceinline__ uint32_t word_syav_fast(uint32_t x, uint32_t mult) {
@@ -149,7 +164,7 @@ k_q8_0_to_rot128(const uint8_t* __restrict__ q8_src, float* __restrict__ w_rot, 
   const int qoff = (lane & 7) * 4;
   const uint8_t* bp = q8_src + (blk * 4 + qb) * 34;
   const uint16_t dh = static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8);
-  const float d = __half2float(__ushort_as_half(dh));
+  const float d = __half2float(*reinterpret_cast<const half*>(&dh));
   const int8_t* qs = reinterpret_cast<const int8_t*>(bp + 2 + qoff);
   float v0 = d * static_cast<float>(qs[0]);
   float v1 = d * static_cast<float>(qs[1]);
@@ -242,7 +257,7 @@ __device__ __forceinline__ uint16_t float_to_f16_bits(float v) {
   if (fabsf(v) < kF16MinSubnormal) v = copysignf(kF16MinSubnormal, v);
   if (fabsf(v) > 65504.0f) v = copysignf(65504.0f, v);
   const half h = __float2half_rn(v);
-  return __half_as_ushort(h);
+  return *reinterpret_cast<const uint16_t*>(&h);
 }
 
 // ============================================================================================================
@@ -449,7 +464,6 @@ k_encode_split128_beam32(
         s_sym[step][lane] = static_cast<uint8_t>(sym);
       }
 
-      __syncwarp();
       float best_c = b_cost;
       int best_idx = lane;
 #pragma unroll
@@ -532,7 +546,6 @@ k_encode_split128_beam32(
             const uint32_t om = __shfl_xor_sync(0xFFFFFFFFu, best_m, off);
             if (oc < best_tot) { best_tot = oc; best_m = om; }
           }
-          __syncwarp();
           if (lane == 0) {
             cs[31] = t2;
             cs[30] = t1;
@@ -841,7 +854,6 @@ k_encode_syav128(
         s_sym[step][lane] = static_cast<uint16_t>(sym);
       }
 
-      __syncwarp();
       float best_c = b_cost;
       int best_idx = lane;
 #pragma unroll
@@ -932,7 +944,6 @@ k_encode_syav128(
             const uint32_t om = __shfl_xor_sync(0xFFFFFFFFu, best_m, off);
             if (oc < best_tot) { best_tot = oc; best_m = om; }
           }
-          __syncwarp();
           if (lane == 0) {
             if constexpr (kLockSteps == 2) {
               cs[31] = t1;
