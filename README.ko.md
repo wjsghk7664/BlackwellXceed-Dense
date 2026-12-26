@@ -101,6 +101,10 @@ cmake --build build-spark -j
 | **`Muse-Glimmer-1.5-30B`** | Ada-NVFP4 (100% Full-VRAM) | 4K: `11,879.7` / 16K: `10,921.7` / 32K: `10,047.4` | mean `93.20` / max `93.45` (10p) | — | C=16 agg `1,143.33` / pure `1,212.86` (E[τ]=1.00) | — |
 | **`Llama-3.3-70B-Instruct`** | Win32G NVFP4/VTQ (100% Full-VRAM) | 4K: `1,741.5` / 16K: `1,492.3` | mean `47.01` / max `47.10` (10p) | — | — | RAW `30.82→47.01` (1.53×) |
 
+### 커뮤니티 실측 벤치마크 — 1x RTX 5070 Ti 16GB Win16G (300W, `@canyn-8` 기여)
+
+`BlackwellXceed-Dense v0.1.1` 기준 1× RTX 5070 Ti 16GB(300 W, `Muse-Glimmer-1.5-30B` Win16G + NVFP4 DFlash-2, 4,096 컨텍스트, INT8 KV, `T=0.0`, 예열 후 3회 중 최고치): 4K/16K/32K 프리필 `3,375.9 / 3,189.7 / 2,992.9 tok/s`, 50층 비전 인코더(`512×512`) `56.13 ms`, EN `structured_c1` AR `51.93 tok/s` → `M=16` strict `505.34 tok/s` (`E[τ]=15.94`), EN `code_c1` AR `52.18 tok/s` → `M=16` strict `462.78 tok/s` (`E[τ]=14.50`). 상세 재현 명령어 및 프롬프트별 결과: [docs/rtx5070ti-win16g.md](docs/rtx5070ti-win16g.md).
+
 ---
 
 ## 검증 및 릴리즈 게이트 요약
